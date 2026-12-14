@@ -1940,6 +1940,48 @@ static void hubPumpDeviceEx(XModbusHub* hub, XModbusHubDevice* dev,
      * 意图照发，**不发读**（避免收口链上再叠一帧读 → 轮询风暴/栈递归）。 */
     if (!allowPoll) return;
     if (!hub->m_polling || !dev->groups) return;
+    /* ②-0 按需读优先（2026-12-11）：显式读（XIoLink_Read / 参数读）经
+     * requestRefresh 置块级 refreshRequested。组轮转一圈 = 组数×从站拍长
+     * （M512 29 组×50ms ≈ 1.45s，慢从站更久），设备层动作前置校验/参数读
+     * 若被动等轮转，最多要等**一整圈**才看到值（§S1 搅拌泵状态字块在
+     * 轮转第 10 组，5 秒窗口实测偶发等不到 ⇒ running/转向断言假红）。
+     * 这里先扫全组：覆盖待刷新块的组按同一闸门裁决后**优先发送**——
+     * 静默退避/发帧前静默期/区域可读性照旧挡（物理约束不能绕），但
+     * **不按分级节拍等**（显式读是低频意图，允许插队一组；发送后照常
+     * 记账 lastSent，后续仍受 m_minPollIntervalMs 节流）。轮转游标不动，
+     * 正常顺序不受影响。 */
+    {
+        const size_t gnPri = XVector_size_base(dev->groups);
+        const uint64_t nowPri = XDateTime_currentMSecsSinceEpoch();
+        size_t k;
+        for (k = 0; k < gnPri; ++k) {
+            const XModbusHubReadGroup* g =
+                (const XModbusHubReadGroup*)XVector_at_base(dev->groups, (int64_t)k);
+            bool want = false;
+            uint32_t bi;
+            uint32_t quietMs;
+            if (!g) continue;
+            if (hubUnitMuted(dev, g->unitId, nowPri)) continue;
+            for (bi = g->firstBlock; bi < g->firstBlock + g->blockCount; ++bi) {
+                const XModbusHubCacheBlock* b;
+                if (bi >= XVector_size_base(dev->blocks)) break;
+                b = *(XModbusHubCacheBlock* const*)XVector_at_base(dev->blocks,
+                                                                   (int64_t)bi);
+                if (b && b->refreshRequested) {
+                    want = true;
+                    break;
+                }
+            }
+            if (!want) continue;
+            quietMs = hubUnitPreTxQuietMs(dev, g->unitId);
+            if (quietMs != 0 && dev->lastTxEndMs != 0 && nowPri >= dev->lastTxEndMs &&
+                (nowPri - dev->lastTxEndMs) < (uint64_t)quietMs) continue;
+            if (hubSendPollGroup(hub, dev, g)) {
+                (void)hubUnitMarkSent(dev, g->unitId, nowPri);
+                return;
+            }
+        }
+    }
     {
         const size_t gn = XVector_size_base(dev->groups);
         const uint64_t nowMs = XDateTime_currentMSecsSinceEpoch();
@@ -3198,7 +3240,7 @@ static void XModbusHub_onReplyFinished(XObject* sender, XVarList* args)
             if (d && d->inflight == reply) { dev = d; break; }
         }
     }
-        if (!dev) {
+    if (!dev) {
         /* 非 Hub 在途登记的 Reply（如设备被移除前的遗留）：直接回收。 */
         XObject_deleteLater((XObject*)reply);
         return;

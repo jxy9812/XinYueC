@@ -79,11 +79,12 @@
 #define HSF_BUS_A_RETRIES       1
 
 /**
- * @brief 总线扫描节拍（毫秒 / 读组）——Hub 设备定时器的触发间隔。
- * @note  [两级节拍] 本值是**扫描周期**（每拍检查一次有没有到期的从站），
- *        各从站真正的刷新节拍由各自的 HSF_*_MIN_POLL_MS 决定
- *        （靠 XModbusHubUnitLimits.m_minPollIntervalMs 生效）。
- *        本值应小于等于最快要刷新的从站节拍。
+ * @brief 总线节拍基准（毫秒）——自愈看门狗的停滞阈值估算与定时器重挂兜底。
+ * @note  [第 4 代] 各站真实的采集节拍由品牌声明表的块期望周期与
+ *        XIoDataGroup_setSchedule 决定（XModbusLink 自动折算总线拍长
+ *        与从站帧间隔），本值**不再参与装配**；只在注入链路看门狗
+ *        （HsfServerBus_armWatchdog）里作参考基准（停滞阈值 = 本值 × 20，
+ *        夹在 2~5s）。
  */
 #define HSF_BUS_A_SCAN_MS       20
 
@@ -119,7 +120,7 @@
 /** @brief 路 B 重试次数。 */
 #define HSF_BUS_B_RETRIES       1
 
-/** @brief 路 B 扫描节拍（毫秒 / 读组；语义同 HSF_BUS_A_SCAN_MS）。 */
+/** @brief 路 B 节拍基准（毫秒；语义同 HSF_BUS_A_SCAN_MS，仅看门狗用）。 */
 #define HSF_BUS_B_SCAN_MS       20
 
 /* ---- 每路挂哪些站（1=挂，0=跳过） ---- */
@@ -148,9 +149,13 @@
 #define HSF_VFD_UNIT_ID         2
 
 /**
- * @brief 变频器从站最小发送间隔（毫秒；分级轮询）。
- * @note  0 = 不限制（跟随总线节拍 HSF_BUS_x_POLL_MS），即变频器占满轮转。
- *        当前设 0：变频器是快设备，让它每拍都有机会发。
+ * @brief 变频器站各周期采集块的**期望周期**（毫秒；运行期经
+ *        XIoDataGroup_setSchedule 下发到品牌声明表的全部周期采集块）。
+ * @note  [第 4 代] 0 = 不覆盖（跟随 XVfdM512_ioTable 声明的块周期，即旧
+ *        「0=占满轮转」口径的第 4 代表达；注意组的 periodMs=0 是「停采」，
+ *        本值 0 绝不直下发）。总线拍长与从站帧间隔由 XModbusLink 按块
+ *        期望周期自动折算。当前设 0：变频器是快设备，跟随声明表节奏。
+ *        停用变频器走 collect/vfdEnabled（enabled=false 停采）。
  */
 #define HSF_VFD_MIN_POLL_MS     0
 
@@ -161,15 +166,15 @@
 #define HSF_VFD_STATUS_MS       200
 
 /**
- * @brief 变频器快照陈旧阈值**基线**（毫秒；实际生效值随轮转周期放大）。
+ * @brief 变频器快照陈旧**基线**（毫秒；最终门限由通道组按实际刷新周期放大）。
  * @details [为什么要有基线 2026-11-10 现场"变频器 --- 循环"]
- *          设备层缺省阈值是「发布周期 × 5」=1000ms，它假定「数据刷新节拍
- *          = 发布节拍」。但 Modbus Hub 每拍只发**一个**读组 ⇒ 一圈要把
- *          该总线的读组轮完：现场变频器 14 组 × 拍长 200ms = **2.8s 一圈**
- *          ⇒ 1000ms 的阈值连一圈都盖不住 ⇒ 每隔两拍就判陈旧、掩码清零
- *          ⇒ 客户端变频器在「---」与真值之间来回闪。
- *          口径：有效阈值 = max(本基线, 轮转周期 × 2)（见 HsfServerIo.c 的
- *          hsfIoStaleMs 与 HsfServerIoVfd_applyStaleMs）。
+ *          变频器的数据刷新节拍是**总线轮转**（一圈 = 本站轮询块数 × 拍长），
+ *          固定阈值短于一圈 ⇒ 每隔两拍就判陈旧、掩码清零 ⇒ 客户端变频器
+ *          在「---」与真值之间来回闪。
+ *          口径（第 4 代）：块基线 = max(本宏, 轮转周期 × 2)（由
+ *          HsfServerIoVfd_applyStaleMs 按组内实际刷新周期算，运行期随采集
+ *          配置刷新）；最终门限 = max(块基线, 实际刷新周期 × 3) 由通道组
+ *          统一判，基线只能抬长、抬不短。
  */
 #define HSF_VFD_STALE_MS        3000
 
@@ -183,36 +188,38 @@
 #define HSF_TEMPHUM_UNIT_ID     4
 
 /**
- * @brief 温湿度从站最小发送间隔（毫秒；分级轮询）。
- * @note  这才是温湿度的**真实节拍**：Hub 每拍扫描全部读组，但该从站的组
- *        在未到期时被跳过，所以变频器不必陪它轮转整个周期。
- *        温湿度物理更新率 30Hz/通道，500ms 采样绰绰有余。
+ * @brief 温湿度块采集周期（毫秒；运行期经 HsfServerIoTempHum_applyCollect
+ *        → XIoDataGroup_setSchedule 下发）。
+ * @note  温湿度物理更新率 30Hz/通道，500ms 采样绰绰有余。周期改了，
+ *        陈旧门限由通道组按「实际刷新周期 × 3」自动放大。
  */
 #define HSF_TEMPHUM_MIN_POLL_MS 500
 
-/** @brief 温湿度陈旧判定阈值（毫秒；超过即判数据失效）。 */
+/** @brief 温湿度块陈旧**基线**（毫秒；最终门限 = max(本值, 实际刷新周期×3)
+ *         由通道组判）。 */
 #define HSF_TEMPHUM_STALE_MS    5000
 
 /**
- * @brief 陈旧阈值随采集周期联动的倍数（stale = 采集周期 × 本倍数）。
+ * @brief 陈旧门限相对实际刷新周期的倍数（门限 = 实际刷新周期 × 本倍数）。
  * @details [为什么必须有这条] 陈旧阈值与采集周期是**两个独立的量**，但
- *          它们有硬约束：**stale 必须 ≥ 采集周期**，否则两拍之间值必然
+ *          它们有硬约束：**门限必须 ≥ 采集周期**，否则两拍之间值必然
  *          被判陈旧 ⇒ 界面显示 "--"。
  *          实锅（2026-11-10 现场）：用户把温湿度采集周期改成 1 分钟，
  *          几秒后主界面温湿度就变成 "--" —— 周期 60000ms > 固定 stale
  *          5000ms，值在下一拍到达前必然"过期"。
- *          [口径] 有效阈值 = max(设备基线 stale, 周期 × 本倍数)；
- *          倍数 3 = 允许连丢 2 拍仍不判陈旧（1 拍是正常等待）。
- *          与 HsfServerBus.c 的 healStaleMs（poll×20，夹在 2~5s）同款思路：
- *          阈值跟着周期走，而不是写死。
+ *          [第 4 代落点] 本判定已内建在通道组（XIoDataGroup.h 的
+ *          XIO_STALE_PERIOD_MULT，与本宏同值 3）：门限 =
+ *          max(块声明基线, 实际刷新周期 × 倍数)。本宏保留给测试推期望值
+ *          与 HsfServerBus.c 的看门狗阈值（poll×20，夹在 2~5s）同思路
+ *          口径参照：阈值跟着周期走，而不是写死。
  */
 #define HSF_STALE_FROM_POLL_MULT 3u
 
 /**
- * @brief 温湿度采样拍周期（毫秒）：定时从 Hub 缓存重取当前值。
- * @note  房间温湿度长期稳定，Hub 的 valueChanged 只在值变化时发——纯信号
- *        驱动会让「最近一拍」停在很久以前，超过 staleMs 就被判陈旧。
- *        本拍只刷新时刻，值未变则由组内静默吞掉。取 staleMs 的 1/5。
+ * @brief 温湿度采样拍周期（毫秒；**已由块周期采集取代，保留以免破坏
+ *        外部引用**）。
+ * @note  第 4 代起站层不再自设采样定时器：块数据经 blockUpdated 推送，
+ *        静止量的「拍」由通道组按块实际刷新周期判，无需站层补拍。
  */
 #define HSF_TEMPHUM_SAMPLE_MS   1000
 
@@ -238,26 +245,28 @@
 #define HSF_FLOWMETER_VADDR     0x0200
 
 /**
- * @brief 流量计陈旧判定阈值（毫秒；超过即判数据失效）。
- * @note  管道静止时数值恒定，Hub「变化才发」；本站有采样定时器刷新
- *        设备层时刻，但**质量口径取 Hub 块级新鲜度**，故本值用于 Hub 判定。
+ * @brief 流量计块陈旧**基线**（毫秒；最终门限 = max(本值, 实际刷新周期×3)
+ *         由通道组判）。
+ * @note  管道静止时数值恒定；第 4 代「块 = 一帧」保证静止量也每拍刷新一次
+ *        时刻（链路对稳定块发周期心跳），无需站层补拍。
  */
 #define HSF_FLOWMETER_STALE_MS  5000
 
 /**
- * @brief 流量计采样拍周期（毫秒）：定时从 Hub 缓存重取全部 22 个寄存器。
- * @note  语义同 HSF_TEMPHUM_SAMPLE_MS：静止量的「拍」靠它刷新，避免设备层
- *        因「太久没有新拍」被判陈旧。取 staleMs 的 1/5。
+ * @brief 流量计采样拍周期（毫秒；**已由块周期采集取代，保留以免破坏
+ *        外部引用**）。
+ * @note  第 4 代起站层不再自设采样定时器（要最新值走
+ *        HsfServerIoFlowMeter_sampleNow 的显式读）。
  */
 #define HSF_FLOWMETER_SAMPLE_MS 1000
 
 /**
- * @brief 流量计从站最小发送间隔（毫秒；分级轮询）。
+ * @brief 流量计块采集周期（毫秒；运行期经组 setSchedule 下发，见
+ *        HsfServerIo_applyCollectConfig）。
  * @note  流量计是快设备（22 个寄存器一条帧，RTT 数毫秒），但工艺上流量
  *        不需要 20ms 级刷新；500ms 与温湿度同档，减少总线占用。
- * @note  [站 1 恢复期的关系] Hub 的读组序是**区优先**（IR 先于 HR，见
- *        XModbusHub 块表构建），流量计（IR）与浊度仪（HR）同周期时
- *        「流量计帧尾 → 站 1 帧头」恒为一个扫描节拍——落在站 1 的恢复期
+ * @note  [站 1 恢复期的关系] 流量计（IR）与浊度仪（HR）同周期时
+ *        「流量计帧尾 → 站 1 帧头」很近——落在站 1 的恢复期
  *        死区（ttyS4 实测：站 5 的 49 字节帧后站 1 要 ≥125ms，200ms 稳定）。
  *        这道间隙**不靠改节拍**（改周期只会让漂移周期性扫过坏相位），
  *        而是给站 1 配了发帧前静默闸 HSF_TURBIDITY1_TX_QUIET_MS（见下）。
@@ -343,19 +352,21 @@
  */
 #define HSF_TURBIDITY_FUNCTION    3
 
-/** @brief 浊度仪陈旧判定阈值（毫秒；超过即判数据失效）。 */
+/** @brief 浊度仪块陈旧**基线**（毫秒；最终门限 = max(本值, 实际刷新周期×3)
+ *         由通道组判；经站 mount 的 staleMs 形参下发）。 */
 #define HSF_TURBIDITY_STALE_MS  5000
 
 /**
- * @brief 浊度仪采样拍周期（毫秒）：定时从 Hub 缓存重取两个寄存器。
- * @note  语义同 HSF_TEMPHUM_SAMPLE_MS / HSF_FLOWMETER_SAMPLE_MS：静止量的
- *        「拍」靠它刷新，避免设备层因「太久没有新拍」被判陈旧。
+ * @brief 浊度仪采样拍周期（毫秒；**已由块周期采集取代，保留以免破坏
+ *        外部引用**）。
+ * @note  第 4 代起站层不再自设采样定时器：块数据经 blockUpdated 推送。
  *        水样浊度是分钟级慢变量，1s 一拍绰绰有余。
  */
 #define HSF_TURBIDITY_SAMPLE_MS 1000
 
 /**
- * @brief 浊度仪从站最小发送间隔（毫秒；分级轮询）。
+ * @brief 浊度仪块采集周期（毫秒；逐台独立，运行期经
+ *        HsfServerIoTurbidity_applyCollect → 组 setSchedule 下发）。
  * @note  与 Python 侧 turbidity_poll_ms 同值（500ms）。浊度是慢变量，
  *        500ms 与温湿度/流量计同档，减少总线占用。
  */
@@ -371,10 +382,10 @@
  *        恒排在浊度 HR 之前，与装配顺序无关），三站同周期下「流量计帧尾
  *        → 站 1 帧头」恒 ≈ 一个扫描节拍（20ms）——恰好落进恢复期死区；
  *        改各站周期只会让相对相位漂移、周期性扫过坏相位，不构成保证。
- *        故站 1 配 200ms 静默闸（XModbusHubUnitLimits.m_preTxQuietMs）：
+ *        故站 1 配 200ms 静默闸（第 4 代经站 mount 的 txQuietMs 形参落到
+ *        链路从站约束 XModbusHubUnitLimits.m_preTxQuietMs 生效）：
  *        站 1 的帧发出前要求该串口上一笔事务收口已 ≥200ms，不足则本拍
- *        跳过、下一扫描节拍再试（站 2 不受影响照常发）。站 1 有效轮询
- *        周期因此 ≈700ms，仍远快于 1s 采样拍，够用。
+ *        跳过、下一拍再试（站 3 不受影响照常发）。
  *        [换表时] 新表若没有恢复期问题，把 HSF_TURBIDITY1_TX_QUIET_MS
  *        改回 0 即可。
  */
@@ -447,7 +458,9 @@
 /** @brief 模拟量模块 Unit ID（实测 1）。 */
 #define HSF_AI_UNIT_ID          1
 
-/** @brief 模拟量轮询周期（毫秒；手册 30Hz/通道更新率，200ms 足够）。 */
+/** @brief 模拟量轮询周期（毫秒；手册 30Hz/通道更新率，200ms 足够）。
+ *  @note  运行期经站保留接口 HsfServerIoAnalog_setPollMs 下发（第 4 代
+ *         内部 = 组 setSchedule；0=停采）。 */
 #define HSF_AI_POLL_MS          200
 
 /** @brief 模拟量通道数（8 路输入寄存器 0x0000~0x0007）。 */
@@ -534,7 +547,9 @@
  */
 #define HSF_DIG_START_ADDR      0
 
-/** @brief 轮询周期（毫秒；DI/DO 两区同拍）。 */
+/** @brief 轮询周期（毫秒；DI/DO 两区同拍）。
+ *  @note  运行期经站保留接口 HsfServerIoDigital_setPollMs 下发（第 4 代
+ *         内部 = 组 setSchedule；0=停采，主+扩展两台一起切）。 */
 #define HSF_DIG_POLL_MS         200
 
 /**

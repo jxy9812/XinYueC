@@ -2,11 +2,11 @@
  * @file XVfd_config.h
  * @brief 变频器设备层（XVfd）裁剪配置文件。
  * @details [2026-11-01 迁入 Industry + 通道化重构] 本子系统已从
- *          Src/XCore/XProtocol 迁至 Src/Industry，与 XChannel 平级：
- *            - 依赖方向改为 **XVfd → XChannel**（XIoChannelGroup/XIoPoint），
+ *          Src/XCore/XProtocol 迁至 Src/Industry，与 XIoData 平级：
+ *            - 依赖方向改为 **XVfd → XIoData**（XIoDataGroup/XIoPoint），
  *              XVfd 不再包含任何 XModbus 头、不持总线链路、不自建轮询——
  *              数据来源与写通道全部由通道点在装配期注入（借用）；
- *            - 具体传输（Modbus RTU/TCP、GPIO、CAN…）由 XChannel 的适配器
+ *            - 具体传输（Modbus RTU/TCP、GPIO、CAN…）由 XIoData 的适配器
  *              点子类（如 XModbusPoint）承担，XVfd 对其一无所知，
  *              换传输只换点、不改设备层。
  *          子功能裁剪开关：

@@ -1,22 +1,30 @@
 ﻿/**
  * @file       xindustry_valve_test.c
- * @brief      Industry 工业设备层电磁阀状态机测试（通道组+测试点，无硬件依赖）。
- * @details    [2026-11-01 通道组重构移植] 原 XIoChannel/XMockDigital* 通道
- *             模型已由 XIoChannelGroup + XIoPoint 轻量点模型取代。覆盖：
- *             XIoPoint 基础（tag/valid/默认槽拒绝）、None 口径同步到位、
- *             DualLimit 口径限位推进与播种、双限位矛盾、在途超时转故障、
- *             同步写拒绝、异步写失败、未挂接拒绝、解挂信号隔离。测试点以
- *             真实子类化路径（虚表重载 WriteRaw）实现：动作出口点记录写值
- *             并可注入同步拒绝/异步失败；限位输入点经 xIoPointFeedValue
- *             驱动（组信号按点指针分发）。兼作点子类接入样例。
- *             运行依赖事件循环（XObject 定时器），进程退出码 0=全绿。
- *             [口径变化] 原用例 test_ioChannelBasics 的通道错误码部分
- *             （errorOccurred/lastError）随 XIoChannel 概念一并移除——
- *             轻量点模型无错误码，故障语义由业务层（阀）承载。
+ * @brief      Industry 工业设备层电磁阀状态机测试（内存链路喂块，无硬件依赖）。
+ * @details    [2026-12-06 XIoData 第 4 代迁移] 覆盖（旧断言意图逐条保留）：
+ *             XIoPoint 基础（声明驱动 tag/读写方向/role 占用与越界拒绝）、
+ *             None 口径写落定到位、DualLimit 口径限位推进与播种、双限位
+ *             矛盾、在途超时转故障、写请求当场拒绝、写落定失败、未挂接
+ *             拒绝、解挂信号隔离。
+ *             驱动方式：组 + 声明表（XIoTable）+ 进程内假链路
+ *             （XMemoryLink）——限位经 XMemoryLink_pushBlock 喂块（等价
+ *             设备上报一帧），动作出口写经 writeBool 落到链路写记录
+ *             （writeAt 读回校验）。
+ *             [全异步契约] 组把链路事件**延后到下一次事件循环**才发射
+ *             （通知晚于当前调用栈）⇒ 每次喂块 / 写受理后必须泵事件再断言
+ *             （spinMs）；「完成晚于写调用返回」本身是断言项（open 返回后
+ *             先断言仍在途，泵事件后才到位）。
+ *             [口径变化] 旧 test_ioPointBasics 的「点可配置类型/role」迁移为
+ *             声明表口径（点不再可配置：类型/role 全在 XIoPointSpec）；
+ *             同步链路特判（写调用栈内到位）随契约删除。
+ *             运行依赖事件循环（XObject 定时器 + 延后发射），进程退出码
+ *             0=全绿。
  */
-#include "XChannel/XIoChannelGroup.h"
-#include "XMemory.h"
-#include "XChannel/XIoLink.h"
+#include "XIoData/XIoDataGroup.h"
+#include "XIoData/XIoPoint.h"
+#include "XIoData/XIoTable.h"
+#include "XIoData/XMemoryLink.h"
+
 #include "XSolenoidValve.h"
 #include "XObject.h"
 #include "XCoreApplication.h"
@@ -90,6 +98,9 @@ static void onError2(XObject* sender, XVarList* args)
     g_errorSeen = true;
 }
 
+/**
+ * @brief 循环泵事件直到超时（一次 pump 不保证延后信号到齐，不假定单次即达）。
+ */
 static void spinMs(int64_t ms)
 {
     int64_t t0 = XDateTime_currentMSecsSinceEpoch();
@@ -99,202 +110,182 @@ static void spinMs(int64_t ms)
     }
 }
 
-/* ==================== 测试用假链路（XIoLink 子类） ==================== */
+/* ==================== 夹具（组 + 声明表 + 内存链路） ==================== */
 
-/**
- * @brief 测试假链路：记录写值、可注入同步拒绝/异步失败。
- * @details [2026-11-02 通道层重写] 旧测试用 XIoPoint 的 WriteRaw 虚槽注入
- *          这些行为；现在点退化为纯数据容器，链路能力在 XIoLink 上，故本
- *          测试改为实现一个假链路。
- */
-XCLASS_DEFINE_BEGING(XTestLink)
-XCLASS_DEFINE_ENUM(XTestLink, BindRole) = XCLASS_VTABLE_GET_SIZE(XIoLink),
-XCLASS_DEFINE_ENUM(XTestLink, ReadRole),
-XCLASS_DEFINE_ENUM(XTestLink, WriteRole),
-XCLASS_DEFINE_ENUM(XTestLink, IsAsync),
-XCLASS_DEFINE_END(XTestLink)
+/* 块 0 = 动作出口（只写、不轮询）；块 1 = 双限位（喂块驱动）。周期 0 =
+ * 不周期采集 ⇒ 块质量只在 BlockData 时翻 Good、不按时间判陈旧，测试
+ * 时序与机器快慢解耦。原生地址用非空占位（内存链路不读；声明表校验
+ * 要求非 NULL）。 */
+static const XIoBlockSpec kValveBlocks[] = {
+    { 0u, "valveOut", 1u, 0u, 0u, (const void*)1 },
+    { 1u, "valveLim", 1u, 0u, 0u, (const void*)2 },
+};
 
-typedef struct XTestLink {
-    XIoLink m_base;           /**< 第一个成员，基类继承。 */
-    bool m_last;              /**< 最近一次成功写入的逻辑值。 */
-    bool m_failSync;          /**< 置位时下一次写同步拒绝（返回 false）。 */
-    bool m_failAsync;         /**< 置位时下一次写受理后确认失败。 */
-    bool m_async;             /**< 是否声明为异步链路。 */
-    int32_t m_values[8];      /**< role → 喂入值（读路径用）。 */
-    bool m_hasValue[8];       /**< 该 role 是否已有值。 */
-} XTestLink;
+/* role 1 = 出口（位 0，可写）；role 2 = 开限位（位 0）；role 3 = 关限位（位 1）。 */
+static const XIoPointSpec kValvePoints[] = {
+    { 1u, 0u, 0u, XIoAccess_Write, XIO_BIT(0), "out"        },
+    { 2u, 1u, 0u, XIoAccess_Read,  XIO_BIT(0), "openLimit"  },
+    { 3u, 1u, 0u, XIoAccess_Read,  XIO_BIT(1), "closeLimit" },
+};
 
-static bool VXTestLink_bindRole(XTestLink* self, uint16_t role, uint32_t addr, uint32_t aux)
-{
-    (void)addr;
-    (void)aux;
-    return self && role < 8;
-}
+static const XIoTable kValveTable = { "阀夹具", kValveBlocks, 2, kValvePoints, 3 };
 
-static bool VXTestLink_readRole(XTestLink* self, uint16_t role, int32_t* outRaw)
-{
-    if (!self || !outRaw || role >= 8 || !self->m_hasValue[role]) return false;
-    *outRaw = self->m_values[role];
-    return true;
-}
+/** @brief 阀夹具：组 + 内存链路 + 声明表整表装配（点由组托管）。 */
 
-static bool VXTestLink_writeRole(XTestLink* self, uint16_t role, int32_t raw)
-{
-    XIoChannelGroup* group;
-    (void)role;
-    if (!self) return false;
-    if (self->m_failSync) {
-        self->m_failSync = false;
-        return false;                       /* 同步拒绝：不发完成信号 */
-    }
-    group = (XIoChannelGroup*)XIoLink_group(&self->m_base);
-    if (self->m_failAsync) {
-        self->m_failAsync = false;
-        if (group) XIoChannelGroup_completeWrite(group, 1, false);  /* 异步失败确认 */
-        return true;
-    }
-    self->m_last = (raw != 0);
-    if (group) XIoChannelGroup_completeWrite(group, 1, true);      /* 同步成功确认 */
-    return true;
-}
-
-static bool VXTestLink_isAsync(const XTestLink* self)
-{
-    return self ? self->m_async : false;
-}
-
-XVtable* XTestLink_class_init(void)
-{
-    XVTABLE_INIT_DEFAULT(XTestLink)
-    XVTABLE_INHERIT_XCLASS(XIoLink);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_BindRole, VXTestLink_bindRole);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_ReadRole, VXTestLink_readRole);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_WriteRole, VXTestLink_writeRole);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_IsAsync, VXTestLink_isAsync);
-    XCLASS_SHOW_SIZE_DEFAULT(XTestLink);
-    return XVTABLE_DEFAULT;
-}
-
-static void XTestLink_init(XTestLink* obj, bool asyncMode)
-{
-    if (!obj) return;
-    XIoLink_init(&obj->m_base);
-    XClassGetVtable(obj) = XTestLink_class_init();
-    XMemset(&obj->m_last, 0, sizeof(XTestLink) - sizeof(XIoLink));
-    obj->m_async = asyncMode;
-}
-
-/* ==================== 测试用点初始化（纯数据容器） ==================== */
-
-static void testInputPointInit(XIoPoint* pt, uint16_t role, const char* tag)
-{
-    XIoPoint_init(pt);
-    pt->m_type = (uint16_t)XIoPoint_DigitalInput;
-    pt->m_role = role;
-    pt->m_tag = tag;
-}
-
-static void testOutputPointInit(XIoPoint* pt, uint16_t role)
-{
-    XIoPoint_init(pt);
-    pt->m_type = (uint16_t)XIoPoint_DigitalOutput;
-    pt->m_role = role;
-}
-
-/* 限位驱动：经组喂新值（组按 role 分发 → 阀重读双限位） */
-static void mockInputSet(XIoChannelGroup* grp, uint16_t role, bool active)
-{
-    if (grp) XIoChannelGroup_feedRole(grp, role, active ? 1 : 0);
-}
-
-/* ==================== 用例 ==================== */
-
-static void test_ioPointBasics(void)
-{
-    XIoPoint pt;
-    int32_t value = 0;
-
-    XIoPoint_init(&pt);
-    XIoPoint_setTag(&pt, "DI0");
-    CHECK("tag 保存", strcmp(XIoPoint_tag(&pt), "DI0") == 0);
-    CHECK("默认无效", !XIoPoint_isValid(&pt));
-    CHECK("无值时不返回", !XIoPoint_value(&pt, &value));
-    XIoPoint_setType(&pt, XIoPoint_DigitalInput);
-    CHECK("类型设置生效", XIoPoint_type(&pt) == XIoPoint_DigitalInput);
-    CHECK("role 默认 0", XIoPoint_role(&pt) == 0);
-    CHECK("role 设置生效", XIoPoint_setRole(&pt, 7) && XIoPoint_role(&pt) == 7);
-    CHECK("role 越界拒绝", !XIoPoint_setRole(&pt, 9999));
-    XClassDeinit((XClass*)&pt);
-}
-
-/* 组+三点装配：出口(role=1)/开限位(role=2)/关限位(role=3) */
 typedef struct ValveFixture {
-    XIoChannelGroup* grp;
-    XTestLink* link;
-    XIoPoint out;
-    XIoPoint mol;
-    XIoPoint mcl;
+    XIoDataGroup* grp;    /**< 通道组（堆）。 */
+    XMemoryLink* link;       /**< 进程内假链路（堆；喂块/写记录入口）。 */
 } ValveFixture;
 
-static void fixtureInit(ValveFixture* fx, bool asyncMode)
+static void fixtureInit(ValveFixture* fx)
 {
     XMemset(fx, 0, sizeof(*fx));
-    fx->grp = XIoChannelGroup_create();
-    fx->link = (XTestLink*)XMemory_malloc(sizeof(XTestLink), XCLASS_DEFAULT_MEMORY_TYPE);
-    XTestLink_init(fx->link, asyncMode);
-    Set_Class_IsHeap(fx->link, true);
-    testOutputPointInit(&fx->out, 1);
-    testInputPointInit(&fx->mol, 2, "openLimit");
-    testInputPointInit(&fx->mcl, 3, "closeLimit");
-    XIoChannelGroup_addPoint(fx->grp, &fx->out, false);
-    XIoChannelGroup_addPoint(fx->grp, &fx->mol, false);
-    XIoChannelGroup_addPoint(fx->grp, &fx->mcl, false);
-    XIoChannelGroup_setLink(fx->grp, (XIoLink*)fx->link);
-    XIoLink_start_base((XIoLink*)fx->link);
+    fx->grp = XIoDataGroup_create();
+    fx->link = XMemoryLink_create();
+    CHECK("夹具装配", fx->grp && fx->link &&
+          XIoAssembly_mount(fx->grp, (XIoLink*)fx->link, &kValveTable));
+    CHECK("夹具启动", XIoDataGroup_start(fx->grp));
+
 }
 
 static void fixtureDeinit(ValveFixture* fx)
 {
-    XClassDeinit((XClass*)&fx->out);
-    XClassDeinit((XClass*)&fx->mol);
-    XClassDeinit((XClass*)&fx->mcl);
-    XClassDelete((XClass*)fx->link);
-    XClassDelete(fx->grp);
+    if (fx->grp) {
+        XIoDataGroup_stop(fx->grp);
+        XClassDelete(fx->grp);
+        fx->grp = NULL;
+    }
+    if (fx->link) {
+        XClassDelete((XClass*)fx->link);
+        fx->link = NULL;
+    }
 }
 
+/** @brief 按 role 取夹具点（组托管）。 */
+static XIoPoint* fxPoint(ValveFixture* fx, uint16_t role)
+{
+    return XIoDataGroup_pointAt(fx->grp, role);
+}
+
+/**
+ * @brief 限位喂块（等价设备上报一帧）：bit0=开限位、bit1=关限位。
+ * @note 整块推送：一次喂入即双限位同帧刷新（真实总线一帧一拍口径）。
+ */
+static void mockLimitsSet(ValveFixture* fx, bool openActive, bool closeActive)
+{
+    uint8_t byte = (uint8_t)((openActive ? 0x01u : 0u) |
+                             (closeActive ? 0x02u : 0u));
+    (void)XMemoryLink_pushBlock(fx->link, 1u, &byte, 1u);
+}
+
+/**
+ * @brief 读第 index 条写记录的首字节（出口线上值；非 0=开阀驱动）。
+ * @return 记录存在返回 true 并写 out。
+ */
+static bool fxWrittenByte(ValveFixture* fx, int index, uint8_t* out)
+{
+    XIoWriteData hdr;
+    uint8_t buf[4] = { 0, 0, 0, 0 };
+
+    if (!XMemoryLink_writeAt(fx->link, index, &hdr, buf, sizeof(buf))) return false;
+    *out = buf[0];
+    (void)hdr;
+    return true;
+}
+
+/* ==================== 用例 ==================== */
+
+/* 点基础语义：声明驱动（tag/读写方向/role/块归属），role 占用与越界在组登记时拒绝 */
+static void test_ioPointBasics(void)
+{
+    static const XIoBlockSpec blk = { 0u, "p", 1u, 0u, 0u, (const void*)1 };
+    static const XIoPointSpec spec = { 7u, 0u, 0u, XIoAccess_Read, XIO_BIT(2), "DI0" };
+    static const XIoPointSpec dupSpec = { 7u, 0u, 0u, XIoAccess_Read, XIO_BIT(3), "dup" };
+    static const XIoPointSpec oobSpec = { 9999u, 0u, 0u, XIoAccess_Read, XIO_BIT(4), "oob" };
+    XIoPoint pt;
+    XIoDataGroup* grp;
+    XMemoryLink* link;
+    bool b = true;
+
+    XIoPoint_init(&pt, &spec);
+    CHECK("tag 保存", XIoPoint_tag(&pt) != NULL &&
+          strcmp(XIoPoint_tag(&pt), "DI0") == 0);
+    CHECK("默认无效", !XIoPoint_hasValue(&pt));
+    /* 契约（XIoPoint.h）：按类型取值先过「有值 ∧ 数值」闸；无值时不提供
+     * 任何取值入口，out 自然不被触碰（b 保持初值 true）。 */
+    CHECK("无值时不提供取值（数值判定 false）",
+          !XIoPoint_valueIsNumeric(&pt) && b);
+    CHECK("读写方向按声明生效", XIoPoint_readable(&pt) && !XIoPoint_writable(&pt) &&
+          XIoPoint_access(&pt) == XIoAccess_Read);
+    CHECK("role 按声明生效", XIoPoint_role(&pt) == 7u);
+    CHECK("块归属按声明生效", XIoPoint_blockId(&pt) == 0u);
+    XClassDeinit((XClass*)&pt);
+
+    /* 组登记口径：role 是组内下标——占用与越界都在 addPoint 暴露。 */
+    grp = XIoDataGroup_create();
+    link = XMemoryLink_create();
+    CHECK("基础夹具装配", grp && link &&
+          XIoAssembly_mount(grp, (XIoLink*)link, &kValveTable));
+    CHECK("声明点登记组托管", XIoDataGroup_addPoint(grp, &spec) != NULL);
+    CHECK("声明点在组内", XIoDataGroup_pointAt(grp, 7u) != NULL);
+    CHECK("role 占用拒绝", XIoDataGroup_addPoint(grp, &dupSpec) == NULL);
+    CHECK("role 越界拒绝", XIoDataGroup_addPoint(grp, &oobSpec) == NULL);
+    XClassDelete(grp);
+    XClassDelete((XClass*)link);
+}
+
+/* None 口径：出口写落定成功即推断到位（全异步：完成晚于受理） */
 static void test_noneModeSync(void)
 {
     ValveFixture fx;
     XSolenoidValve* valve = XSolenoidValve_create();
+    uint8_t line = 0xFFu;
 
-    fixtureInit(&fx, false);
+    fixtureInit(&fx);
     resetFlags();
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_stateChanged_signal), onStateChanged2);
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_opened_signal), onOpened2);
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_closed_signal), onClosed2);
 
-    CHECK("挂接出口", XSolenoidValve_attachOutput(valve, fx.grp, (XIoPoint*)&fx.out));
+    CHECK("挂接出口", XSolenoidValve_attachOutput(valve, fx.grp, fxPoint(&fx, 1)));
     CHECK("挂接后 Unknown", g_lastState == XSolenoidValveState_Unknown);
     CHECK("开阀受理", XSolenoidValve_open(valve));
-    CHECK("None 口径同步开到位", g_lastState == XSolenoidValveState_Open && g_opened);
-    CHECK("测试点已驱动有效态", fx.link->m_last == true);
+    /* 全异步契约：完成晚于写调用返回——受理返回时仍在途，尚未到位。 */
+    CHECK("受理时仍在途（完成晚于调用返回）",
+          XSolenoidValve_state(valve) == XSolenoidValveState_Opening && !g_opened);
+    spinMs(20);
+    CHECK("None 口径写落定开到位", g_lastState == XSolenoidValveState_Open && g_opened);
+    CHECK("出口已驱动到线上（开）", XMemoryLink_writeCount(fx.link) == 1 &&
+          fxWrittenByte(&fx, 0, &line) && line != 0u);
     CHECK("关阀受理", XSolenoidValve_close(valve));
-    CHECK("None 口径同步关到位", g_lastState == XSolenoidValveState_Closed && g_closed);
-    CHECK("测试点已驱动无效态", fx.link->m_last == false);
+    spinMs(20);
+    CHECK("None 口径写落定关到位", g_lastState == XSolenoidValveState_Closed && g_closed);
+    CHECK("出口已驱动到线上（关）", XMemoryLink_writeCount(fx.link) == 2 &&
+          fxWrittenByte(&fx, 1, &line) && line == 0u);
+    /* 此刻阀在 Closed。全异步契约下「立即到位」只在**已开位**上才与幂等
+     * 自洽（受理后状态是 Opening，完成晚于调用返回——前段已断言），故先
+     * 做一次真实重开（第 3 次驱动）落定到开位，再在开位上验证幂等语义
+     * （XSolenoidValve.h：已在开位时 open 幂等返回 true、不重复驱动出口）。 */
+    CHECK("关位后重开受理", XSolenoidValve_open(valve));
+    spinMs(20);
+    CHECK("关位后重开到位", XSolenoidValve_state(valve) == XSolenoidValveState_Open);
     CHECK("开位幂等", XSolenoidValve_open(valve) &&
-          g_lastState == XSolenoidValveState_Open);
+          XSolenoidValve_state(valve) == XSolenoidValveState_Open);
+    spinMs(20);
+    CHECK("幂等不重驱动出口", XMemoryLink_writeCount(fx.link) == 3);
     CHECK("isFullyOpen/isFullyClosed", XSolenoidValve_isFullyOpen(valve) == true &&
           XSolenoidValve_isFullyClosed(valve) == false);
     XClassDelete(valve);
     fixtureDeinit(&fx);
 }
 
+/* DualLimit 口径：限位喂块推进状态机，写落定不直接判到位 */
 static void test_dualLimitProgress(void)
 {
     ValveFixture fx;
     XSolenoidValve* valve = XSolenoidValve_create();
 
-    fixtureInit(&fx, false);
+    fixtureInit(&fx);
     resetFlags();
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_stateChanged_signal), onStateChanged2);
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_opened_signal), onOpened2);
@@ -302,30 +293,40 @@ static void test_dualLimitProgress(void)
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_errorOccurred_signal), onError2);
 
     CHECK("双限位挂接", XSolenoidValve_attachFeedback_2(valve, fx.grp,
-          (XIoPoint*)&fx.mol, (XIoPoint*)&fx.mcl));
+          fxPoint(&fx, 2), fxPoint(&fx, 3)));
     CHECK("反馈口径切换", XSolenoidValve_setFeedbackMode(valve,
           XSolenoidValveFeedbackMode_DualLimit));
     XSolenoidValve_setTimeoutMs(valve, 0);   /* 本用例关监督，专心测限位 */
-    CHECK("挂接出口", XSolenoidValve_attachOutput(valve, fx.grp, (XIoPoint*)&fx.out));
+    CHECK("挂接出口", XSolenoidValve_attachOutput(valve, fx.grp, fxPoint(&fx, 1)));
     CHECK("播种：双限位无效为 Unknown", g_lastState == XSolenoidValveState_Unknown);
 
     CHECK("开阀受理进入 Opening", XSolenoidValve_open(valve) &&
           g_lastState == XSolenoidValveState_Opening);
-    mockInputSet(fx.grp, 2, true);
+    spinMs(20);   /* 写落定到达：DualLimit 口径不因落定判到位 */
+    CHECK("落定不代替限位（仍 Opening）",
+          g_lastState == XSolenoidValveState_Opening);
+    mockLimitsSet(&fx, true, false);
+    spinMs(20);
     CHECK("开到位输入推进 Open", g_lastState == XSolenoidValveState_Open && g_opened);
 
     CHECK("关阀受理进入 Closing", XSolenoidValve_close(valve) &&
           g_lastState == XSolenoidValveState_Closing);
-    mockInputSet(fx.grp, 2, false);
+    spinMs(20);
+    mockLimitsSet(&fx, false, false);
+    spinMs(20);
     CHECK("在途双无效保持 Closing", g_lastState == XSolenoidValveState_Closing);
-    mockInputSet(fx.grp, 3, true);
+    mockLimitsSet(&fx, false, true);
+    spinMs(20);
     CHECK("关到位输入推进 Closed", g_lastState == XSolenoidValveState_Closed && g_closed);
 
-    mockInputSet(fx.grp, 3, false);
+    mockLimitsSet(&fx, false, false);
+    spinMs(20);
     CHECK("稳态位置丢失转 Unknown", g_lastState == XSolenoidValveState_Unknown);
-    mockInputSet(fx.grp, 2, true);
+    mockLimitsSet(&fx, true, false);
+    spinMs(20);
     CHECK("外部造成开位同样发布", g_lastState == XSolenoidValveState_Open && g_opened);
-    mockInputSet(fx.grp, 3, true);
+    mockLimitsSet(&fx, true, true);
+    spinMs(20);
     CHECK("双限位矛盾上报错误", g_errorSeen &&
           g_lastError == XSolenoidValveError_LimitContradiction);
     CHECK("双限位矛盾转 Fault", g_lastState == XSolenoidValveState_Fault);
@@ -333,21 +334,22 @@ static void test_dualLimitProgress(void)
     fixtureDeinit(&fx);
 }
 
+/* 在途动作监督：限位一直不回来 ⇒ 超时守护转 Fault；Fault 可复位重试 */
 static void test_commandTimeout(void)
 {
     ValveFixture fx;
     XSolenoidValve* valve = XSolenoidValve_create();
 
-    fixtureInit(&fx, false);
+    fixtureInit(&fx);
     resetFlags();
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_stateChanged_signal), onStateChanged2);
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_commandTimeout_signal), onTimeout2);
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_errorOccurred_signal), onError2);
 
-    XSolenoidValve_attachFeedback_2(valve, fx.grp, (XIoPoint*)&fx.mol, (XIoPoint*)&fx.mcl);
+    XSolenoidValve_attachFeedback_2(valve, fx.grp, fxPoint(&fx, 2), fxPoint(&fx, 3));
     XSolenoidValve_setFeedbackMode(valve, XSolenoidValveFeedbackMode_DualLimit);
     CHECK("设置监督超时", XSolenoidValve_setTimeoutMs(valve, 60));
-    XSolenoidValve_attachOutput(valve, fx.grp, (XIoPoint*)&fx.out);
+    XSolenoidValve_attachOutput(valve, fx.grp, fxPoint(&fx, 1));
 
     CHECK("开阀受理", XSolenoidValve_open(valve));
     spinMs(300);
@@ -356,44 +358,53 @@ static void test_commandTimeout(void)
     CHECK("Timeout 错误上报", g_errorSeen &&
           g_lastError == XSolenoidValveError_Timeout);
     CHECK("Fault 后可复位重试（关阀）", XSolenoidValve_close(valve));
-    mockInputSet(fx.grp, 3, true);
+    mockLimitsSet(&fx, false, true);
+    spinMs(20);
     CHECK("重试后关到位", g_lastState == XSolenoidValveState_Closed);
     XClassDelete(valve);
     fixtureDeinit(&fx);
 }
 
+/* 写失败两路：当场拒绝（请求号 0）判 Fault；落定非 Ok 在途判 Fault */
 static void test_writeFailures(void)
 {
     ValveFixture fx;
     XSolenoidValve* valve = XSolenoidValve_create();
 
-    fixtureInit(&fx, false);
+    fixtureInit(&fx);
     resetFlags();
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_stateChanged_signal), onStateChanged2);
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_errorOccurred_signal), onError2);
-    XSolenoidValve_attachOutput(valve, fx.grp, (XIoPoint*)&fx.out);
+    XSolenoidValve_attachOutput(valve, fx.grp, fxPoint(&fx, 1));
 
-    fx.link->m_failSync = true;
+    /* 当场拒绝注入：停组 ⇒ 链路停 ⇒ writeBool 返回 0（链路拒收路径）。 */
+    XIoDataGroup_stop(fx.grp);
     CHECK("同步拒绝返回 false", !XSolenoidValve_open(valve));
     CHECK("同步拒绝转 Fault", g_lastState == XSolenoidValveState_Fault);
     CHECK("WriteRejected 上报", g_errorSeen &&
           g_lastError == XSolenoidValveError_WriteRejected);
+    XIoDataGroup_start(fx.grp);
 
     XSolenoidValve_setFeedbackMode(valve, XSolenoidValveFeedbackMode_DualLimit);
-    fx.link->m_failAsync = true;
+    /* 落定失败注入：之后每次写以 Timeout 落定（受理 ≠ 成功）。 */
+    XMemoryLink_setWriteResult(fx.link, (int)XIoStatus_Timeout, 0);
     CHECK("异步失败仍算受理", XSolenoidValve_open(valve));
-    CHECK("writeDone(false) 在途判 Fault", g_lastState == XSolenoidValveState_Fault &&
+    CHECK("受理时未判故障（完成晚于受理）",
+          g_lastState == XSolenoidValveState_Opening);
+    spinMs(20);
+    CHECK("写落定失败在途判 Fault", g_lastState == XSolenoidValveState_Fault &&
           g_lastError == XSolenoidValveError_WriteFailed);
     XClassDelete(valve);
     fixtureDeinit(&fx);
 }
 
+/* 未挂接拒绝 + 解挂后组信号隔离（阀退订后落定/写不再影响状态机） */
 static void test_notAttachedAndDetach(void)
 {
     ValveFixture fx;
     XSolenoidValve* valve = XSolenoidValve_create();
 
-    fixtureInit(&fx, false);
+    fixtureInit(&fx);
     resetFlags();
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_stateChanged_signal), onStateChanged2);
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_errorOccurred_signal), onError2);
@@ -402,13 +413,17 @@ static void test_notAttachedAndDetach(void)
     CHECK("NotAttached 上报", g_errorSeen &&
           g_lastError == XSolenoidValveError_NotAttached);
 
-    CHECK("挂接出口", XSolenoidValve_attachOutput(valve, fx.grp, (XIoPoint*)&fx.out));
+    CHECK("挂接出口", XSolenoidValve_attachOutput(valve, fx.grp, fxPoint(&fx, 1)));
     CHECK("开阀", XSolenoidValve_open(valve));
+    spinMs(20);
+    CHECK("开阀已到位", XSolenoidValve_state(valve) == XSolenoidValveState_Open);
     CHECK("解挂出口", XSolenoidValve_detachOutput(valve));
     {
         XSolenoidValveState before = XSolenoidValve_state(valve);
-        /* 解挂后出口落定信号仍会经组发射（点还在组内），但阀已退订 → 隔离 */
-        XIoChannelGroup_completeWrite(fx.grp, 1, false);
+        /* 解挂后出口落定信号仍会经组发射（组内直接写一条），但阀已退订
+         * ⇒ 状态机不受影响（隔离）。 */
+        (void)XIoDataGroup_writeBool(fx.grp, 1u, false);
+        spinMs(20);
         CHECK("解挂后出口信号被隔离",
               XSolenoidValve_state(valve) == before &&
               XSolenoidValve_state(valve) == XSolenoidValveState_Open);
@@ -424,7 +439,7 @@ static void test_feedbackEdgeCases(void)
     ValveFixture fx;
     XSolenoidValve* valve = XSolenoidValve_create();
 
-    fixtureInit(&fx, false);
+    fixtureInit(&fx);
     resetFlags();
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_stateChanged_signal), onStateChanged2);
     XObject_connect_2((XObject*)valve, XSignal(XSolenoidValve_opened_signal), onOpened2);
@@ -433,21 +448,23 @@ static void test_feedbackEdgeCases(void)
 
     CHECK("双空反馈挂接拒绝", !XSolenoidValve_attachFeedback_2(valve, fx.grp, NULL, NULL));
     CHECK("单限位挂接成功", XSolenoidValve_attachFeedback_2(valve, fx.grp,
-          (XIoPoint*)&fx.mol, NULL));
+          fxPoint(&fx, 2), NULL));
     CHECK("反馈口径切换", XSolenoidValve_setFeedbackMode(valve,
           XSolenoidValveFeedbackMode_DualLimit));
     XSolenoidValve_setTimeoutMs(valve, 0);
-    CHECK("挂接出口", XSolenoidValve_attachOutput(valve, fx.grp, (XIoPoint*)&fx.out));
+    CHECK("挂接出口", XSolenoidValve_attachOutput(valve, fx.grp, fxPoint(&fx, 1)));
     CHECK("播种：单限位无效为 Unknown", g_lastState == XSolenoidValveState_Unknown);
 
-    /* DualLimit 下无限位推不开：writeDone 不判到位 */
+    /* DualLimit 下无限位推不开：写落定成功也不判到位 */
     CHECK("开阀受理", XSolenoidValve_open(valve));
+    spinMs(20);
     CHECK("DualLimit 下无开限位仍 Opening", g_lastState == XSolenoidValveState_Opening);
 
-    /* 切回 None：口径即时生效，下一条命令由出口确认推断到位 */
+    /* 切回 None：口径即时生效，下一条命令由出口落定推断到位 */
     CHECK("切回 None 口径", XSolenoidValve_setFeedbackMode(valve,
           XSolenoidValveFeedbackMode_None));
     CHECK("关阀受理", XSolenoidValve_close(valve));
+    spinMs(20);
     CHECK("None 口径关到位", g_lastState == XSolenoidValveState_Closed && g_closed);
     CHECK("关位幂等", XSolenoidValve_close(valve) &&
           g_lastState == XSolenoidValveState_Closed);
@@ -461,7 +478,7 @@ static void test_paramsAndGetters(void)
     ValveFixture fx;
     XSolenoidValve* valve = XSolenoidValve_create();
 
-    fixtureInit(&fx, false);
+    fixtureInit(&fx);
     resetFlags();
     /* 观测 errorOccurred：本段要断言"未挂出口时必须报 NotAttached"，
      * 没有订阅就看不到错误沿（各用例的信号连接不跨作用域）。 */
@@ -512,9 +529,9 @@ static void test_paramsAndGetters(void)
     CHECK("NULL open 失败", !XSolenoidValve_open(NULL));
     CHECK("NULL close 失败", !XSolenoidValve_close(NULL));
     CHECK("NULL 挂出口失败", !XSolenoidValve_attachOutput(NULL, fx.grp,
-                                                           (XIoPoint*)&fx.out));
+                                                           fxPoint(&fx, 1)));
     CHECK("NULL 挂反馈失败", !XSolenoidValve_attachFeedback_2(NULL, fx.grp,
-                                                              (XIoPoint*)&fx.mol,
+                                                              fxPoint(&fx, 2),
                                                               NULL));
     CHECK("NULL 解挂出口失败", !XSolenoidValve_detachOutput(NULL));
     CHECK("NULL 解挂反馈失败", !XSolenoidValve_detachFeedback(NULL));
@@ -540,11 +557,9 @@ int XIndustryValveTest_run(void)
     bool owned;
 
     /* [单例所有权] XCoreApplication 是进程单例：create 在已有实例时**原样
-     * 返回 g_app**（XCoreApplication.c:115-116）。--test 路径下 main 已在
-     * 入口建好实例并对它负责（main.c:376 的 XClassDelete(app)），本函数若
-     * 无条件 XClassDelete 会把同一个对象删两次——实测退出时段错误，栈为
-     * XClass_deinit_base ← XClass_delete_base ← main+0x4ac。故只删除自己
-     * 创建的实例（创建前 instance() 为空），借用的实例留给 main 收。 */
+     * 返回 g_app**。--test 路径下 main 已在入口建好实例并对它负责，本函数
+     * 若无条件 XClassDelete 会把同一个对象删两次——实测退出时段错误。故只
+     * 删除自己创建的实例（创建前 instance() 为空），借用的实例留给 main 收。 */
     owned = (XCoreApplication_instance() == NULL);
     app = XCoreApplication_create(0, NULL);
     if (!app) {

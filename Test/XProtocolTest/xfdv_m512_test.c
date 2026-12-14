@@ -2,10 +2,15 @@
  * @file       xfdv_m512_test.c
  * @brief      511M/512M/513M 双站混合总线 XVfd 通道化设备层闭环测试。
  * @details    [2026-11-01 通道化重构] 拓扑：
- *               Python 双站模拟器（mbtest_m512_slave.py，一条 pty 上两个站号）
- *               → XModbusRtuSerialClient（一个总线主站）
- *               → XModbusHub（两站各自映射段，虚拟地址隔离）
- *               → XModbusPoint × N → XIoChannelGroup → XVfdM512 × 2。
+ *               进程内双站 TCP 模拟器（xvfd_slave_emu.h，每站独立 server/client）
+ *               → XModbusTcpClient × 2
+ *               → XModbusHub（两站各自设备，虚拟地址隔离）
+ *               → XModbusLink × 2（每台从站一条链路）
+ *               → XIoDataGroup × 2 → XVfdM512 × 2。
+ *             [2026-12-06 XIoData 第 4 代] 装配改按品牌声明表
+ *               （XVfdM512_ioTable：块 = XModbusBlockAddr + 周期，点 = role →
+ *               块内偏移 + 数据描述），XVfdDevice_mount 一次装完；参数点已全部
+ *               预声明（role = XVFD_PARAM_ROLE_BASE + paramId），不再惰性挂载。
  *             覆盖：
  *               ①上线 + 双站快照（站号隔离）；
  *               ②调速：Hz→最大频率百分比→1000H（P0.10 换算）双站独立；
@@ -39,8 +44,7 @@
 #include "XModbusDevice.h"
 #include "XVariant.h"
 #include "XString.h"
-#include "XChannel/XModbusLink.h"
-#include "XChannel/XChannelAssembly.h"
+#include "XModbus/XModbusLink.h"
 #include "xvfd_harness.h"
 #include "xvfd_slave_emu.h"
 #include "XVfd/XVfdM512.h"
@@ -104,34 +108,6 @@ static void pump(int ms)
     }
 }
 
-/** @brief 泵到指定运行态（或超时）。
- *  @details Hub 每拍只发**一个**读组，状态组要等轮转一圈才回填；固定
- *           pump(1500) 在负载/ASan 下常等不到下一圈（状态仍是旧值）⇒
- *           用例按固定时延判"命令没生效"是**夹具假红**。改为轮询等待，
- *           超时仍返回 false 暴露真实不生效。 */
-static bool waitRunState(XVfdDevice* dev, int want, int timeoutMs)
-{
-    const uint64_t deadline = XDateTime_currentMSecsSinceEpoch() +
-                              (uint64_t)timeoutMs;
-    while (XDateTime_currentMSecsSinceEpoch() < deadline) {
-        const XVfdStatus* s = XVfdDevice_status_const(dev);
-        if (s && s->m_runState == want) return true;
-        pump(20);
-    }
-    {
-        const XVfdStatus* s = XVfdDevice_status_const(dev);
-        printf("  [dbg] waitRunState timeout want=%d got=%d rawWord=%u valid=%d "
-               "out=%.2f set=%.2f | emu0:2000=%u 3000=%u emu1:2000=%u 3000=%u\n",
-               want, s ? (int)s->m_runState : -1,
-               s ? (unsigned)s->m_rawStateWord : 0, s ? (int)s->m_valid : 0,
-               s ? s->m_outputFreqHz : 0.0, s ? s->m_setFreqHz : 0.0,
-               (unsigned)xvfdEmuGet(&g_emu[0], 0x2000),
-               (unsigned)xvfdEmuGet(&g_emu[0], 0x3000),
-               (unsigned)xvfdEmuGet(&g_emu[1], 0x2000),
-               (unsigned)xvfdEmuGet(&g_emu[1], 0x3000));
-    }
-    return false;
-}
 
 /**
  * @brief 统计 fd 表里**定时器** fd 占用数（回归锁用）。
@@ -165,6 +141,71 @@ static bool waitIdle(XVfdDevice* dev, int timeoutMs)
 {
     const uint64_t deadline = (uint64_t)XDateTime_currentMSecsSinceEpoch() + (uint64_t)timeoutMs;
     while (XVfdDevice_isBusy(dev)) {
+        pump(50);
+        if ((uint64_t)XDateTime_currentMSecsSinceEpoch() >= deadline) return false;
+    }
+    return true;
+}
+
+/* [第 4 代时序口] 全异步契约下「受理」与「完成」分离：写完成、快照到达、
+ * 参数回包的时刻都不再确定，固定 pump(N) 在慢环境（本机 TCP 环回抖动）
+ * 下会不够。以下条件等待一律「泵事件直到条件成立或超时」，超时返回
+ * false 由断言兜住——超时窗口放宽到 8s，测试更慢但不再看运气。 */
+
+static bool waitStatus(int idx, int timeoutMs)
+{
+    const uint64_t deadline = (uint64_t)XDateTime_currentMSecsSinceEpoch() + (uint64_t)timeoutMs;
+    while (g_d[idx].statusCount == 0) {
+        pump(50);
+        if ((uint64_t)XDateTime_currentMSecsSinceEpoch() >= deadline) return false;
+    }
+    return true;
+}
+
+static bool waitRunState(int idx, XVfdRunState expected, int timeoutMs)
+{
+    const uint64_t deadline = (uint64_t)XDateTime_currentMSecsSinceEpoch() + (uint64_t)timeoutMs;
+    while (XVfdDevice_status_const(g_dev[idx])->m_runState != expected) {
+        pump(50);
+        if ((uint64_t)XDateTime_currentMSecsSinceEpoch() >= deadline) return false;
+    }
+    return true;
+}
+
+static bool waitFaulted(int idx, int timeoutMs)
+{
+    const uint64_t deadline = (uint64_t)XDateTime_currentMSecsSinceEpoch() + (uint64_t)timeoutMs;
+    while (!XVfdDevice_status_const(g_dev[idx])->m_faulted) {
+        pump(50);
+        if ((uint64_t)XDateTime_currentMSecsSinceEpoch() >= deadline) return false;
+    }
+    return true;
+}
+
+static bool waitFaultCleared(int idx, int timeoutMs)
+{
+    const uint64_t deadline = (uint64_t)XDateTime_currentMSecsSinceEpoch() + (uint64_t)timeoutMs;
+    while (XVfdDevice_status_const(g_dev[idx])->m_faultCode != 0) {
+        pump(50);
+        if ((uint64_t)XDateTime_currentMSecsSinceEpoch() >= deadline) return false;
+    }
+    return true;
+}
+
+static bool waitParamRead(int idx, int timeoutMs)
+{
+    const uint64_t deadline = (uint64_t)XDateTime_currentMSecsSinceEpoch() + (uint64_t)timeoutMs;
+    while (g_d[idx].paramReadCount == 0) {
+        pump(50);
+        if ((uint64_t)XDateTime_currentMSecsSinceEpoch() >= deadline) return false;
+    }
+    return true;
+}
+
+static bool waitParamWrite(int idx, int timeoutMs)
+{
+    const uint64_t deadline = (uint64_t)XDateTime_currentMSecsSinceEpoch() + (uint64_t)timeoutMs;
+    while (g_d[idx].paramWriteCount == 0) {
         pump(50);
         if ((uint64_t)XDateTime_currentMSecsSinceEpoch() >= deadline) return false;
     }
@@ -228,14 +269,10 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     XvfdHarness harness;
     XVfdM512* m1 = NULL;
     XVfdM512* m2 = NULL;
-    const XVfdPointSpec* specs = NULL;
-    const XVfdParamDesc* params = NULL;
-    const XVfdCommGroup* groups = NULL;
+    const XIoTable* table = NULL;
     const XVfdUnitProtocol* protocol = NULL;
-    const XVfdBindTable* bind = NULL;
-    int specCount = 0;
+    const XVfdParamDesc* params = NULL;
     int paramCount = 0;
-    int groupCount = 0;
     int idMaxFreq = -1;
     int idJogFreq = -1;
     int devId[2] = { -1, -1 };
@@ -279,7 +316,7 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     }
     pump(300);
 
-    /* ---------- 装配：一 Hub 两站 + 两组点 + 两台设备 ---------- */
+    /* ---------- 装配：一 Hub 两站 + 每站一条链路/一组 + 两台设备 ---------- */
     g_case = "assemble";
     CHECK(xvfdHarnessInit(&harness), "脚手架初始化");
     devId[0] = xvfdHarnessAddStation(&harness, (XModbusClient*)client[0], 1, "m512-u1");
@@ -295,44 +332,40 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     g_devObj[0] = (XObject*)m1;
     g_devObj[1] = (XObject*)m2;
 
-    /* [2026-11-02 多站] 每台设备挂自己的通道组：role 是组内下标，两台变频器
-     * 都有 StatusWord/FaultCode 等同名语义槽，共用一组必然冲突。 */
-    CHECK(XVfdDevice_attach(g_dev[0], xvfdHarnessStationGroup(&harness, devId[0], 1)) &&
-          XVfdDevice_attach(g_dev[1], xvfdHarnessStationGroup(&harness, devId[1], 2)),
-          "两设备各自挂接独立通道组");
-    specs = XVfdM512_pointSpecs(&specCount);
-    specs = XVfdM512_pointSpecs(&specCount);
+    /* [2026-12-06 第 4 代] 地址/周期/约束全在品牌声明表（单一事实源）。 */
+    table = XVfdM512_ioTable();
+    protocol = XVfdM512_unitProtocol();
     params = XVfdM512_paramDescs(&paramCount);
-    /* [2026-11-02 分层收口] 地址/组表/约束来自绑定层（品牌主文件只存语义）。 */
-    bind = XVfdM512_modbusBinding();
-    groups = bind->m_groups;
-    groupCount = bind->m_groupCount;
-    protocol = bind->m_protocol;
-    CHECK(groupCount > 0 && protocol != NULL, "品牌通信组表与从站约束可取");
-    /* 按通信组装配：组段惰性建（只建用到的组）+ 语义点 + 从站约束。 */
-    CHECK(xvfdHarnessMountBrand(&harness, g_dev[0], devId[0], 1, groups, groupCount,
-                                specs, specCount, protocol, bind),
-          "站1 按通信组装配（组段+点+约束）");
-    CHECK(xvfdHarnessMountBrand(&harness, g_dev[1], devId[1], 2, groups, groupCount,
-                                specs, specCount, protocol, bind),
-          "站2 按通信组装配（虚拟地址隔离）");
+    CHECK(table != NULL && table->m_blockCount > 0 && protocol != NULL,
+          "品牌声明表与从站约束可取");
+    /* 按声明表装配：XVfdDevice_mount 一次装完（块+点+调度+语义槽绑定），
+     * 从站约束经 XModbusLink_setUnitLimits 下发；虚拟地址由链路分配。 */
+    CHECK(xvfdHarnessMount(&harness, g_dev[0], devId[0], 1, table, protocol),
+          "站1 按声明表装配（块+点+约束+挂接）");
+    CHECK(xvfdHarnessMount(&harness, g_dev[1], devId[1], 2, table, protocol),
+          "站2 按声明表装配（虚拟地址隔离）");
+    /* [2026-11-02 多站] 每台设备一条独立链路 + 独立通道组：role 是组内下标，
+     * 两台变频器都有 StatusWord/FaultCode 等同名语义槽，共用一组必然冲突。 */
+    CHECK(harness.m_stations[0].m_group != NULL &&
+          harness.m_stations[1].m_group != NULL &&
+          harness.m_stations[0].m_group != harness.m_stations[1].m_group,
+          "两设备各自挂接独立通道组");
     CHECK(paramCount >= 12, "参数描述表规模（核心集）");
-    /* 参数下标按**绑定表地址**定位（表可重排，断言不写死下标；
-     * [2026-11-02 分层收口] 参数描述表不再存地址，地址在绑定层）。 */
+    /* 参数下标按**参数描述表名称里的手册码**定位（表可重排，断言不写死下标；
+     * [2026-12-06 第 4 代] 地址已从描述表移入声明表，名称里保留手册码）。 */
     for (i = 0; i < paramCount; ++i) {
-        XVfdParamBinding pb;
-        if (!XVfdBind_findParam(bind, (uint16_t)i, &pb)) continue;
-        if (pb.m_addr == XVfdM512_AddrMaxFreq) idMaxFreq = i;
-        if (pb.m_addr == XVfdM512_AddrJogFreq) idJogFreq = i;
+        const char* nm = params[i].m_name;
+        if (!nm) continue;
+        if (strncmp(nm, "P0.10", 5) == 0) idMaxFreq = i;
+        if (strncmp(nm, "P8.00", 5) == 0) idJogFreq = i;
     }
     CHECK(idMaxFreq >= 0 && idJogFreq >= 0, "参数表含 P0.10 最大频率与 P8.00 点动频率");
-    /* 参数点**按需**绑定：全量映射会把读帧数撑爆（本型号 28 组 → 29 帧/圈）。 */
-    CHECK(xvfdHarnessMountParamBrand(&harness, g_dev[1], devId[1], 2, groups, groupCount,
-                                     &params[idMaxFreq], (uint16_t)idMaxFreq),
-          "站2 装配 P0.10 参数点");
-    CHECK(xvfdHarnessMountParamBrand(&harness, g_dev[1], devId[1], 2, groups, groupCount,
-                                     &params[idJogFreq], (uint16_t)idJogFreq),
-          "站2 装配 P8.00 参数点");
+    /* 参数点**已全部预声明**在表里（role = XVFD_PARAM_ROLE_BASE + paramId，
+     * 落在周期为 0 的按需块），mount 一并绑定，不再惰性挂载。 */
+    CHECK(XVfdDevice_paramPoint(g_dev[1], (uint16_t)idMaxFreq) != NULL,
+          "站2 P0.10 参数点已随声明表预挂载");
+    CHECK(XVfdDevice_paramPoint(g_dev[1], (uint16_t)idJogFreq) != NULL,
+          "站2 P8.00 参数点已随声明表预挂载");
     CHECK(XVfdDevice_hasCapability(g_dev[0], XVfdCap_Jog), "能力位图：点动（511M 族特有）");
     CHECK(XVfdDevice_hasCapability(g_dev[1], XVfdCap_ParamAccess), "能力位图：参数通道");
 
@@ -358,21 +391,20 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     XVfdDevice_setStatusInterval(g_dev[0], 100);
     XVfdDevice_setStatusInterval(g_dev[1], 100);
 
-    xvfdHarnessStart(&harness, 20);
-    /* [零遍历取证] 旧实现每个点各订阅一次 Hub 信号，M512 单设备 66 点
-     * 即 66 条连接、每次值变化 66 次回调。现由 XModbusLink 统一订阅：
-     * 无论挂多少点，每设备恒为 2 条（valueChanged + writeCompleted）。
-     * 注意时机：订阅在链路 Start 时建立，Start 在 xvfdHarnessStart 里发生。 */
+    xvfdHarnessStart(&harness);
+    /* [零遍历取证] 旧实现每个点各登记一次 role→地址，M512 单设备 66 点
+     * 即 66 条链路登记。现由声明表整表装配：无论挂多少点，每台链路恒登记
+     * 「表的块数」段（一块 = 一帧）。 */
     {
         int si;
         for (si = 0; si < 2; ++si) {
             XModbusLink* lk = harness.m_stations[si].m_link;
-            CHECK(lk && XModbusLink_subscriptionCount(lk) == 2,
-                  si == 0 ? "站1 链路订阅数 = 2（非 66）"
-                          : "站2 链路订阅数 = 2（非 66）");
+            CHECK(lk && XModbusLink_boundCount(lk) == table->m_blockCount,
+                  si == 0 ? "站1 链路登记块数 = 声明表块数（不随点数增长）"
+                          : "站2 链路登记块数 = 声明表块数（不随点数增长）");
         }
     }
-    tlog("Hub 双站段轮询启动（20ms；M512 通信组多，读组轮转一圈需数百 ms）");
+    tlog("双站通道组采集启动（周期取声明表；M512 块多，读组轮转一圈需数百 ms）");
 
     /* ---------- ⑧ 本轮语义修复回归（**不依赖「写落定」**） ---------- */
     /* ⑧a 故障码中文说明：纯查表（8000H 故障表），与传输层无关。 */
@@ -386,8 +418,9 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     CHECK(XVfdM512_faultText(0x1234) == NULL, "未知故障码无中文说明（返回 NULL）");
 
     /* ⑧b 命令源未切到通讯时 start 必须被**显式拒绝**（而不是被从站静默吞掉）。
-     * 现场条件用「P0.02=0（面板）」表达：Hub 映射段首次物化时按段默认值播种
-     * 缓存（默认 0），首拍轮询回来之前设备层读到的就是 0（≠ 2=通讯）。
+     * 现场条件用「P0.02=0（面板）」表达：首拍轮询回来之前设备层读到的
+     * 命令源不是 2=通讯（模拟器虽然预置了 2，但主站侧此刻还没有任何
+     * 一帧数据到达）。
      * 断言落在设备层的可观测行为上：start 返回 false + errorOccurred 信号 +
      * lastError=WriteRejected——三者都不依赖写帧是否在链路上落定。 */
     g_case = "cmdSourceRejected";
@@ -415,22 +448,22 @@ int XVfdM512Test_runEx(const char* ptyOverride)
      * 前者 OK、后者被拒。 */
     CHECK(XVfdM512_setCommandSourceComm((XVfdM512*)g_dev[0]),
           "站1 切命令源到通讯（P0.02=2）");
-    pump(700);
+    (void)waitIdle(g_dev[0], 5000);
     CHECK(XVfdM512_setCommandSourceComm((XVfdM512*)g_dev[1]),
           "站2 切命令源到通讯");
-    pump(700);
+    (void)waitIdle(g_dev[1], 5000);
     CHECK(XVfdM512_setFrequencySourceComm((XVfdM512*)g_dev[0]),
           "站1 切主频率源到通讯给定（P0.03=9）");
-    pump(700);
+    (void)waitIdle(g_dev[0], 5000);
     CHECK(XVfdM512_setFrequencySourceComm((XVfdM512*)g_dev[1]),
           "站2 切主频率源到通讯给定");
+    (void)waitIdle(g_dev[1], 5000);
     pump(1200);   /* 最后等一拍回读把缓存刷新到最终值 */
 
     /* ---------- ① 双站快照 ---------- */
     g_case = "pollStatus";
-    pump(2500);
-    CHECK(g_d[0].statusCount > 0, "站1 出快照");
-    CHECK(g_d[1].statusCount > 0, "站2 出快照");
+    CHECK(waitStatus(0, 8000) && g_d[0].statusCount > 0, "站1 出快照");
+    CHECK(waitStatus(1, 8000) && g_d[1].statusCount > 0, "站2 出快照");
     tlog("[dbg] dev0 runState=%d valid=%d mask=0x%llX outFreq=%.2f setFreq=%.2f",
          (int)XVfdDevice_status_const(g_dev[0])->m_runState,
          (int)XVfdDevice_status_const(g_dev[0])->m_valid,
@@ -439,7 +472,7 @@ int XVfdM512Test_runEx(const char* ptyOverride)
          XVfdDevice_status_const(g_dev[0])->m_setFreqHz);
     CHECK(XVfdDevice_status_const(g_dev[0])->m_runState == XVfdRunState_Stopped,
           "站1 初始 Stopped（3000H=3）");
-    CHECK(XVfdDevice_status_const(g_dev[1])->m_runState == XVfdRunState_Stopped,
+    CHECK(waitRunState(1, XVfdRunState_Stopped, 8000),
           "站2 初始 Stopped");
 
     /* ---------- ② 调速（Hz → 百分比 → 1000H） ---------- */
@@ -447,9 +480,9 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     g_d[0].doneCount = 0;
     g_d[1].doneCount = 0;
     CHECK(XVfdDevice_setFrequency(g_dev[0], 25.0), "站1 发起 25.0Hz");
-    pump(600);
+    (void)waitIdle(g_dev[0], 5000);
     CHECK(XVfdDevice_setFrequency(g_dev[1], 10.0), "站2 发起 10.0Hz");
-    pump(1500);
+    (void)waitIdle(g_dev[1], 5000);
     CHECK(g_d[0].lastOk && g_d[0].lastOp == (int)XVfdOperation_SetFrequency, "站1 设定完成");
     CHECK(g_d[1].lastOk && g_d[1].lastOp == (int)XVfdOperation_SetFrequency, "站2 设定完成");
     pump(800);
@@ -479,7 +512,7 @@ int XVfdM512Test_runEx(const char* ptyOverride)
           "50Hz 折算 1440rpm（反向换算一致）");
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_setSpeedRpm(g_dev[0], 720), "站1 按转速给定 720rpm");
-    pump(1500);
+    (void)waitIdle(g_dev[0], 5000);
     CHECK(g_d[0].lastOk && g_d[0].lastOp == (int)XVfdOperation_SetFrequency,
           "转速给定经频率通道落地（op=SetFrequency，比未被当成不支持）");
     pump(800);
@@ -493,19 +526,24 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     /* ---------- ③ 启停 ---------- */
     g_case = "startBoth";
     CHECK(XVfdDevice_start(g_dev[0], false), "站1 发起正转");
-    pump(500);
+    (void)waitIdle(g_dev[0], 5000);
     CHECK(XVfdDevice_start(g_dev[1], true), "站2 发起反转");
-    CHECK(waitRunState(g_dev[0], XVfdRunState_RunningForward, 8000),
+    (void)waitIdle(g_dev[1], 5000);
+    CHECK(waitRunState(0, XVfdRunState_RunningForward, 8000),
           "站1 正转（3000H=1）");
-    CHECK(waitRunState(g_dev[1], XVfdRunState_RunningReverse, 8000),
+    CHECK(waitRunState(1, XVfdRunState_RunningReverse, 8000),
+
           "站2 反转（3000H=2）");
 
     g_case = "stop";
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_stop(g_dev[0]), "站1 发起受控停机（2000H=6）");
-    CHECK(waitRunState(g_dev[0], XVfdRunState_Stopped, 8000),
-          "站1 停机完成且回到 Stopped");
-    CHECK(waitRunState(g_dev[1], XVfdRunState_RunningReverse, 2000),
+    (void)waitIdle(g_dev[0], 5000);
+    CHECK(g_d[0].lastOk, "站1 停机完成");
+    CHECK(waitRunState(0, XVfdRunState_Stopped, 8000),
+          "站1 回到 Stopped");
+    CHECK(XVfdDevice_status_const(g_dev[1])->m_runState == XVfdRunState_RunningReverse,
+
           "站2 仍在反转（站间隔离）");
 
     /* ---------- ③b 点动（正/反各一次；按住=命令字持续、松开=停机） ---------- */
@@ -514,23 +552,29 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     CHECK(XVfdDevice_hasCapability(g_dev[0], XVfdCap_Jog), "站1 具备点动能力");
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_jog(g_dev[0], false), "站1 正转点动（2000H=3）");
-    CHECK(waitRunState(g_dev[0], XVfdRunState_RunningForward, 8000),
-          "点动命令字落地且状态字为运行（3000H=1）");
+    (void)waitIdle(g_dev[0], 5000);
     CHECK(g_d[0].lastOk && g_d[0].lastOp == (int)XVfdOperation_Jog,
           "点动命令字落地（op=Jog）");
+    CHECK(waitRunState(0, XVfdRunState_RunningForward, 8000),
+          "正转点动后状态字为运行（3000H=1）");
     /* 松开：走受控停机（与服务端 hsfAppJogRelease 同口径）。 */
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_stop(g_dev[0]), "松开点动 → 受控停机");
-    CHECK(waitRunState(g_dev[0], XVfdRunState_Stopped, 8000),
+    (void)waitIdle(g_dev[0], 5000);
+    CHECK(waitRunState(0, XVfdRunState_Stopped, 8000),
+
           "松开点动后回到 Stopped");
     /* 反转点动：命令字 4。 */
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_jog(g_dev[0], true), "站1 反转点动（2000H=4）");
-    CHECK(waitRunState(g_dev[0], XVfdRunState_RunningReverse, 8000),
+    (void)waitIdle(g_dev[0], 5000);
+    CHECK(waitRunState(0, XVfdRunState_RunningReverse, 8000),
           "反转点动后状态字为反转（3000H=2）");
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_stop(g_dev[0]), "反转点动松开 → 受控停机");
-    CHECK(waitRunState(g_dev[0], XVfdRunState_Stopped, 8000),
+    (void)waitIdle(g_dev[0], 5000);
+    CHECK(waitRunState(0, XVfdRunState_Stopped, 8000),
+
           "反转点动松开后回到 Stopped");
     CHECK(waitRunState(g_dev[1], XVfdRunState_RunningReverse, 2000),
           "站1 点动全程站2 状态不受影响（站间隔离）");
@@ -538,8 +582,7 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     /* ---------- ④ 故障 ---------- */
     g_case = "fault";
     xvfdEmuM512InjectFault(&g_emu[0], 3);   /* E.oCdF 减速过电流 */
-    pump(2500);
-    CHECK(XVfdDevice_status_const(g_dev[0])->m_faulted, "站1 故障置位");
+    CHECK(waitFaulted(0, 8000), "站1 故障置位");
     CHECK(XVfdDevice_status_const(g_dev[0])->m_faultCode == 3, "站1 故障码 = 3");
     CHECK(XVfdM512_faultName(3) && strcmp(XVfdM512_faultName(3), "E.oCdE") == 0,
           "故障名映射 E.oCdE（手册附录1 面板码）");
@@ -551,17 +594,17 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     g_case = "resetFault";
     g_d[0].doneCount = 0;
     CHECK(XVfdDevice_resetFault(g_dev[0]), "站1 发起故障复位（2000H=7）");
-    pump(2000);
+    (void)waitIdle(g_dev[0], 5000);
     CHECK(g_d[0].lastOk, "站1 复位完成");
-    CHECK(XVfdDevice_status_const(g_dev[0])->m_faultCode == 0, "站1 故障清除");
+    CHECK(waitFaultCleared(0, 8000), "站1 故障清除");
 
     /* ---------- ⑥ 参数通道 ---------- */
     g_case = "paramRead";
     g_d[1].paramReadOk = false;
     g_d[1].paramReadCount = 0;
     CHECK(XVfdDevice_readParam(g_dev[1], (uint16_t)idMaxFreq), "站2 发起参数读 P0.10");
-    pump(500);
-    CHECK(g_d[1].paramReadOk && g_d[1].paramReadId == idMaxFreq, "站2 参数读完成");
+    CHECK(waitParamRead(1, 8000) && g_d[1].paramReadOk && g_d[1].paramReadId == idMaxFreq,
+          "站2 参数读完成");
     /* 2026-11-03 实机标定：P0.10 原始值 500 = 50.0Hz（0.1Hz 定点，见 XVfdM512_MaxFreqDiv） */
     CHECK(g_d[1].paramReadRaw == 500, "P0.10 回读 raw=500（50.0Hz）");
 
@@ -570,12 +613,13 @@ int XVfdM512Test_runEx(const char* ptyOverride)
     g_d[1].paramWriteCount = 0;
     CHECK(XVfdDevice_writeParam(g_dev[1], (uint16_t)idJogFreq, 300),
           "站2 发起参数写 P8.00=300（3.00Hz）");
-    pump(1500);
-    CHECK(g_d[1].paramWriteOk && g_d[1].paramWriteId == idJogFreq, "站2 参数写完成");
+    CHECK(waitParamWrite(1, 8000) && g_d[1].paramWriteOk && g_d[1].paramWriteId == idJogFreq,
+          "站2 参数写完成");
     g_d[1].paramReadOk = false;
+    g_d[1].paramReadCount = 0;
     CHECK(XVfdDevice_readParam(g_dev[1], (uint16_t)idJogFreq), "站2 回读 P8.00");
-    pump(1000);
-    CHECK(g_d[1].paramReadOk && g_d[1].paramReadRaw == 300, "P8.00 回读 = 300（写入一致）");
+    CHECK(waitParamRead(1, 8000) && g_d[1].paramReadOk && g_d[1].paramReadRaw == 300,
+          "P8.00 回读 = 300（写入一致）");
 
     /* ---------- ⑦ 约束标注 ---------- */
     g_case = "paramAccess";
@@ -598,24 +642,39 @@ int XVfdM512Test_runEx(const char* ptyOverride)
                                                       -10.0, 0, -10000, 10000);
         CHECK(raw == expect && raw < 0,
               "负频率换算为负的百分比码（-10Hz / 基准 → 补码原码）");
-        CHECK(XVfdDevice_writeRole(g_dev[0], XVfdRole_FreqSet, raw),
+        /* [2026-12-06 第 4 代标度] writeRole 下发的是**点的工程值**（声明表
+         * 给 FreqSet 的数据描述 NUMDEN(1,100) 已约定 点值 = 原生码 ÷100 =
+         * 百分比）；组编码时工程值 ×100 还原成 ±10000 原生码。故这里写
+         * 原生码 ÷100（-2000 → -20），落盘寄存器仍是 -2000 = 0xF830。 */
+        CHECK(XVfdDevice_writeRole(g_dev[0], XVfdRole_FreqSet,
+                                   raw / XVfdM512_FreqPercentDiv),
               "写负频率给定（语义槽写）");
         {
-            /* [2026-11-02] 点不再持有链路地址：改由链路反查 role → (区, 地址)。 */
+            /* [2026-12-06 第 4 代] 虚拟地址由链路按块分配：role → 声明表点
+             * （块 id + 块内偏移）→ XModbusLink_queryBlock 拿虚拟区间，
+             * 虚拟寄存器地址 = 区间起点 + 偏移÷2（寄存器每格 2 字节）。 */
             XIoPoint* fp = XVfdDevice_point(g_dev[0], XVfdRole_FreqSet);
+            const XIoPointSpec* ps = NULL;
             uint16_t cache = 0;
-            uint16_t faddr = 0;
+            uint16_t vaddr = 0;
             int farea = 0;
+            uint16_t vStart = 0;
+            uint16_t fcount = 0;
             /* [2026-11-02 多站] 每站独立链路：取站1 自己的 link。 */
             XModbusLink* l0 = harness.m_stations[0].m_link;
-            bool haveBind = (fp && l0 &&
-                             XModbusLink_queryBinding(l0, XIoPoint_role(fp),
-                                                      &farea, &faddr));
+            bool haveBind = false;
+            if (fp && l0 && table) {
+                ps = XIoTable_point(table, (uint16_t)XIoPoint_role(fp));
+                haveBind = (ps != NULL &&
+                            XModbusLink_queryBlock(l0, ps->m_blockId, &farea,
+                                                   &vStart, &fcount));
+                if (haveBind) vaddr = (uint16_t)(vStart + ps->m_offset / 2u);
+            }
             CHECK(fp != NULL, "FreqSet 语义点已绑定");
-            CHECK(haveBind, "FreqSet 角色已在链路上绑定地址");
+            CHECK(haveBind, "FreqSet 所在块已在链路上登记虚拟区间");
             if (haveBind &&
                 XModbusHub_value(harness.m_hub,
-                                 XModbusLink_hubAreaType(farea), faddr, &cache)) {
+                                 (XModbusRegisterType)farea, vaddr, &cache)) {
                 CHECK(cache != 0, "负频率未被无符号钳位吞成 0");
                 CHECK(cache == (uint16_t)(raw & 0xFFFF),
                       "回读是 16 位补码（0xF830 之类），不是 0");
@@ -641,7 +700,7 @@ cleanup:
     if (g_dev[1]) XVfdDevice_detach(g_dev[1]);
     if (m1) XClassDelete((XClass*)m1);
     if (m2) XClassDelete((XClass*)m2);
-    if (harness.m_group || harness.m_hub) xvfdHarnessDestroy(&harness);
+    if (harness.m_hub) xvfdHarnessDestroy(&harness);
     for (i = 0; i < 2; ++i) {
         if (mdev[i]) XModbusDevice_disconnectDevice(mdev[i]);
         if (client[i]) XClassDelete((XClass*)client[i]);

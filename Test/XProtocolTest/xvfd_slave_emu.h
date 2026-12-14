@@ -5,7 +5,8 @@
  *             （本沙箱无 /dev/ptmx 无法运行），改为**同进程 TCP 环回**从站：
  *               XModbusTcpServer（自动端口，寄存器映射）+ 本模拟器按品牌语义
  *               在测试泵循环里 tick（读命令字/给定 → 推进状态机 → 回写状态/
- *               遥测），客户端走 XModbusTcpClient → Hub → 点 → 通道组 → 设备。
+ *               遥测），客户端走 XModbusTcpClient → Hub → XModbusLink →
+ *               通道组 → 设备。
  *             语义复刻自 mbtest_atv61_slave.py / mbtest_m512_slave.py：
  *               - ATV61：CiA402 状态机（0x0006/0x0007/0x000F 推进、bit7 复位）、
  *                 LFT 故障注入、RFR 跟随 LFR1；
@@ -13,14 +14,22 @@
  *                 1001H 遥测跟随 1000H 设定值（P0.10 百分比换算）。
  *             双站隔离：每站一对（server+client），Hub 按映射段分流。
  *
+ *             [2026-12-06 XIoData 第 4 代] 寄存器镜像改按**品牌声明表的块**
+ *             （XVfdM512_ioTable / XVfdAtv61_ioTable 的 XIoBlockSpec，其
+ *             m_native 指向 XModbusBlockAddr）推导：把同一寄存器区里所有块的
+ *             [起始, 末址] 合并成一条覆盖段建镜像（XModbusServer 的数据映射
+ *             每区只挂一条 unit，无法逐块建）。地址不再写死在模拟器里——品牌
+ *             表怎么分块，镜像就怎么覆盖；品牌表不可用时退回旧的大段兜底。
+ *
  *             [2026-11-02 手册约束落地] M512 从站按《511M/512M/513M 说明书》
  *             附录 1 实现**三条硬约束**（从站侧强制，不是主站自律）：
  *               ① 只支持 FC03（读）与 FC06（写）：收到 FC04/FC05/FC0F/FC10
  *                  一律回异常帧（读类 83H / 写类 86H）+ 错误码 01（命令码错误）；
  *               ② 单次读寄存器数 n ≤ 12：超了回 83H + 错误码 03（数据错误）；
  *               ③ 一帧读不得跨过功能码组边界：跨了回 83H + 错误码 02（地址错误）。
- *             约束判定是**纯逻辑**（xvfdM512CheckRequest）：不依赖传输层，
- *             单测可直接调用断言拒绝行为。
+ *             [2026-12-06 第 4 代] 第 ③ 条的边界改按**声明表的块**判（旧的
+ *             「通信组就是块」，两条事实源合一）。约束判定是**纯逻辑**
+ *             （xvfdM512CheckRequest）：不依赖传输层，单测可直接调用断言拒绝行为。
  *             遥测/命令语义同步补齐：0x1001~0x1020（快捷遥测各子区）、
  *             0x2000~0x2004（命令/DO 强制/AO1/AO2/PULSE 强制）、0x3000 状态、
  *             0x8000 故障、0x7022 电机温度，单位按手册最小单位。
@@ -46,13 +55,20 @@
 #include "XByteArray.h"
 #include "XTcpServer.h"
 #include "XVariant.h"
+#if XMODBUS_HUB_ON && XVFD_ON
+#include "XModbus/XModbusLink.h"   /* XModbusBlockAddr：声明表块的原生地址 */
+#include "XIoData/XIoTable.h"
 #include "XVfd/XVfdM512.h"
+#if XVFD_ATV61_ON
+#include "XVfd/XVfdAtv61.h"
+#endif
+#endif
 
 /** @brief 品牌。 */
 #define XVFD_EMU_ATV61 0
 #define XVFD_EMU_M512 1
 
-#if XVFD_ON && XVFD_M512_ON
+#if XVFD_ON && XVFD_M512_ON && XMODBUS_HUB_ON
 /** @brief M512 单次读寄存器数上限（手册附录 1：n ≤ 12）。 */
 #define XVFD_M512_MAX_READ_REGISTERS 12
 /** @brief M512 支持的读功能码（FC03 读保持寄存器）。 */
@@ -69,7 +85,18 @@
 #define XVFD_M512_EXC_ILLEGAL_ADDRESS 0x02
 /** @brief 异常码 03：数据错误（非法数据值 / 读数量超限）。 */
 #define XVFD_M512_EXC_ILLEGAL_VALUE 0x03
-#endif /* XVFD_ON && XVFD_M512_ON */
+#endif /* XVFD_ON && XVFD_M512_ON && XMODBUS_HUB_ON */
+
+/** @brief 镜像合并的寄存器区上限（VFD 品牌表实际只用 HR 一区，取富余）。 */
+#define XVFD_EMU_AREA_CAP 4
+
+/** @brief 按区合并的镜像覆盖区间（[m_minStart, m_maxEnd) 半开）。 */
+typedef struct XvfdEmuAreaSpan {
+    XModbusRegisterType m_area;      /**< 寄存器区。 */
+    uint32_t m_minStart;             /**< 本区最小块起始地址。 */
+    uint32_t m_maxEnd;               /**< 本区最大块末址 + 1。 */
+    uint8_t m_used;                  /**< 本区是否有块。 */
+} XvfdEmuAreaSpan;
 
 /**
  * @brief 从站模拟器。
@@ -104,7 +131,7 @@ typedef struct XvfdSlaveEmu {
     uint8_t m_m512LastExcFc;        /**< 最近一次拒绝的异常帧功能码（83H/86H） */
 } XvfdSlaveEmu;
 
-#if XVFD_ON && XVFD_M512_ON
+#if XVFD_ON && XVFD_M512_ON && XMODBUS_HUB_ON
 
 /**
  * @brief 取某功能码的「异常帧功能码」：读类 83H / 写类 86H（手册附录 1）。
@@ -125,29 +152,32 @@ static uint8_t xvfdM512ExcFcOf(uint8_t fc)
 }
 
 /**
- * @brief 找通信组（含指定远端地址的组）。
- * @param groups 组表。
- * @param n 组数。
+ * @brief 找包含指定远端地址的**声明表块**（FC03 读保持寄存器 ⇒ 只看 HR 块）。
+ * @param table 品牌声明表。
  * @param remote 远端地址。
- * @return 组下标；未命中返回 -1。
+ * @return 块下标；未命中返回 -1。
+ * @note [2026-12-06 第 4 代] 旧的「通信组」就是声明表的块（XIoBlockSpec 的
+ *       m_native → XModbusBlockAddr）。FC03 的目标是保持寄存器区，非 HR 块
+ *       对 FC03 不可见（命中别的区不算数）。
  */
-static int xvfdM512FindGroup(const XVfdCommGroup* groups, int n, uint16_t remote)
+static int xvfdM512FindBlock(const XIoTable* table, uint16_t remote)
 {
     int i;
-    if (!groups || n <= 0) return -1;
-    for (i = 0; i < n; ++i) {
-        const XVfdCommGroup* g = &groups[i];
-        if (!g) continue;
-        if (remote >= g->m_remoteStart &&
-            (uint32_t)remote < (uint32_t)g->m_remoteStart + g->m_count) return i;
+    if (!table || !table->m_blocks) return -1;
+    for (i = 0; i < table->m_blockCount; ++i) {
+        const XModbusBlockAddr* ba =
+            (const XModbusBlockAddr*)table->m_blocks[i].m_native;
+        if (!ba) continue;
+        if (ba->m_area != (uint8_t)XModbusHoldingRegisters) continue;
+        if (remote >= ba->m_address &&
+            (uint32_t)remote < (uint32_t)ba->m_address + ba->m_count) return i;
     }
     return -1;
 }
 
 /**
  * @brief M512 从站请求约束判定（纯逻辑；不依赖传输层）。
- * @param groups 通信组表（手册条目级远端区间）。
- * @param groupCount 组数。
+ * @param table 品牌声明表（块 = 手册条目级远端区间）。
  * @param fc 请求功能码。
  * @param addr 起始远端地址。
  * @param count 读取寄存器数（FC06 传 1）。
@@ -158,12 +188,12 @@ static int xvfdM512FindGroup(const XVfdCommGroup* groups, int n, uint16_t remote
  *          ① 只支持 FC03 与 FC06：其余功能码（含 FC04/FC05/FC0F/FC10）
  *             一律命令码错误（01）；
  *          ② 单次读寄存器数 n ≤ 12：超了数据错误（03）；
- *          ③ 一帧读不得跨过功能码组边界：起点不在任何组内、或读段越过所在组
+ *          ③ 一帧读不得跨过功能码组边界：起点不在任何块内、或读段越过所在块
  *             末址，一律地址错误（02）。
  *          写（FC06）不做地址校验——手册的「只改 RAM」地址变体（P 组
- *          FxxxH→0xxxH、A 组 AxxxH→4xxxH）本就不在通信组表内。
+ *          FxxxH→0xxxH、A 组 AxxxH→4xxxH）本就不在声明表块内。
  */
-static bool xvfdM512CheckRequest(const XVfdCommGroup* groups, int groupCount,
+static bool xvfdM512CheckRequest(const XIoTable* table,
                                  uint8_t fc, uint16_t addr, uint16_t count,
                                  uint8_t* outExc, uint8_t* outExcFc)
 {
@@ -180,32 +210,36 @@ static bool xvfdM512CheckRequest(const XVfdCommGroup* groups, int groupCount,
         return false;
     }
     if (fc == XVFD_M512_FC_READ) {
-        int gi;
+        int bi;
         /* ② 单次读寄存器数上限。 */
         if (count == 0 || count > XVFD_M512_MAX_READ_REGISTERS) {
             if (outExc) *outExc = XVFD_M512_EXC_ILLEGAL_VALUE;
             if (outExcFc) *outExcFc = XVFD_M512_EXC_FC_READ;
             return false;
         }
-        /* ③ 功能码组边界。 */
-        gi = xvfdM512FindGroup(groups, groupCount, addr);
-        if (gi < 0) {
+        /* ③ 功能码组边界（声明表的块）。表缺失按「起点不在任何块内」处理。 */
+        bi = xvfdM512FindBlock(table, addr);
+        if (bi < 0) {
             if (outExc) *outExc = XVFD_M512_EXC_ILLEGAL_ADDRESS;
             if (outExcFc) *outExcFc = XVFD_M512_EXC_FC_READ;
             return false;
         }
-        if ((uint32_t)addr + count >
-            (uint32_t)groups[gi].m_remoteStart + groups[gi].m_count) {
-            if (outExc) *outExc = XVFD_M512_EXC_ILLEGAL_ADDRESS;
-            if (outExcFc) *outExcFc = XVFD_M512_EXC_FC_READ;
-            return false;
+        {
+            const XModbusBlockAddr* ba =
+                (const XModbusBlockAddr*)table->m_blocks[bi].m_native;
+            if ((uint32_t)addr + count >
+                (uint32_t)ba->m_address + ba->m_count) {
+                if (outExc) *outExc = XVFD_M512_EXC_ILLEGAL_ADDRESS;
+                if (outExcFc) *outExcFc = XVFD_M512_EXC_FC_READ;
+                return false;
+            }
         }
     }
     return true;
 }
 
 /**
- * @brief M512 从站请求约束判定（用品牌通信组表；便捷封装）。
+ * @brief M512 从站请求约束判定（用品牌声明表；便捷封装）。
  * @param fc 请求功能码。
  * @param addr 起始远端地址。
  * @param count 读取寄存器数（FC06 传 1）。
@@ -216,36 +250,110 @@ static bool xvfdM512CheckRequest(const XVfdCommGroup* groups, int groupCount,
 static bool xvfdM512CheckRequestBrand(uint8_t fc, uint16_t addr, uint16_t count,
                                       uint8_t* outExc, uint8_t* outExcFc)
 {
-    /* [2026-11-02 分层收口] 组表从绑定层取（品牌主文件只存语义）。 */
-    const XVfdBindTable* b = XVfdM512_modbusBinding();
-    return xvfdM512CheckRequest(b->m_groups, b->m_groupCount, fc, addr, count,
+    /* [2026-12-06 第 4 代] 块表从品牌声明表取（单一事实源，取代旧绑定层）。 */
+    return xvfdM512CheckRequest(XVfdM512_ioTable(), fc, addr, count,
                                 outExc, outExcFc);
 }
 
-#endif /* XVFD_ON && XVFD_M512_ON */
+#endif /* XVFD_ON && XVFD_M512_ON && XMODBUS_HUB_ON */
 
 /**
- * @brief 在服务器映射上登记一段保持寄存器。
- * @param server TCP 从站。
+ * @brief 在服务器映射上登记一段寄存器（每寄存器区一条 unit，见 XModbusServer
+ *        的数据映射：以区为键，一段覆盖全区间距）。
+ * @param em 模拟器。
+ * @param area 寄存器区。
  * @param start 起始地址。
  * @param count 点数。
  * @return 成功返回 true。
  */
-static bool xvfdEmuAddRange(XvfdSlaveEmu* em, uint16_t start, uint16_t count)
+static bool xvfdEmuAddRange(XvfdSlaveEmu* em, XModbusRegisterType area,
+                            uint16_t start, uint16_t count)
 {
-    static XModbusRegisterType key = XModbusHoldingRegisters;
     XModbusDataUnit* unit;
     if (!em) return false;
     if (!em->m_map) {
         em->m_map = XModbusDataUnitMap_create();
         if (!em->m_map) return false;
     }
-    unit = XModbusDataUnit_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, key, start, count);
+    unit = XModbusDataUnit_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, area, start, count);
     if (!unit) return false;
-    XMap_insert_base((XMapBase*)em->m_map, &key, unit);
+    XMap_insert_base((XMapBase*)em->m_map, &area, unit);
     XClassDelete((XClass*)unit);
     return true;
 }
+
+#if XMODBUS_HUB_ON && XVFD_ON
+
+/**
+ * @brief 取品牌声明表（镜像覆盖与 M512 约束的单一事实源）。
+ * @param brand XVFD_EMU_*。
+ * @return 声明表；品牌不可用返回 NULL。
+ */
+static const XIoTable* xvfdEmuIoTable(int brand)
+{
+#if XVFD_M512_ON
+    if (brand == XVFD_EMU_M512) return XVfdM512_ioTable();
+#endif
+#if XVFD_ATV61_ON
+    if (brand == XVFD_EMU_ATV61) return XVfdAtv61_ioTable();
+#endif
+    (void)brand;
+    return NULL;
+}
+
+/**
+ * @brief 按声明表的块建寄存器镜像：同区所有块的 [起始, 末址] 合并成一条覆盖段。
+ * @param em 模拟器。
+ * @param table 品牌声明表。
+ * @return 成功返回 true；表内无合法块返回 false。
+ * @details [为什么合并而不是逐块一条] XModbusServer 的数据映射以**寄存器区**
+ *          为键、每区只挂一条 XModbusDataUnit（见 VXModbusServer_readData），
+ *          逐块建后只有第一条会被命中。块边界约束由 xvfdM512CheckRequest 在
+ *          请求路径强制，镜像本身只需把所有块盖住（段间空洞与旧大段一致，
+ *          读到回 0——主站按块规划读帧，不会读空洞）。
+ */
+static bool xvfdEmuAddTableMirror(XvfdSlaveEmu* em, const XIoTable* table)
+{
+    XvfdEmuAreaSpan spans[XVFD_EMU_AREA_CAP];
+    int i, n;
+    if (!em || !table || !table->m_blocks || table->m_blockCount <= 0) return false;
+    memset(spans, 0, sizeof(spans));
+    for (i = 0; i < table->m_blockCount; ++i) {
+        const XModbusBlockAddr* ba =
+            (const XModbusBlockAddr*)table->m_blocks[i].m_native;
+        XvfdEmuAreaSpan* sp = NULL;
+        if (!ba || ba->m_count == 0) continue;
+        for (n = 0; n < XVFD_EMU_AREA_CAP; ++n) {
+            if (!spans[n].m_used) break;
+            if (spans[n].m_area == (XModbusRegisterType)ba->m_area) { sp = &spans[n]; break; }
+        }
+        if (!sp) {
+            if (n >= XVFD_EMU_AREA_CAP) return false;
+            sp = &spans[n];
+            sp->m_area = (XModbusRegisterType)ba->m_area;
+            sp->m_used = 1;
+            sp->m_minStart = ba->m_address;
+            sp->m_maxEnd = (uint32_t)ba->m_address + ba->m_count;
+        }
+        if ((uint32_t)ba->m_address < sp->m_minStart) sp->m_minStart = ba->m_address;
+        if ((uint32_t)ba->m_address + ba->m_count > sp->m_maxEnd) {
+            sp->m_maxEnd = (uint32_t)ba->m_address + ba->m_count;
+        }
+    }
+    for (i = 0; i < XVFD_EMU_AREA_CAP; ++i) {
+        uint32_t len;
+        if (!spans[i].m_used) continue;
+        len = spans[i].m_maxEnd - spans[i].m_minStart;
+        if (len == 0 || len > 0xFFFF) return false;
+        if (!xvfdEmuAddRange(em, spans[i].m_area,
+                             (uint16_t)spans[i].m_minStart, (uint16_t)len)) {
+            return false;
+        }
+    }
+    return spans[0].m_used || spans[1].m_used || spans[2].m_used || spans[3].m_used;
+}
+
+#endif /* XMODBUS_HUB_ON && XVFD_ON */
 
 /**
  * @brief 写服务器映射一个保持寄存器。
@@ -274,7 +382,7 @@ static uint16_t xvfdEmuGet(XvfdSlaveEmu* em, uint16_t addr)
     return v;
 }
 
-#if XVFD_ON && XVFD_M512_ON
+#if XVFD_ON && XVFD_M512_ON && XMODBUS_HUB_ON
 
 /**
  * @brief M512 受约束的从站（XModbusTcpServer 子类；重写请求处理）。
@@ -307,8 +415,10 @@ static XModbusResponse* VXvfdM512Server_processRequest(XModbusServer* server,
     if (!s || !request) return NULL;
     fc = XModbusPdu_functionCode((const XModbusPdu*)request);
     {
-        const uint8_t* d = XContainerDataAddr(((const XModbusPdu*)request)->m_data);
-        size_t n = XByteArray_size_base(((const XModbusPdu*)request)->m_data);
+        const uint8_t* d = XContainerDataAddr(
+            (const XContainer*)((const XModbusPdu*)request)->m_data);
+        size_t n = XByteArray_size_base(
+            (const XContainer*)((const XModbusPdu*)request)->m_data);
         if (n >= 2) addr = (uint16_t)(((uint16_t)d[0] << 8) | d[1]);
         if (n >= 4) count = (uint16_t)(((uint16_t)d[2] << 8) | d[3]);
     }
@@ -319,7 +429,7 @@ static XModbusResponse* VXvfdM512Server_processRequest(XModbusServer* server,
             s->m_emu->m_m512LastExc = exc;
             s->m_emu->m_m512LastExcFc = excFc;
         }
-        return XModbusExceptionResponse_create_with_function_and_exception(
+        return (XModbusResponse*)XModbusExceptionResponse_create_with_function_and_exception(
             (XModbusPdu_FunctionCode)excFc, (XModbusPdu_ExceptionCode)exc);
     }
     if (s->m_emu) {
@@ -365,7 +475,7 @@ static XvfdM512Server* xvfdM512Server_create(XvfdSlaveEmu* em)
     return s;
 }
 
-#endif /* XVFD_ON && XVFD_M512_ON */
+#endif /* XVFD_ON && XVFD_M512_ON && XMODBUS_HUB_ON */
 
 /**
  * @brief 创建模拟器（TCP 从站上线监听）。
@@ -378,7 +488,12 @@ static bool xvfdSlaveEmuCreate(XvfdSlaveEmu* em, int brand, uint16_t* outPort)
 {
     XVariant* a;
     XVariant* p;
+    const XIoTable* table = NULL;
+#if !(XMODBUS_HUB_ON && XVFD_ON)
+    (void)table;
+#endif
     XMemset(em, 0, sizeof(*em));
+
     em->m_brand = brand;
     em->m_state = 2;            /* ATV61：Switch on disabled */
     em->m_m512State = 3;        /* M512：停机 */
@@ -403,13 +518,23 @@ static bool xvfdSlaveEmuCreate(XvfdSlaveEmu* em, int brand, uint16_t* outPort)
         XModbusDevice_NetworkPortParameter, p);
     XClassDelete((XClass*)a);
     XClassDelete((XClass*)p);
-    /* XModbusDataUnitMap 每寄存器类型一条 unit（xindustry 同款）：HR 用
-     * 一条覆盖全部用址的大段（ATV61: 3201..9002；M512: 1000H..FFFFH，
-     * 覆盖到 PP 组 FF00H/FF01H）。 */
-    if (brand == XVFD_EMU_ATV61) {
-        if (!xvfdEmuAddRange(em, 3201, 9002 - 3201 + 1)) return false;
-    } else {
-        if (!xvfdEmuAddRange(em, 0x1000, 0x10000 - 0x1000)) return false;
+#if XMODBUS_HUB_ON && XVFD_ON
+    /* [2026-12-06 第 4 代] 镜像覆盖按品牌声明表的块推导（地址不再写死）；
+     * 品牌表不可用时退回旧的大段兜底（行为等同第 3 代）。 */
+    table = xvfdEmuIoTable(brand);
+    if (table) {
+        if (!xvfdEmuAddTableMirror(em, table)) return false;
+    } else
+#endif
+    {
+        /* XModbusDataUnitMap 每寄存器类型一条 unit（xindustry 同款）：HR 用
+         * 一条覆盖全部用址的大段（ATV61: 3201..9002；M512: 1000H..FFFFH，
+         * 覆盖到 PP 组 FF00H/FF01H）。 */
+        if (brand == XVFD_EMU_ATV61) {
+            if (!xvfdEmuAddRange(em, XModbusHoldingRegisters, 3201, 9002 - 3201 + 1)) return false;
+        } else {
+            if (!xvfdEmuAddRange(em, XModbusHoldingRegisters, 0x1000, 0x10000 - 0x1000)) return false;
+        }
     }
     /* 对齐 xindustry_modbus_test 的成熟用法：setMap_ref_base（深拷贝进服务器）。 */
     if (!em->m_map ||
@@ -568,8 +693,13 @@ static void xvfdSlaveEmuTick(XvfdSlaveEmu* em)
         /* 1000H 通讯设定值（int16 补码，±10000 = ±100.00%）。 */
         setpct = (int16_t)xvfdEmuGet(em, 0x1000);
         em->m_setpoint = setpct;
-        /* 运行频率 = 设定% × 最大频率（0.01Hz 口径）。 */
-        /* 运行频率 raw = 设定% × P0.10raw ÷ 10000（两者同为 0.1Hz 定点，比值即工程值） */
+        /* 运行频率 = 设定% × 最大频率。hz010 为 0.1Hz 定点（与 0x101F 主
+         * 频率 X 同刻度）；[2026-12-06 标度根修] 0x1001 运行频率的真机口径
+         * 是 **0.01Hz 定点**（2026-11-10 板端实机复测：给定 20% ⇒ raw=1000，
+         * 见 XVfdM512.c 单位口径注）——旧模拟器按 0.1Hz 写（250=25.0Hz），
+         * 比声明表描述（NUMDEN ÷100）差 10 倍 ⇒ 设备层把 25Hz 算成 2.5Hz，
+         * 运行阶段推导（输出 vs 设定差值）永远判「加速中」，状态字断言全红。
+         * 此处与 XModbusVirtualModels.c（0x1001 = outHz×100）同口径订正。 */
         hz010 = (int)((double)setpct * (double)em->m_maxFreq / 10000.0);
         /* [停机时运行频率为 0] 真机停机后运行频率回到 0；旧实现一直回"设定%
          * 换算出来的频率"，于是遥测里出现"状态字=停机 + 输出 50Hz"的自相
@@ -580,7 +710,8 @@ static void xvfdSlaveEmuTick(XvfdSlaveEmu* em)
          * 给定 20% ⇒ 10.0Hz ⇒ raw=1000）。旧夹具按 0.1Hz 回 raw=100 ⇒ 设备
          * 解码成 1.0Hz ⇒ 设定/输出差恒 > 死区 ⇒ 永远"加速中"，启动态断言全红。 */
         xvfdEmuPut(em, 0x1001,
-                   (uint16_t)((em->m_m512State == 3 ? 0 : hz010 * 10) & 0xFFFF));
+                   (uint16_t)((em->m_m512State == 3 ? 0 : hz010 * 10) & 0xFFFF)); /* 运行频率 0.01Hz */
+
         xvfdEmuPut(em, 0x1002, 5400);          /* 母线电压 0.1V → 540.0V */
         xvfdEmuPut(em, 0x1003, 380);           /* 输出电压 1V → 380V */
         xvfdEmuPut(em, 0x1004, 100);           /* 输出电流 0.01A → 1.00A */

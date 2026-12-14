@@ -8,7 +8,7 @@
  *             一行不改就跑通。
  *
  *             [断言的是链路契约，不是模型内部]
- *               · Hub 真轮询 → 缓存块回填 → 通道层 feed → 站模块读到值；
+ *               · Hub 真轮询 → 缓存块回填 → 链路上报块数据 → 站模块读到值；
  *               · 写 DO → 模型状态变 → 回读一致；
  *               · 模块"离线" → 站模块的新鲜度判定跟着变（这是电磁阀报错的
  *                 依据，也是框架层新增失效语义的实测证据）。
@@ -24,7 +24,7 @@
 #include "XModbusMapping.h"
 #include "XModbusClient.h"
 #include "XModbusDevice.h"
-#include "XIoChannelGroup.h"
+#include "XIoDataGroup.h"
 #include "XIoPoint.h"
 #include "XCoreApplication.h"
 #include "XThread.h"
@@ -380,7 +380,7 @@ static void test_fullChainDigitalStation(void)
     /* ---- 模拟模块离线：Open 失败 ⇒ Hub 重连不上 ⇒ 缓存块变陈旧 ---- */
     XModbusVirtualClient_setOffline(client, true);
     XModbusDevice_disconnectDevice((XModbusDevice*)client);
-    /* 让陈旧门限过去（XModbusLink 侧 5000ms 是产品口径；此处用 Hub 的
+    /* 让陈旧门限过去（第 4 代起陈旧门限由通道组按块判定；此处用 Hub 的
      * 读写失败把 lastOkMs 拖旧是不现实的，故只验证"离线后连接不重建"）。 */
     spinMs(200);
     CHECK("离线后设备状态非 Connected",
@@ -628,7 +628,7 @@ static void test_hubSyncFinishAccounting(void)
             XPrintf("[INFO] 嵌套场景：pollOk=%u pollErr=%u\n", ok2, err2);
             CHECK("② 读组成功被记账（嵌套丢帧已修，pollOk>0）", ok2 > 0);
             /* [写失败不计入 pollErrCount] pollErrCount 记的是**读组**失败；
-             * 写失败走写路径自己的沿（writeDone）与脏区间保留。故这里断言
+             * 写失败走写路径自己的沿（writeCompleted）与脏区间保留。故这里断言
              * 的是"写持续失败时读组仍拿得到数据"——原实现里失败的写在同拍
              * 被立即重试两次 ⇒「读写交替让路」的交替计数奇偶不变 ⇒ 读永远
              * 轮不到（pollOk=0），该从站的数据再也不刷新。 */

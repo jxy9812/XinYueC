@@ -9,8 +9,11 @@
  *                 真正的问题是模块离线，提示却把人引向接线；
  *               · setOutput 仍然受理，界面先"动作中"、后"动作超时未到位"，
  *                 **编造出"阀卡住"的假象**。
- *             修复引入了三层：IXoLink::RoleFresh 虚槽、XIoChannelGroup_isFresh、
- *             以及阀组的按通道新鲜度位图。本文件锁定这三层的对外行为。
+ *             修复引入了三层（XIoData 第 4 代口径）：新鲜度统一由通道组按
+ *             块判（XIoDataGroup_quality / isGood，门限 =
+ *             max(块声明基线, 实际刷新周期 × 3)）、站层把块级质量展开成
+ *             按通道新鲜度位图、以及阀组按通道各自的在线判定。
+ *             本文件锁定这三层的对外行为。
  *
  *             [为什么是纯业务层单测] HsfServerIoValve 不持有传输对象（DO/DI
  *             由调用方喂进来），故不需要 TCP 从站：直接给 diMask/diFreshMask
@@ -21,6 +24,7 @@
 #include "XMemory.h"
 
 #include "XCoreApplication.h"
+#include "XDateTime.h"          /* spinMs：XDateTime_currentMSecsSinceEpoch。 */
 #include "XThread.h"
 #include "XPrintf.h"
 #include <string.h>

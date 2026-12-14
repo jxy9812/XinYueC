@@ -2,13 +2,21 @@
  * @file       XButtonStation.c
  * @brief      按钮组（操作柱）设备抽象实现。
  * @details    与 XSolenoidValve.c / XTempHumTransmitter.c / XFlowMeter.c 同族：
- *             组信号槽经 connect_1 订阅（receiver=设备，槽内按 role 过滤本设备
- *             关注点）、解绑与 deinit 共用内部路径。无定时器——按钮组是被动
- *             设备（只对触点变化与外部点灯请求作出反应），不持有任何周期/超时
- *             资源，故无「触发≠注销」一类泄漏面。
+ *             组信号槽经 connect 订阅（receiver=设备，槽内按块 id / 请求号
+ *             过滤本设备关注点）、解绑与 deinit 共用内部路径。无定时器——
+ *             按钮组是被动设备（只对触点变化与外部点灯请求作出反应），不
+ *             持有任何周期/超时资源。
  *
- *             数据流（读侧）：组 inputChanged(role, raw) → 按 role 定位元素
- *             （一次线性扫 6 元素，见下）→ 极性解释 → 状态发布。
+ *             [2026-12-06 XIoData 第 4 代] 数据流（读侧）：组
+ *             blockUpdated(blockId) → 该块里的触点元素逐一重读点值（质量
+ *             经 XIoDataGroup_isGood 门控——陈旧/离线判定本体在通道组，
+ *             本类无判陈旧定时器）→ 极性解释 → 状态发布；组
+ *             qualityChanged(blockId, q) 同路径收敛（掉线 ⇒ 急停落安全侧）。
+ *             写侧（点灯）：XIoDataGroup_writeBool 受理拿请求号 → 受理
+ *             即发 lampChanged → 组 writeFinished 按请求号对回，非 Ok 发
+ *             lampWriteFailed 并清去重位（允许同值重写）。**受理与完成
+ *             分离**：lampChanged 先于落定、失败沿后到，没有「写调用栈内
+ *             当场落定」的特判。
  *
  *             [为什么这里允许 6 次线性扫]
  *             其它设备用「点 role 反查元素」的循环，是因为它们的 role 由装配
@@ -20,8 +28,8 @@
  *
  *             [灯态去重与失败沿]
  *             同值重发会让总线每拍都多一帧，故灯态按「最近一次受理值」去重；
- *             但异步链路落定失败时该灯必须能被同值重写（否则一次总线抖动
- *             就把这盏灯永久锁在错误状态），故失败沿清掉去重位。
+ *             但写落定失败时该灯必须能被同值重写（否则一次总线抖动就把这盏
+ *             灯永久锁在错误状态），故失败沿清掉去重位。
  */
 #include "XButtonStation.h"
 
@@ -29,6 +37,7 @@
 
 #include <string.h>
 #include "XMemory.h"
+#include "XVarList.h"
 
 /* ==================== 内部辅助 ==================== */
 
@@ -61,8 +70,9 @@ static bool buttonIsModeSelector(int element)
 }
 
 /** @brief 订阅槽前向声明：解绑/deinit 的断开坐标需要引用。 */
-static void VXButtonStation_onInputChanged(XObject* receiver, XVarList* args);
-static void VXButtonStation_onWriteDone(XObject* receiver, XVarList* args);
+static void VXButtonStation_onBlockUpdated(XObject* receiver, XVarList* args);
+static void VXButtonStation_onQualityChanged(XObject* receiver, XVarList* args);
+static void VXButtonStation_onWriteFinished(XObject* receiver, XVarList* args);
 
 /**
  * @brief 电气触点原始状态 → 元素动作态（按极性解释）。
@@ -76,16 +86,26 @@ static bool buttonInterpret(const XButtonStation* self, int element, bool closed
     return self->m_activeHigh[element] ? closed : !closed;
 }
 
-/* ==================== 信号发布（去重 + 播种区分） ==================== */
-
-/** @brief 灯态下发（内部；不发布信号，失败照常返回 false）。 */
-static bool buttonWriteLamp(XButtonStation* self, int element, bool on)
+/**
+ * @brief 读一个触点（质量门 + 点值）。
+ * @param self 按钮组。
+ * @param element 元素号（须已绑定触点）。
+ * @param closed 输出触点电气状态。
+ * @return 触点当前可信返回 true；质量非 Good（陈旧/离线/从未到数）或点尚
+ *         无值返回 false。
+ * @note 「取不到数据」的判据在通道组：质量按块统一判，本类不自判时间。
+ */
+static bool buttonContactRead(const XButtonStation* self, int element, bool* closed)
 {
-    if (!self->m_group || !self->m_lampPt[element]) return false;
-    return XIoChannelGroup_writeDigitalOutput(self->m_group,
-                                              XIoPoint_role(self->m_lampPt[element]),
-                                              on);
+    uint16_t role;
+
+    if (!self->m_group || !self->m_inputPt[element]) return false;
+    role = XIoPoint_role(self->m_inputPt[element]);
+    if (!XIoDataGroup_isGood(self->m_group, role)) return false;
+    return XIoDataGroup_valueBool(self->m_group, role, closed);
 }
+
+/* ==================== 信号发布（去重 + 播种区分） ==================== */
 
 /**
  * @brief 灯态受理：更新缓存、去重位、发射 lampChanged。
@@ -105,16 +125,15 @@ static void buttonPublishLamp(XButtonStation* self, int element, bool on)
  * @param on 目标灯态。
  * @param force 忽略去重位（跟随模式重算时用，保证与实际一致）。
  * @return 受理（或已处于该状态）返回 true。
- * @note 写拒绝 → errorOccurred；异步落定失败由 writeDone 槽后续发布。
- *       **同步链路的失败也可能经 writeDone(false) 在写调用栈内回传**
- *       （假从站/进程内链路就是这样），此时 write 本身可能仍返回 true。
- *       为免「受理信号」与「失败信号」次序颠倒（先 lampChanged 再
- *       lampWriteFailed 会让上层看到一次假亮），写栈内收到的失败由
- *       m_lampFailed 记下，写返回后抑制 lampChanged，只留失败信号。
+ * @note 受理与完成分离（全异步契约）：writeBool 请求号非 0 即受理并发
+ *       lampChanged；落定经组 writeFinished 按请求号对回——非 Ok 由
+ *       onWriteFinished 发 lampWriteFailed 并清去重位。写被当场拒绝
+ *       （请求号 0）→ errorOccurred(LampWriteRejected)，不写缓存、不去重
+ *       （下次仍可重试同一目标值）。
  */
 static bool buttonApplyLamp(XButtonStation* self, int element, bool on, bool force)
 {
-    bool accepted;
+    uint32_t req;
 
     if (!buttonElementOk(element)) return false;
     if (!self->m_group || !self->m_lampPt[element]) {
@@ -124,23 +143,14 @@ static bool buttonApplyLamp(XButtonStation* self, int element, bool on, bool for
     if (!force && self->m_lampPublished[element] && self->m_lampOn[element] == on)
         return true;                                  /* 同值：不重发，免总线抖动。 */
 
-    self->m_lampWriting[element] = true;
-    self->m_lampFailed[element] = false;
-    accepted = buttonWriteLamp(self, element, on);
-    self->m_lampWriting[element] = false;
-
-    if (self->m_lampFailed[element]) {
-        /* 写栈内已收到失败回传：失败沿已发，不再发受理（见函数头）。 */
-        self->m_lampFailed[element] = false;
-        self->m_lampPublished[element] = false;
-        return false;
-    }
-    if (!accepted) {
-        /* 同步拒绝：不写缓存、不去重（下次仍可重试同一目标值）。 */
+    req = XIoDataGroup_writeBool(self->m_group,
+                                    XIoPoint_role(self->m_lampPt[element]), on);
+    if (req == 0u) {
         self->m_lampPublished[element] = false;
         XButtonStation_errorOccurred_signal(self, XButtonStationError_LampWriteRejected);
         return false;
     }
+    self->m_lampReq[element] = req;
     buttonPublishLamp(self, element, on);
     return true;
 }
@@ -269,13 +279,9 @@ static bool buttonRefreshElement(XButtonStation* self, int element)
     bool ok = false;
     bool active;
 
-    if (self->m_group && self->m_inputPt[element]) {
-        ok = XIoChannelGroup_readDigitalInput(self->m_group,
-                                             XIoPoint_role(self->m_inputPt[element]),
-                                             &closed);
-        if (ok) self->m_hasData[element] = true;
-    }
+    ok = buttonContactRead(self, element, &closed);
     if (ok) {
+        self->m_hasData[element] = true;
         active = buttonInterpret(self, element, closed);
     } else if (!self->m_inputPt[element]) {
         /* 该元素根本没有触点：不参与（动作态恒静止，不发信号）。 */
@@ -284,7 +290,7 @@ static bool buttonRefreshElement(XButtonStation* self, int element)
             buttonPublishActive(self, element, false);
         return false;
     } else {
-        /* 已绑定但取不到数据：安全侧缺省（急停按已拍下）。 */
+        /* 已绑定但取不到数据（质量非 Good 或尚无值）：安全侧缺省（急停按已拍下）。 */
         active = (element == (int)XButtonStationElement_EmergencyStop);
     }
     buttonPublishActive(self, element, active);
@@ -297,59 +303,89 @@ static void buttonRefreshMode(XButtonStation* self)
     buttonPublishMode(self);
 }
 
-/* ==================== 组信号槽（经 connect_1 连接，receiver=按钮组） ==================== */
+/* ==================== 组信号槽（经 connect 连接，receiver=按钮组） ==================== */
 
 /**
- * @brief 组输入变化槽：按触点 role 过滤本按钮组，更新对应元素。
+ * @brief 组块更新槽：触点所在块有新数据时重读对应元素。
  * @param receiver 连接的接收者（即本按钮组）；**不是**组，禁止直接强转。
- * @param args 信号参数（uint16_t role, int32_t value）。
+ * @param args 信号参数（uint16_t blockId）。
  * @return 无。
  */
-static void VXButtonStation_onInputChanged(XObject* receiver, XVarList* args)
+static void VXButtonStation_onBlockUpdated(XObject* receiver, XVarList* args)
 {
     XButtonStation* self;
+    uint16_t blockId;
     int e;
 
     if (!receiver || !args) return;
     self = (XButtonStation*)receiver;
-    XVarList_args_2(args, uint16_t, role, int32_t, value);
-    (void)value;   /* 只信「该 role 变了」，值一律经组重读（口径统一）。 */
+    XVarList_args_1(args, uint16_t, blockIdArg);
+    blockId = blockIdArg;
     for (e = 0; e < (int)XButtonStationElement_Count; ++e) {
-        if (!self->m_inputPt[e] || role != XIoPoint_role(self->m_inputPt[e]))
-            continue;
+        if (!self->m_inputPt[e]) continue;
+        if (XIoPoint_blockId(self->m_inputPt[e]) != blockId) continue;
         buttonRefreshElement(self, e);
-        return;    /* 一个 role 只可能对应一个元素。 */
     }
 }
 
 /**
- * @brief 组写落定槽：按指示灯 role 过滤本按钮组，发布异步失败沿。
- * @param receiver 连接的接收者（即本按钮组）；**不是**组，禁止直接强转。
- * @param args 信号参数（uint16_t role, bool ok）。
- * @return 无。
- * @note 同步链路在本槽到达前就已返回 true，本槽只在异步链路（Modbus 应答）
- *       上有实际作用；成功落定不重发 lampChanged（受理时已发）。
+ * @brief 组质量变化槽：触点所在块掉线/恢复时重读（急停安全侧收敛）。
+ * @param receiver 连接的接收者（即本按钮组）。
+ * @param args 信号参数（uint16_t blockId, int quality）。
+ * @return 无。质量值不直接用：统一经 isGood 查询评估。
  */
-static void VXButtonStation_onWriteDone(XObject* receiver, XVarList* args)
+static void VXButtonStation_onQualityChanged(XObject* receiver, XVarList* args)
 {
     XButtonStation* self;
+    uint16_t blockId;
+    int quality;
     int e;
 
     if (!receiver || !args) return;
     self = (XButtonStation*)receiver;
-    XVarList_args_2(args, uint16_t, role, bool, ok);
-    if (ok) return;    /* 成功：受理时已发布，无需重复。 */
+    XVarList_args_2(args, uint16_t, blockIdArg, int, qualityArg);
+    blockId = blockIdArg;
+    quality = qualityArg;
+    (void)quality;
     for (e = 0; e < (int)XButtonStationElement_Count; ++e) {
-        if (!self->m_lampPt[e] || role != XIoPoint_role(self->m_lampPt[e]))
-            continue;
-        /* 失败沿：清去重位，允许同值重写（否则这盏灯被永久锁在错误状态）。 */
-        self->m_lampPublished[e] = false;
-        if (self->m_lampWriting[e]) {
-            /* 写调用栈内回传（同步链路的失败确认）：受理信号尚未发出，
-             * 先记下由 buttonApplyLamp 抑制，避免「先亮后失败」的假象。 */
-            self->m_lampFailed[e] = true;
+        if (!self->m_inputPt[e]) continue;
+        if (XIoPoint_blockId(self->m_inputPt[e]) != blockId) continue;
+        buttonRefreshElement(self, e);
+    }
+}
+
+/**
+ * @brief 组写落定槽：按请求号对回在途灯写，非 Ok 发失败沿。
+ * @param receiver 连接的接收者（即本按钮组）；**不是**组，禁止直接强转。
+ * @param args 信号参数（uint32_t reqId, int status, int32_t nativeError）。
+ * @return 无。
+ * @note 成功落定不重发 lampChanged（受理时已发）。请求号对不上（别的
+ *       设备发的、灯已解绑）的落定直接忽略。
+ */
+static void VXButtonStation_onWriteFinished(XObject* receiver, XVarList* args)
+{
+    XButtonStation* self;
+    uint32_t reqId;
+    int status;
+    int32_t nativeError;
+    int e;
+
+    if (!receiver || !args) return;
+    self = (XButtonStation*)receiver;
+    XVarList_args_3(args, uint32_t, reqIdArg, int, statusArg, int32_t, errArg);
+    reqId = reqIdArg;
+    status = statusArg;
+    nativeError = errArg;
+    (void)nativeError;
+    if (reqId == 0u) return;
+    for (e = 0; e < (int)XButtonStationElement_Count; ++e) {
+        if (!self->m_lampPt[e] || self->m_lampReq[e] != reqId) continue;
+        self->m_lampReq[e] = 0u;
+        if (status != (int)XIoStatus_Ok) {
+            /* 失败沿：清去重位，允许同值重写（否则这盏灯被永久锁在错误状态）。 */
+            self->m_lampPublished[e] = false;
+            XButtonStation_lampWriteFailed_signal(self, e);
         }
-        XButtonStation_lampWriteFailed_signal(self, e);
         return;
     }
 }
@@ -362,16 +398,20 @@ static void VXButtonStation_deinit(XObject* obj)
     if (self->m_group) {
         if (self->m_inputSignalAttached) {
             XObject_disconnect((XObject*)self->m_group,
-                                 XSignal(XIoChannelGroup_inputChanged_signal),
+                                 XSignal(XIoDataGroup_blockUpdated_signal),
                                  (XObject*)self,
-                                 VXButtonStation_onInputChanged);
+                                 VXButtonStation_onBlockUpdated);
+            XObject_disconnect((XObject*)self->m_group,
+                                 XSignal(XIoDataGroup_qualityChanged_signal),
+                                 (XObject*)self,
+                                 VXButtonStation_onQualityChanged);
             self->m_inputSignalAttached = false;
         }
         if (self->m_lampSignalAttached) {
             XObject_disconnect((XObject*)self->m_group,
-                                 XSignal(XIoChannelGroup_writeDone_signal),
+                                 XSignal(XIoDataGroup_writeFinished_signal),
                                  (XObject*)self,
-                                 VXButtonStation_onWriteDone);
+                                 VXButtonStation_onWriteFinished);
             self->m_lampSignalAttached = false;
         }
     }
@@ -401,6 +441,7 @@ void XButtonStation_init(XButtonStation* obj)
     for (e = 0; e < (int)XButtonStationElement_Count; ++e) {
         obj->m_inputPt[e] = NULL;
         obj->m_lampPt[e] = NULL;
+        obj->m_lampReq[e] = 0u;
         /* 缺省极性：急停常闭（断开=拍下），其余常开（闭合=动作）。 */
         obj->m_activeHigh[e] =
             (e != (int)XButtonStationElement_EmergencyStop);
@@ -436,7 +477,7 @@ XButtonStation* XButtonStation_create(void)
  * @brief 组归属校验：本组只接受同一个通道组。
  * @return 可接受返回 true；跨组已发错误返回 false。
  */
-static bool buttonAcceptGroup(XButtonStation* self, XIoChannelGroup* group)
+static bool buttonAcceptGroup(XButtonStation* self, XIoDataGroup* group)
 {
     if (!group) return false;
     if (self->m_group && self->m_group != group) {
@@ -449,16 +490,17 @@ static bool buttonAcceptGroup(XButtonStation* self, XIoChannelGroup* group)
 }
 
 /**
- * @brief 点归属与类型校验。
+ * @brief 点归属与读写方向校验。
  * @param self 按钮组（组已确认）。
  * @param pt 待校验点。
- * @param type 要求类型。
- * @return 通过返回 true；未登记/类型不符已发错误返回 false。
+ * @param wantInput true=触点（须可读）；false=指示灯（须可写）。
+ * @return 通过返回 true；未登记/方向不符已发错误返回 false。
  */
-static bool buttonAcceptPoint(XButtonStation* self, XIoPoint* pt, XIoPointType type)
+static bool buttonAcceptPoint(XButtonStation* self, XIoPoint* pt, bool wantInput)
 {
     if (!self->m_group || !pt) return false;
-    if (!XIoChannelGroup_contains(self->m_group, pt) || XIoPoint_type(pt) != type) {
+    if (XIoDataGroup_pointAt(self->m_group, XIoPoint_role(pt)) != pt ||
+        (wantInput ? !XIoPoint_readable(pt) : !XIoPoint_writable(pt))) {
         XButtonStation_errorOccurred_signal(self, XButtonStationError_BadPoint);
         return false;
     }
@@ -468,13 +510,26 @@ static bool buttonAcceptPoint(XButtonStation* self, XIoPoint* pt, XIoPointType t
 /** @brief 触点订阅（幂等；首个触点绑定时建立一次连接）。 */
 static bool buttonEnsureInputSignal(XButtonStation* self)
 {
+    XConnection* conn1;
+    XConnection* conn2;
+
     if (self->m_inputSignalAttached) return true;
     if (!self->m_group) return false;
-    if (!XObject_connect((XObject*)self->m_group,
-                           XSignal(XIoChannelGroup_inputChanged_signal),
-                           (XObject*)self, VXButtonStation_onInputChanged,
-                           XConnectionType_Auto))
+    conn1 = XObject_connect((XObject*)self->m_group,
+                              XSignal(XIoDataGroup_blockUpdated_signal),
+                              (XObject*)self, VXButtonStation_onBlockUpdated,
+                              XConnectionType_Direct | XConnectionType_RawReceiver);
+    if (!conn1) return false;
+    conn2 = XObject_connect((XObject*)self->m_group,
+                              XSignal(XIoDataGroup_qualityChanged_signal),
+                              (XObject*)self, VXButtonStation_onQualityChanged,
+                              XConnectionType_Direct | XConnectionType_RawReceiver);
+    if (!conn2) {
+        XObject_disconnect((XObject*)self->m_group,
+                             XSignal(XIoDataGroup_blockUpdated_signal),
+                             (XObject*)self, VXButtonStation_onBlockUpdated);
         return false;
+    }
     self->m_inputSignalAttached = true;
     return true;
 }
@@ -482,13 +537,15 @@ static bool buttonEnsureInputSignal(XButtonStation* self)
 /** @brief 灯写落定订阅（幂等；首个灯绑定时建立一次连接）。 */
 static bool buttonEnsureLampSignal(XButtonStation* self)
 {
+    XConnection* conn;
+
     if (self->m_lampSignalAttached) return true;
     if (!self->m_group) return false;
-    if (!XObject_connect((XObject*)self->m_group,
-                           XSignal(XIoChannelGroup_writeDone_signal),
-                           (XObject*)self, VXButtonStation_onWriteDone,
-                           XConnectionType_Auto))
-        return false;
+    conn = XObject_connect((XObject*)self->m_group,
+                             XSignal(XIoDataGroup_writeFinished_signal),
+                             (XObject*)self, VXButtonStation_onWriteFinished,
+                             XConnectionType_Direct | XConnectionType_RawReceiver);
+    if (!conn) return false;
     self->m_lampSignalAttached = true;
     return true;
 }
@@ -500,14 +557,17 @@ static void buttonReleaseGroupIfIdle(XButtonStation* self)
     if (!self->m_group) return;
     if (self->m_inputSignalAttached) {
         XObject_disconnect((XObject*)self->m_group,
-                             XSignal(XIoChannelGroup_inputChanged_signal),
-                             (XObject*)self, VXButtonStation_onInputChanged);
+                             XSignal(XIoDataGroup_blockUpdated_signal),
+                             (XObject*)self, VXButtonStation_onBlockUpdated);
+        XObject_disconnect((XObject*)self->m_group,
+                             XSignal(XIoDataGroup_qualityChanged_signal),
+                             (XObject*)self, VXButtonStation_onQualityChanged);
         self->m_inputSignalAttached = false;
     }
     if (self->m_lampSignalAttached) {
         XObject_disconnect((XObject*)self->m_group,
-                             XSignal(XIoChannelGroup_writeDone_signal),
-                             (XObject*)self, VXButtonStation_onWriteDone);
+                             XSignal(XIoDataGroup_writeFinished_signal),
+                             (XObject*)self, VXButtonStation_onWriteFinished);
         self->m_lampSignalAttached = false;
     }
     self->m_group = NULL;
@@ -515,13 +575,13 @@ static void buttonReleaseGroupIfIdle(XButtonStation* self)
 
 /* ==================== 装配 ==================== */
 
-bool XButtonStation_attachInput(XButtonStation* self, XIoChannelGroup* group,
+bool XButtonStation_attachInput(XButtonStation* self, XIoDataGroup* group,
                                 int element, XIoPoint* pt)
 {
     if (ISNULL(self, "XButtonStation")) return false;
     if (!buttonElementOk(element) || !pt) return false;
     if (!buttonAcceptGroup(self, group)) return false;
-    if (!buttonAcceptPoint(self, pt, XIoPoint_DigitalInput)) {
+    if (!buttonAcceptPoint(self, pt, true)) {
         buttonReleaseGroupIfIdle(self);
         return false;
     }
@@ -533,20 +593,20 @@ bool XButtonStation_attachInput(XButtonStation* self, XIoChannelGroup* group,
     self->m_inputPt[element] = pt;
     /* 换点时数据可信度归零：新点可能尚无数据（安全侧缺省随即生效）。 */
     self->m_hasData[element] = false;
-    /* 播种：同步读新触点并按终值发布——旧点曾按下、新点未按下时，这一步
-     * 就是那条 released（旧 true → 新 false 是一条真变化沿）。此处**不能**
-     * 先补发一次「静止」，否则同一按键会凭空多出一条 released→pressed。 */
+    /* 播种：按点快照发布终值——旧点曾按下、新点未按下时，这一步就是那条
+     * released（旧 true → 新 false 是一条真变化沿）。此处**不能**先补发
+     * 一次「静止」，否则同一按键会凭空多出一条 released→pressed。 */
     buttonRefreshElement(self, element);
     return true;
 }
 
-bool XButtonStation_attachLamp(XButtonStation* self, XIoChannelGroup* group,
+bool XButtonStation_attachLamp(XButtonStation* self, XIoDataGroup* group,
                                int element, XIoPoint* pt)
 {
     if (ISNULL(self, "XButtonStation")) return false;
     if (!buttonElementOk(element) || !pt) return false;
     if (!buttonAcceptGroup(self, group)) return false;
-    if (!buttonAcceptPoint(self, pt, XIoPoint_DigitalOutput)) {
+    if (!buttonAcceptPoint(self, pt, false)) {
         buttonReleaseGroupIfIdle(self);
         return false;
     }
@@ -556,7 +616,8 @@ bool XButtonStation_attachLamp(XButtonStation* self, XIoChannelGroup* group,
     }
     if (!self->m_lampPt[element]) ++self->m_lampCount;
     self->m_lampPt[element] = pt;
-    /* 换灯：去重位归零（新灯实际状态未知，首次写必须落到线上）。 */
+    /* 换灯：在途请求号与去重位归零（新灯实际状态未知，首次写必须落到线上）。 */
+    self->m_lampReq[element] = 0u;
     self->m_lampPublished[element] = false;
     if (self->m_lampFollow[element])
         buttonApplyLamp(self, element, self->m_active[element], true);
@@ -587,6 +648,7 @@ bool XButtonStation_detachLamp(XButtonStation* self, int element)
     if (!buttonElementOk(element) || !self->m_lampPt[element]) return false;
     self->m_lampPt[element] = NULL;
     if (self->m_lampCount > 0) --self->m_lampCount;
+    self->m_lampReq[element] = 0u;
     self->m_lampPublished[element] = false;
     buttonReleaseGroupIfIdle(self);
     return true;
@@ -607,6 +669,7 @@ bool XButtonStation_detachAll(XButtonStation* self)
         }
         if (self->m_lampPt[e]) {
             self->m_lampPt[e] = NULL;
+            self->m_lampReq[e] = 0u;
             self->m_lampPublished[e] = false;
             had = true;
         }
@@ -617,7 +680,7 @@ bool XButtonStation_detachAll(XButtonStation* self)
     return had;
 }
 
-XIoChannelGroup* XButtonStation_group(const XButtonStation* self)
+XIoDataGroup* XButtonStation_group(const XButtonStation* self)
 {
     if (!self) return NULL;
     return self->m_group;

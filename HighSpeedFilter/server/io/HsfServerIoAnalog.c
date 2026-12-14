@@ -2,30 +2,50 @@
 /**
  * @file       HsfServerIoAnalog.c
  * @brief      服务端模拟量站实现（8 路 4-20mA，Modbus-TCP）。
- * @details    装配顺序：TCP 客户端 + 连接参数 → 挂 Hub → 建 IR 映射段 →
- *             组 + 链路 → 8 个 XIoAnalogPoint（μA 标度）→ 提交轮询。
+ * @details    [2026-12-06 XIoData 第 4 代] 装配顺序：TCP 客户端 + 连接参数 →
+ *             挂 Hub（addDevice）→ 建声明表（XIoTable：一块 IR 连续段，
+ *             块带 XModbusBlockAddr；点 = μA 定点标度 XIO_DESC_NUMDEN）→
+ *             组 + 链路 → XIoAssembly_mount → XIoDataGroup_start →
+ *             connectAll。映射段/虚拟地址/轮询节拍全由链路自动完成。
  *             TCP 连不上不算装配失败（Hub 重连自愈）。
+ *
+ *             [标度逐位等价] 旧 int32 定点标度（num=1000、den=shunt、
+ *             offset=0）的公式 eng = raw × 1000 ÷ shunt + 0（int64 域、
+ *             向零取整）与 XIoCodec 的 NumDen 标度逐位一致；shunt 是装配
+ *             期参数 ⇒ 声明表在 mount 时构建、存放在站结构体（组借用 spec
+ *             须覆盖组生命周期）。
  */
 #include "HsfServerIoAnalog.h"
 #include "XMemory.h"
 
 #include "XModbusHub.h"
-#include "XModbusMapping.h"
-#include "XModbusLink.h"
 #include "XModbusTcpClient.h"
 #include "XModbusDevice.h"
 #include "XModbusClient.h"
-#include "XIoChannelGroup.h"
-#include "XIoPoint.h"
-#include "XIoAnalogPoint.h"
+#include "XIoDataGroup.h"
+#include "XIoCodec.h"
 #include "XVariant.h"
 #include "XPrintf.h"
 #include "XDateTime.h"
-#include <stdio.h>
 #include <string.h>
 
-/** @brief 站内通道上限（模块物理路数）。 */
-#define HSF_ANALOG_MAX_CHANNELS  8
+/** @brief 块 id：整个站只有一块（全部通道的 IR 连续段）。 */
+#define HSF_ANALOG_BLOCK_AI     0
+
+/**
+ * @brief 块陈旧判定基线（毫秒）。
+ * @details 旧链路缺省门限 XMODBUSLINK_STALE_MS=5000。第 4 代门限 =
+ *          max(本基线, 实际刷新周期 × 3)：200ms 采集 ⇒ 600ms，仍取 5000，
+ *          与历史行为一致。
+ */
+#define HSF_ANALOG_STALE_MS     5000u
+
+/* ==================== 静态点名 ==================== */
+
+/** @brief AI 点名（下标 = 通道号；m_tag 是借用，必须静态串）。 */
+static const char* kAnalogTagAi[HSF_ANALOG_MAX_CHANNELS] = {
+    "AI1", "AI2", "AI3", "AI4", "AI5", "AI6", "AI7", "AI8"
+};
 
 /* ==================== 内部辅助 ==================== */
 
@@ -45,6 +65,83 @@ static bool analogSetConnParam(XModbusDevice* dev, int param, bool isStr,
                                          (XModbusDevice_ConnectionParameter)param, v);
     XClassDelete((XClass*)v);
     return true;
+}
+
+/**
+ * @brief 构建声明表（存放进站结构体；组借用 spec）。
+ * @param st 目标站。
+ * @param channels 通道数（已夹 1..HSF_ANALOG_MAX_CHANNELS）。
+ * @param shunt 采样电阻整数欧姆（已夹 >=1；作 NumDen 分母，非 0 合法）。
+ * @param pollMs 采集周期（毫秒）。
+ * @return 无。
+ * @details 一块 = 一帧读回的连续 IR 段：远端 0 起、count = 通道数（与旧
+ *          映射段 remoteStart=0 一致）；寄存器每格 2 字节、高字节在前 ⇒
+ *          点 n 落在块内偏移 2n，描述 XIO_DESC_NUMDEN(U16, 1000, shunt, 0)。
+ */
+static void analogBuildTable(HsfServerIoAnalog* st, int channels, int shunt,
+                             int pollMs)
+{
+    int i;
+    memset(&st->m_blockAddr, 0, sizeof(st->m_blockAddr));
+    memset(&st->m_blockSpec, 0, sizeof(st->m_blockSpec));
+    memset(st->m_pointSpecs, 0, sizeof(st->m_pointSpecs));
+    memset(&st->m_table, 0, sizeof(st->m_table));
+
+    st->m_blockAddr.m_area = (uint8_t)XModbusInputRegisters;
+    st->m_blockAddr.m_address = 0u;                    /* 远端 0 起。 */
+    st->m_blockAddr.m_count = (uint16_t)channels;
+
+    st->m_blockSpec.m_id = (uint16_t)HSF_ANALOG_BLOCK_AI;
+    st->m_blockSpec.m_name = "ai";
+    st->m_blockSpec.m_byteLen = (uint16_t)(channels * 2);   /* 每格 2 字节。 */
+    st->m_blockSpec.m_periodMs = (uint32_t)pollMs;
+    st->m_blockSpec.m_staleMs = HSF_ANALOG_STALE_MS;
+    st->m_blockSpec.m_native = &st->m_blockAddr;
+
+    for (i = 0; i < channels; ++i) {
+        XIoPointSpec* p = &st->m_pointSpecs[i];
+        p->m_role = (uint16_t)i;                       /* role = 通道号。 */
+        p->m_blockId = (uint16_t)HSF_ANALOG_BLOCK_AI;
+        p->m_offset = (uint32_t)(i * 2);
+        p->m_access = XIoAccess_Read;
+        /* μA 定点：eng = raw × 1000 ÷ shunt + 0（与旧 int32 定点标度
+         * 逐位等价：int64 域、向零取整；U16 高字节在前即大端）。
+         * [紧凑描述 2026-12-11] 标度参数走 union 的 NumDen 视图（double
+         * 存储 int32 值，精确）；其余字段已由上方 memset 归零。 */
+        p->m_desc.m_format = (uint8_t)XIoFormat_U16;
+        p->m_desc.m_order = (uint8_t)XIoByteOrder_ABCD;
+        p->m_desc.m_scaleKind = (uint8_t)XIoScale_NumDen;
+        p->m_desc.m_scale.m_nd.m_num = 1000.0;
+        p->m_desc.m_scale.m_nd.m_den = (double)shunt;
+        p->m_tag = kAnalogTagAi[i];
+    }
+
+    st->m_table.m_name = "中盛 8 路 4-20mA";
+    st->m_table.m_blocks = &st->m_blockSpec;
+    st->m_table.m_blockCount = 1;
+    st->m_table.m_points = st->m_pointSpecs;
+    st->m_table.m_pointCount = channels;
+}
+
+/**
+ * @brief 组 qualityChanged 槽：块质量跃迁打诊断日志。
+ * @param receiver 连接的接收者（本站）；**不是**组，禁止按组强转。
+ * @param args 信号参数（uint16 blockId, int quality）。
+ * @return 无。
+ * @details 信号只在跃迁沿发射，天然限频；现场「8 路一起变 --」时这条
+ *          日志给出链路层时间线。
+ */
+static void analogOnQualityChanged(XObject* receiver, XVarList* args)
+{
+    uint16_t blockId;
+    int quality;
+    if (!receiver || !args) return;
+    XVarList_args_2(args, uint16_t, blockIdArg, int, qualityArg);
+    blockId = blockIdArg;
+    quality = qualityArg;
+    if (quality == (int)XIoQuality_Good) return;   /* 恢复正常不必刷屏。 */
+    XPrintf("HsfServerIoAnalog: AI 块（id=%u）质量 → %s\n",
+            (unsigned)blockId, XIoQuality_name(quality));
 }
 
 /* ==================== 生命周期 ==================== */
@@ -79,79 +176,65 @@ void HsfServerIoAnalog_init(HsfServerIoAnalog* st)
 /* ==================== 装配 ==================== */
 
 /**
- * @brief 站装配核心：客户端已建好 → 挂 Hub → 登记段 → 建点/链路 → 起轮询。
+ * @brief 站装配核心：客户端已建好 → 挂 Hub → 建表装配 → 订阅 → 启动。
  * @param st 目标站。
  * @param client 客户端（**所有权转移给 Hub**）。
- * @param unitId 从站 Unit ID。
+ * @param unitId 从站 Unit ID（链路从站号）。
  * @param channels 通道数（已夹到 1..8）。
  * @param shunt 采样电阻整数欧姆（已夹到 >=1）。
- * @param pollMs 轮询周期。
+ * @param pollMs 采集周期。
  * @return 成功 true；失败时已完成内部清理。
  */
 static bool analogMountCore(HsfServerIoAnalog* st, XModbusClient* client,
                             int unitId, int channels, int shunt, int pollMs)
 {
-    XModbusMapping* map = NULL;
-    int ch;
+    XIoDataGroup* group;
+    XModbusLink* link;
 
     st->m_hub = XModbusHub_create();
-    map = XModbusMapping_create();
     st->m_client = client;              /* 仅用于诊断查询；所有权在 Hub。 */
-    if (!st->m_hub || !map || !client) {
-        XPrintf("HsfServerIoAnalog: Hub/映射/客户端创建失败\n");
+    if (!st->m_hub || !client) {
+        XPrintf("HsfServerIoAnalog: Hub/客户端创建失败\n");
         goto fail;
     }
+    /* Hub 上只做 addDevice：映射段、虚拟地址、节拍全部由链路自动完成。 */
     st->m_devId = XModbusHub_addDevice_2(st->m_hub, client, "ai-8ch");
     if (st->m_devId < 0) {
         XPrintf("HsfServerIoAnalog: 客户端挂 Hub 失败\n");
-        XClassDelete((XClass*)map);
         return false;                   /* addDevice 失败不接管客户端。 */
     }
-    /* 输入寄存器段：虚拟 0x0000~ ↔ 远端 0x0000~（本站独占 Hub，无冲突）。 */
-    if (!XModbusMapping_addRange(map, XModbusInputRegisters, 0,
-                                 (uint16_t)channels, st->m_devId, unitId, 0, 0)) {
-        XPrintf("HsfServerIoAnalog: 映射段登记失败\n");
-        goto fail;
-    }
-    st->m_group = XIoChannelGroup_create();
-    st->m_link = XModbusLink_create(st->m_hub);
-    if (!st->m_group || !st->m_link ||
-        !XIoChannelGroup_setLink(st->m_group, (XIoLink*)st->m_link)) {
+
+    analogBuildTable(st, channels, shunt, pollMs);
+    group = XIoDataGroup_create();
+    link = XModbusLink_create(st->m_hub, st->m_devId, (uint8_t)unitId);
+    if (!group || !link) {
         XPrintf("HsfServerIoAnalog: 站组/链路装配失败\n");
+        if (group) XClassDelete((XClass*)group);
+        if (link) XClassDelete((XClass*)link);
         goto fail;
     }
-    for (ch = 0; ch < channels; ++ch) {
-        XIoAnalogPoint* apt = XIoAnalogPoint_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
-        XIoPoint* pt;
-        char tag[24];
-        if (!apt) goto fail;
-        pt = &apt->m_base;
-        snprintf(tag, sizeof(tag), "AI%d", ch + 1);
-        XIoPoint_setRole(pt, (uint16_t)ch);
-        XIoPoint_setType(pt, XIoPoint_AnalogInput);
-        XIoPoint_setTag(pt, tag);
-        XIoPoint_setUseHolding(pt, false);       /* 输入寄存器（FC04）。 */
-        /* 寄存器值=采样电压毫伏 → μA 定点：eng = raw × 1000 / 249。 */
-        XIoAnalogPoint_setScale(apt, 1000, shunt, 0, 0);
-        if (!XIoChannelGroup_addPoint(st->m_group, pt, true)) {
-            XClassDelete((XClass*)apt);
-            goto fail;
-        }
-        if (!XIoLink_bindRole_base((XIoLink*)st->m_link, (uint16_t)ch,
-                                   (uint32_t)ch, 3)) {   /* 区 3 = IR。 */
-            goto fail;
-        }
+    st->m_group = group;
+    st->m_link = link;
+    /* 装配四步（挂链路 → 登记块 → 登记点 → 按声明周期设调度）一体完成。 */
+    if (!XIoAssembly_mount(st->m_group, (XIoLink*)st->m_link, &st->m_table)) {
+        XPrintf("HsfServerIoAnalog: 声明表装配失败\n");
+        goto fail;
     }
-    /* 提交映射 + 启动轮询。 */
-    XModbusHub_setMapping(st->m_hub, map);
-    XModbusHub_setWriteCoalesceMs(st->m_hub, 0);
-    XModbusHub_setPollAreas(st->m_hub, (1u << XModbusInputRegisters));
-    XModbusHub_setPollIntervalDefault(st->m_hub, (size_t)pollMs);
-    XModbusHub_setPollInterval(st->m_hub, st->m_devId, (size_t)pollMs);
-    if (!XIoLink_start_base((XIoLink*)st->m_link))
-        XPrintf("HsfServerIoAnalog: 链路启动失败\n");
+    /* 质量跃迁诊断订阅（本站只读不写，无 writeFinished 可对）。 */
+    st->m_qualityConn =
+        XObject_connect((XObject*)st->m_group,
+                        XSignal(XIoDataGroup_qualityChanged_signal),
+                        (XObject*)st, analogOnQualityChanged,
+                        XConnectionType_Direct | XConnectionType_RawReceiver);
+    if (!st->m_qualityConn) {
+        XPrintf("HsfServerIoAnalog: 组信号订阅失败\n");
+        goto fail;
+    }
+    /* 启动：链路订阅 Hub 信号 + 质量巡检 + 按已登记调度拉起轮询。 */
+    if (!XIoDataGroup_start(st->m_group))
+        XPrintf("HsfServerIoAnalog: 通道组启动失败\n");
+    /* 连接建立（传输层动作；链路只管订阅与轮询编排）。 */
     XModbusHub_connectAll(st->m_hub);
-    XModbusHub_startPolling(st->m_hub);
     st->m_channelCount = channels;
     st->m_shuntOhm = shunt;
     st->m_mounted = true;
@@ -166,7 +249,6 @@ static bool analogMountCore(HsfServerIoAnalog* st, XModbusClient* client,
     return true;
 
 fail:
-    if (map) XClassDelete((XClass*)map);
     HsfServerIoAnalog_unmount(st);
     return false;
 }
@@ -197,7 +279,7 @@ bool HsfServerIoAnalog_mount(HsfServerIoAnalog* st, const char* host, int port,
                          pollMs)) {
         return false;
     }
-    XPrintf("HsfServerIoAnalog: %s:%d 装配完成（%d 路，轮询 %dms）\n",
+    XPrintf("HsfServerIoAnalog: %s:%d 装配完成（%d 路，采集 %dms）\n",
             host, port, channels, pollMs);
     return true;
 }
@@ -221,7 +303,7 @@ bool HsfServerIoAnalog_mountWithClient(HsfServerIoAnalog* st,
                          pollMs)) {
         return false;
     }
-    XPrintf("HsfServerIoAnalog: 装配完成（%d 路，注入客户端，轮询 %dms）\n",
+    XPrintf("HsfServerIoAnalog: 装配完成（%d 路，注入客户端，采集 %dms）\n",
             channels, pollMs);
     return true;
 }
@@ -232,13 +314,24 @@ void HsfServerIoAnalog_unmount(HsfServerIoAnalog* st)
     /* 看门狗先撤：下面会把 Hub/客户端整体释放。 */
     HsfServerBusHeal_disarm(&st->m_heal);
     st->m_injected = false;
-    if (st->m_hub) {
+    if (st->m_qualityConn) {
+        XObject_disconnect_2(st->m_qualityConn);
+        st->m_qualityConn = NULL;
+    }
+    /* 组先停（停巡检 + 停链路 + 在途请求落定）再删；块与点由组托管释放。
+     * 链路在组之后删（组析构可能触碰链路）。 */
+    if (st->m_group) {
+        XIoDataGroup_stop(st->m_group);
+        XClassDelete((XClass*)st->m_group);
+        st->m_group = NULL;
+    }
+    if (st->m_link)  { XClassDelete((XClass*)st->m_link);  st->m_link = NULL; }
+    if (st->m_hub)   {
         XModbusHub_stopPolling(st->m_hub);
         XModbusHub_disconnectAll(st->m_hub);
+        XClassDelete((XClass*)st->m_hub);
+        st->m_hub = NULL;
     }
-    if (st->m_group) { XClassDelete((XClass*)st->m_group); st->m_group = NULL; }
-    if (st->m_link)  { XClassDelete((XClass*)st->m_link);  st->m_link = NULL; }
-    if (st->m_hub)   { XClassDelete((XClass*)st->m_hub);   st->m_hub = NULL; }
     st->m_client = NULL;      /* 所有权在 Hub，随 Hub 释放。 */
     st->m_devId = -1;
     st->m_channelCount = 0;
@@ -256,9 +349,8 @@ int HsfServerIoAnalog_values(const HsfServerIoAnalog* st, double* outMA,
     n = maxCount < st->m_channelCount ? maxCount : st->m_channelCount;
     for (ch = 0; ch < n; ++ch) {
         int32_t eng = 0;
-        bool valid = XIoChannelGroup_isValid(st->m_group, (uint16_t)ch) &&
-                     XIoChannelGroup_readAnalogInput(st->m_group,
-                                                     (uint16_t)ch, &eng);
+        /* 值快照是纯内存读；读到过值（hasValue）即"该通道有效"。 */
+        bool valid = XIoDataGroup_valueInt32(st->m_group, (uint16_t)ch, &eng);
         outMA[ch] = valid ? ((double)eng / 1000.0) : 0.0;   /* μA → mA。 */
         if (outValid) outValid[ch] = valid;
     }
@@ -274,11 +366,13 @@ int HsfServerIoAnalog_rawValues(const HsfServerIoAnalog* st, int32_t* outRaw,
     n = maxCount < st->m_channelCount ? maxCount : st->m_channelCount;
     for (ch = 0; ch < n; ++ch) {
         int32_t eng = 0;
-        bool valid = XIoChannelGroup_isValid(st->m_group, (uint16_t)ch) &&
-                     XIoChannelGroup_readAnalogInput(st->m_group,
-                                                     (uint16_t)ch, &eng);
-        /* 原始毫伏值反推：raw = eng × shunt / 1000。 */
-        outRaw[ch] = valid ? (int32_t)((double)eng * 249.0 / 1000.0) : 0;
+        bool valid = XIoDataGroup_valueInt32(st->m_group, (uint16_t)ch, &eng);
+        /* 原始毫伏值反推：raw = eng × shunt / 1000（标度逆运算）。
+         * [旧实现写死 249.0，与缺省采样电阻恰好相等；按成员值反推才与
+         * mount 的 shuntOhm 参数自洽，缺省装配下数值不变。] */
+        outRaw[ch] = valid
+            ? (int32_t)((double)eng * (double)st->m_shuntOhm / 1000.0)
+            : 0;
         if (outValid) outValid[ch] = valid;
     }
     return n;
@@ -291,15 +385,12 @@ XModbusHub* HsfServerIoAnalog_hub(const HsfServerIoAnalog* st)
 
 bool HsfServerIoAnalog_setPollMs(HsfServerIoAnalog* st, int ms)
 {
-    if (!st || !st->m_mounted || !st->m_hub || st->m_devId < 0) return false;
-    if (ms > 0) {
-        /* 缺省间隔一并更新：自愈重挂设备时按新周期起步（与装配口径一致）。 */
-        XModbusHub_setPollIntervalDefault(st->m_hub, (size_t)ms);
-        return XModbusHub_setPollInterval(st->m_hub, st->m_devId, (size_t)ms);
-    }
-    /* <=0 = 停采：设备轮询间隔 0（XModbusHub 口径：0=该设备不轮询）。
-     * 写回正常周期即恢复，不必重建 Hub/客户端/映射段。 */
-    return XModbusHub_setPollInterval(st->m_hub, st->m_devId, 0);
+    if (!st || !st->m_mounted || !st->m_group) return false;
+    /* 第 4 代：块级调度 = 唯一节拍入口（<=0 = 停采，写回正常周期即恢复）。 */
+    return XIoDataGroup_setSchedule(st->m_group,
+                                       (uint16_t)HSF_ANALOG_BLOCK_AI,
+                                       (uint32_t)((ms > 0) ? ms : 0),
+                                       ms > 0);
 }
 
 bool HsfServerIoAnalog_isMounted(const HsfServerIoAnalog* st)

@@ -1,27 +1,32 @@
-﻿/**
+﻿
+/**
  * @file       xindustry_flowmeter_test.c
- * @brief      Industry 工业设备层电磁流量计测试（通道组喂点，无硬件依赖）。
- * @details    覆盖（设计对齐 xindustry_sensor_test 的收编形态）：
- *               - 挂接播种（先喂值后 attach，value 立即可读、信号即发）；
+ * @brief      Industry 工业设备层电磁流量计测试（内存链路喂帧，无硬件依赖）。
+ * @details    [2026-12-06 XIoData 第 4 代迁移] 数据驱动方式换血：旧用例经
+ *             通道组按 role 逐字喂点；本版用进程内假链路 XMemoryLink_pushBlock
+ *             整帧喂入（一块 = 一帧）——与真实总线的「一帧回填整块」同构。
+ *             块更新通知**晚于当前调用栈**（通道组延后发射），故每帧喂入后
+ *             泵事件再断言。覆盖（与旧版逐条对应）：
+ *               - 装配走导出声明表 XFlowMeter_ioTable（块+22 点一次装完）；
+ *               - 挂接播种（先喂帧后 attach，value 立即可读、信号即发）；
  *               - **32 位拼装**：按协议示例帧的真实字节验证 HI/LO 大端拼接
  *                 （C4 1C 60 00 → -625.5、C1 B0 80 00 → -22.0625、
  *                  01 23 45 67 → 19088743、C3 36 D9 9A → -182.85）；
- *               - 单位/报警单字解析与查表翻译；
- *               - 质量翻转：陈旧阈值经巡检定时器 qualityChanged(false)、
- *                 再喂值恢复 true；staleMs=0 恒有效；
+ *               - 单位/报警解析与查表翻译（报警字在声明表里是位域点）；
+ *               - 质量翻转：块基线经 XFlowMeter_setStaleMs（转发给组）到点、
+ *                 组判陈旧翻 false、再喂帧恢复 true；块不启用周期采集则
+ *                 不按时间判陈旧（旧 staleMs=0「恒有效」的第 4 代口径）；
  *               - 报警位翻转沿发 alarmChanged；
  *               - detach 信号隔离 + 质量转无效 + 报警清零；
- *               - 成对缺失（只绑高字不绑低字）时该量查询恒 false；
+ *               - 成对缺失（只绑高字不绑低字）时 attach 失败；
  *               - 未挂接查询返回 false（无副作用）；
  *               - 编解码：BSON/JSON 往返 + 键列表裁剪 + 非法载荷拒绝；
  *               - 泄漏压测：编解码+设备全路径 300 轮，XMemory 统计须回零。
- *             测试点用纯数据 XIoAnalogPoint（通道层标度 1/1 直通，**必须**——
- *             32 位量的字不得被标度破坏），数据经 XIoChannelGroup_feedRole 驱动。
- *             运行依赖事件循环（XObject 定时器），进程退出码 0=全绿。
+ *             运行依赖事件循环（XObject 定时器/延后信号），进程退出码 0=全绿。
  */
-#include "XChannel/XIoChannelGroup.h"
-#include "XChannel/XIoPoint.h"
-#include "XChannel/XIoAnalogPoint.h"
+#include "XIoData/XIoDataGroup.h"
+#include "XIoData/XIoTable.h"
+#include "XIoData/XMemoryLink.h"
 #include "XFlowMeter.h"
 #include "XFlowMeterCodec.h"
 #include "XObject.h"
@@ -67,6 +72,9 @@ static bool flow_baContains(const XByteArray* ba, const char* needle)
 
 /** @brief double 近似比较（float→double 转换有尾数误差）。 */
 #define NEAR(a, b) (fabs((double)(a) - (double)(b)) < 1e-3)
+
+/** @brief 本型号一帧的字节数（声明表块窗口：22 个寄存器 = 44 字节）。 */
+#define FLOW_FRAME_BYTES 44u
 
 /* ---- 信号记录（connect_2：第 1 参即 sender） ---- */
 static int g_valQuantity = -1;      /**< 最近 valueChanged 量号。 */
@@ -129,7 +137,7 @@ static void onFlowError2(XObject* sender, XVarList* args)
     g_errorSeen = true;
 }
 
-/** @brief 事件泵小睡（对象定时器/信号派发驱动）。 */
+/** @brief 事件泵小睡（块更新延后发射/组巡检定时器/信号派发驱动）。 */
 static void spinMs(int64_t ms)
 {
     int64_t t0 = XDateTime_currentMSecsSinceEpoch();
@@ -141,26 +149,39 @@ static void spinMs(int64_t ms)
 
 /* ==================== 夹具 ==================== */
 
-/** @brief 流量计夹具：组 + 22 个 AI 点（role 0..21，通道层标度 1/1 直通）。 */
+/**
+ * @brief 流量计夹具：组 + 内存链路 + 导出声明表 + 被测设备。
+ * @details 装配走 XFlowMeter_ioTable()（把声明表本身也纳入被测面）；
+ *          m_frame 是「设备侧寄存器镜像」：改字后整帧推入，等价设备来了一帧。
+ */
 typedef struct FlowFixture {
-    XIoChannelGroup* m_group;           /**< 通道组（堆）。 */
-    XIoAnalogPoint m_pts[XFlowMeterRole_Count]; /**< 22 个点（栈；role 即下标）。 */
+    XIoDataGroup* m_group;           /**< 通道组（堆）。 */
+    XMemoryLink* m_link;                /**< 进程内内存链路（堆）。 */
     XFlowMeter* m_dev;                  /**< 被测设备。 */
+    uint8_t m_frame[FLOW_FRAME_BYTES];  /**< 一帧的镜像（寄存器大端，高字节在前）。 */
 } FlowFixture;
 
-static void flowFixtureInit(FlowFixture* fx)
+/** @brief 变体装配：用调用方给的块声明（点声明恒用导出表的 22 点）。 */
+static bool flowFixtureInitTable(FlowFixture* fx, const char* tableName,
+                                 const XIoBlockSpec* blocks, int blockCount)
 {
-    int i;
+    XIoTable table;
+
     XMemset(fx, 0, sizeof(*fx));
-    fx->m_group = XIoChannelGroup_create();
-    for (i = 0; i < (int)XFlowMeterRole_Count; ++i) {
-        XIoAnalogPoint_init(&fx->m_pts[i]);
-        XIoPoint_setRole(&fx->m_pts[i].m_base, (uint16_t)i);
-        XIoPoint_setType(&fx->m_pts[i].m_base, XIoPoint_AnalogInput);
-        XIoPoint_setTag(&fx->m_pts[i].m_base, "FLOW");
-        /* [关键] 字不得被标度破坏：恒等 1/1/0。 */
-        XIoAnalogPoint_setScale(&fx->m_pts[i], 1, 1, 0, 0);
-        XIoChannelGroup_addPoint(fx->m_group, &fx->m_pts[i].m_base, false);
+    fx->m_group = XIoDataGroup_create();
+    fx->m_link = XMemoryLink_create();
+    table.m_name = tableName;
+    table.m_blocks = blocks;
+    table.m_blockCount = blockCount;
+    table.m_points = XFlowMeter_ioTable()->m_points;
+    table.m_pointCount = XFlowMeter_ioTable()->m_pointCount;
+    if (!fx->m_group || !fx->m_link ||
+        !XIoAssembly_mount(fx->m_group, (XIoLink*)fx->m_link, &table) ||
+        !XIoDataGroup_start(fx->m_group)) {
+        g_fail++;
+        XPrintf("[FAIL] 夹具装配失败（mount/start）\n");
+        return false;
+
     }
     fx->m_dev = XFlowMeter_create();
     XObject_connect_2((XObject*)fx->m_dev,
@@ -171,39 +192,104 @@ static void flowFixtureInit(FlowFixture* fx)
                       XSignal(XFlowMeter_alarmChanged_signal), onFlowAlarm2);
     XObject_connect_2((XObject*)fx->m_dev,
                       XSignal(XFlowMeter_errorOccurred_signal), onFlowError2);
+    return true;
+}
+
+/** @brief 缺省夹具：直接用导出声明表。 */
+static void flowFixtureInit(FlowFixture* fx)
+{
+    if (!flowFixtureInitTable(fx, XFlowMeter_ioTable()->m_name,
+                              XFlowMeter_ioTable()->m_blocks,
+                              XFlowMeter_ioTable()->m_blockCount))
+        return;
 }
 
 static void flowFixtureDeinit(FlowFixture* fx)
 {
-    int i;
+    /* 顺序：设备先删（解挂要断组信号）→ 组先停后摘链路 → 各自释放。 */
     if (fx->m_dev) XClassDelete((XClass*)fx->m_dev);
-    if (fx->m_group) XClassDelete((XClass*)fx->m_group);
-    for (i = 0; i < (int)XFlowMeterRole_Count; ++i)
-        XClassDeinit((XClass*)&fx->m_pts[i]);
+    if (fx->m_group) {
+        XIoDataGroup_stop(fx->m_group);
+        XIoDataGroup_setLink(fx->m_group, NULL);
+        XClassDelete((XClass*)fx->m_group);
+    }
+    if (fx->m_link) XClassDelete((XClass*)fx->m_link);
 }
 
-/** @brief 组喂一个字（组按 role 分发 → 设备整拍重算）。 */
-static void feedRaw(FlowFixture* fx, int role, int32_t raw)
+/* ---- 帧镜像操作（寄存器 i 占字节 2i..2i+1，高字节在前） ---- */
+
+static void frameSetWord(uint8_t* f, int reg, uint16_t v)
 {
-    XIoChannelGroup_feedRole(fx->m_group, (uint16_t)role, raw);
+    f[2 * reg] = (uint8_t)(v >> 8);
+    f[2 * reg + 1] = (uint8_t)(v & 0xFFu);
 }
 
-/** @brief 按「高字在前、大端」喂一个 32 位值到指定的 (hiRole, loRole)。 */
-static void feedU32(FlowFixture* fx, int hiRole, uint32_t bits)
+/** @brief 按「高字在前、大端」写一个 32 位值到 (regHi, regHi+1)。 */
+static void frameSetU32(uint8_t* f, int regHi, uint32_t bits)
 {
-    feedRaw(fx, hiRole, (int32_t)(uint16_t)(bits >> 16));
-    feedRaw(fx, hiRole + 1, (int32_t)(uint16_t)(bits & 0xFFFFu));
+    frameSetWord(f, regHi, (uint16_t)(bits >> 16));
+    frameSetWord(f, regHi + 1, (uint16_t)(bits & 0xFFFFu));
 }
 
 /**
- * @brief 喂一个 IEEE754 单精度值。
+ * @brief 写一个 IEEE754 单精度值。
  * @note 用 memcpy 取位模式（严格别名安全）；测试期望值亦按 float→double 口径。
  */
-static void feedFloat(FlowFixture* fx, int hiRole, float f)
+static void frameSetFloat(uint8_t* f, int regHi, float v)
 {
     uint32_t bits;
-    XMemcpy(&bits, &f, sizeof(bits));
-    feedU32(fx, hiRole, bits);
+    XMemcpy(&bits, &v, sizeof(bits));
+    frameSetU32(f, regHi, bits);
+}
+
+/**
+ * @brief 整帧推入假链路（等价设备上报一帧）并泵事件等通知落地。
+ * @note  块更新通知晚于本次调用返回：以设备「最近一帧时刻」推进为哨兵，
+ *        循环泵事件直到本帧进了设备；attach 前（设备还没订阅）没有哨兵，
+ *        按 8ms 兜底小睡（进程内延后发射在第一次泵事件就会落地）。
+ */
+static void feedFrame(FlowFixture* fx)
+{
+    bool had = false;
+    uint64_t before = 0;
+    int64_t t0;
+
+    if (!fx->m_link ||
+        !XMemoryLink_pushBlock(fx->m_link, 0, fx->m_frame, FLOW_FRAME_BYTES)) {
+        g_fail++;
+        XPrintf("[FAIL] 帧推送被拒（块窗口不匹配）\n");
+        return;
+    }
+    if (fx->m_dev) had = XFlowMeter_lastUpdateMs(fx->m_dev, &before);
+    t0 = XDateTime_currentMSecsSinceEpoch();
+    for (;;) {
+        uint64_t now = 0;
+        XCoreApplication_processEvents(0);
+        if (fx->m_dev && XFlowMeter_lastUpdateMs(fx->m_dev, &now)) {
+            if (!had || now != before) break;   /* 本帧已进设备（含设备信号） */
+        }
+        if (XDateTime_currentMSecsSinceEpoch() - t0 >= 8) break;
+        XThread_msleep(1);
+    }
+}
+
+static void feedWord(FlowFixture* fx, int reg, uint16_t v)
+{
+    frameSetWord(fx->m_frame, reg, v);
+    feedFrame(fx);
+}
+
+static void feedU32(FlowFixture* fx, int regHi, uint32_t bits)
+{
+    frameSetU32(fx->m_frame, regHi, bits);
+    feedFrame(fx);
+}
+
+static void feedFloat(FlowFixture* fx, int regHi, float v)
+{
+    frameSetFloat(fx->m_frame, regHi, v);
+    feedFrame(fx);
+
 }
 
 /* ==================== 用例 ==================== */
@@ -259,7 +345,7 @@ static void test_wideAssemble(void)
     CHECK("valueChanged 仍为整帧通知（多量共用一帧信号）",
           g_valQuantity == (int)XFlowMeterQuantity_Count);
 
-    /* 物理值经 float 往返，验证 feedFloat 辅助与正常工况。 */
+    /* 物理值经 float 往返，验证 frameSetFloat 辅助与正常工况。 */
     feedFloat(&fx, XFlowMeterRole_FlowPercentHi, 64.66f);
     CHECK("流量百分比 64.66f 往返一致",
           XFlowMeter_value(fx.m_dev, XFlowMeterQuantity_FlowPercent, &v) && NEAR(v, 64.66));
@@ -268,7 +354,7 @@ static void test_wideAssemble(void)
 }
 
 /**
- * @brief 挂接播种：先喂值、后 attach，应立即可读（不必等下一次喂）。
+ * @brief 挂接播种：先喂帧、后 attach，应立即可读（不必等下一次喂）。
  */
 static void test_seedOnAttach(void)
 {
@@ -297,34 +383,52 @@ static void test_seedOnAttach(void)
 }
 
 /**
- * @brief 成对缺失：只绑高字不绑低字时该量恒不可解（装配错误必须暴露）。
+ * @brief 成对缺失：只绑高字不绑低字时装配必须失败（错误要尽早暴露）。
  */
 static void test_partialPair(void)
 {
-    XIoChannelGroup* group = XIoChannelGroup_create();
-    XIoAnalogPoint hi;
-    XFlowMeter* dev;
+    /* 变体表：只有瞬时流量的**高字**（role 0）一个点，低字 role 1 缺位。
+     * 点声明从导出表拷第 0 行（栈上数组，生命周期覆盖本用例的组）。 */
+    static const XFlowMeterRegWindow kWindow = { 0x1010u, 22u };
+    static const XIoBlockSpec kHalfBlocks[] = { { 0, "flowHalf", 4, 50, 0, &kWindow } };
+    FlowFixture fx;
+    XIoPointSpec halfPts[1];
     double v = 0.0;
 
     XPrintf("---- 成对缺失 ----\n");
     resetFlowFlags();
 
-    /* 只登记瞬时流量的**高字**（role 0），低字 role 1 缺位。 */
-    XIoAnalogPoint_init(&hi);
-    XIoPoint_setRole(&hi.m_base, XFlowMeterRole_InstantFlowHi);
-    XIoPoint_setType(&hi.m_base, XIoPoint_AnalogInput);
-    XIoAnalogPoint_setScale(&hi, 1, 1, 0, 0);
-    XIoChannelGroup_addPoint(group, &hi.m_base, false);
+    /* 只登记瞬时流量的高字点（导出表 role 0 行），其余 21 个点不装。 */
+    halfPts[0] = XFlowMeter_ioTable()->m_points[XFlowMeterRole_InstantFlowHi];
 
-    dev = XFlowMeter_create();
+    /* 用自定义点表装配（1 点版）；装配失败直接记失败返回。 */
+    {
+        XIoTable halfTable;
+        halfTable.m_name = "flowHalf";
+        halfTable.m_blocks = kHalfBlocks;
+        halfTable.m_blockCount = 1;
+        halfTable.m_points = halfPts;
+        halfTable.m_pointCount = 1;
+
+        memset(&fx, 0, sizeof(fx));
+        fx.m_group = XIoDataGroup_create();
+        fx.m_link = XMemoryLink_create();
+        fx.m_dev = XFlowMeter_create();
+        if (!fx.m_group || !fx.m_link ||
+            !XIoAssembly_mount(fx.m_group, (XIoLink*)fx.m_link, &halfTable)) {
+            g_fail++;
+            XPrintf("[FAIL] 成对缺失夹具装配失败\n");
+            flowFixtureDeinit(&fx);
+            return;
+        }
+    }
+
     /* 一个完整的量都没有 → attach 必须失败（不能装作挂上了）。 */
-    CHECK("无完整量时 attach 失败", !XFlowMeter_attach(dev, group));
+    CHECK("无完整量时 attach 失败", !XFlowMeter_attach(fx.m_dev, fx.m_group));
     CHECK("失败后未挂接（查询 false）",
-          !XFlowMeter_value(dev, XFlowMeterQuantity_InstantFlow, &v));
+          !XFlowMeter_value(fx.m_dev, XFlowMeterQuantity_InstantFlow, &v));
 
-    XClassDelete((XClass*)dev);
-    XClassDelete((XClass*)group);
-    XClassDeinit((XClass*)&hi);
+    flowFixtureDeinit(&fx);
 }
 
 /**
@@ -342,47 +446,47 @@ static void test_unitsAndAlarms(void)
     XFlowMeter_attach(fx.m_dev, fx.m_group);
     resetFlowFlags();
 
-    /* 先喂一个有效量，让整拍重算得以进行（否则 any=false 不深入）。 */
+    /* 第 4 代一帧全量点一起到：先喂一帧有效量（后续帧沿用帧镜像）。 */
     feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 1.0f);
 
     /* 单位：0x1020 = 5 → M3/H；0x1021 = 1 → M3。 */
-    feedRaw(&fx, XFlowMeterRole_InstantFlowUnit, 5);
-    feedRaw(&fx, XFlowMeterRole_TotalUnit, 1);
+    feedWord(&fx, XFlowMeterRole_InstantFlowUnit, 5);
+    feedWord(&fx, XFlowMeterRole_TotalUnit, 1);
     CHECK("瞬时流量单位 = M3/H", XFlowMeter_flowUnit(fx.m_dev) == XFlowMeterFlowUnit_M3H);
     CHECK("累积总量单位 = M3", XFlowMeter_totalUnit(fx.m_dev) == XFlowMeterTotalUnit_M3);
     XFlowMeter_unitCodes(fx.m_dev, &fc, &tc);
     CHECK("原始单位代码 5/1", fc == 5 && tc == 1);
 
     /* 未知代码：12 超出 0~11 → Unknown。 */
-    feedRaw(&fx, XFlowMeterRole_InstantFlowUnit, 12);
+    feedWord(&fx, XFlowMeterRole_InstantFlowUnit, 12);
     CHECK("单位代码 12 → Unknown", XFlowMeter_flowUnit(fx.m_dev) == XFlowMeterFlowUnit_Unknown);
-    feedRaw(&fx, XFlowMeterRole_InstantFlowUnit, 5);
+    feedWord(&fx, XFlowMeterRole_InstantFlowUnit, 5);
 
     /* 报警：初始无报警，不发 alarmChanged。 */
     CHECK("初始无报警", XFlowMeter_alarms(fx.m_dev) == 0);
     g_alarmCount = 0;
 
-    feedRaw(&fx, XFlowMeterRole_EmptyAlarm, 1);
+    feedWord(&fx, XFlowMeterRole_EmptyAlarm, 1);
     CHECK("空管报警位置位",
           (XFlowMeter_alarms(fx.m_dev) & (uint8_t)XFlowMeterAlarm_EmptyPipe) != 0);
     CHECK("报警变化发 alarmChanged", g_alarmCount > 0);
     CHECK("alarmChanged 位 = 空管", g_alarmBits == (int)XFlowMeterAlarm_EmptyPipe);
 
     g_alarmCount = 0;
-    feedRaw(&fx, XFlowMeterRole_UpperAlarm, 1);
+    feedWord(&fx, XFlowMeterRole_UpperAlarm, 1);
     CHECK("上限报警叠加",
           XFlowMeter_alarms(fx.m_dev) ==
           (uint8_t)(XFlowMeterAlarm_Upper | XFlowMeterAlarm_EmptyPipe));
     CHECK("叠加也发 alarmChanged", g_alarmCount > 0);
 
-    /* 同值重复喂：报警位不变则不发。 */
+    /* 报警字不变的新帧：报警位不变则不发。 */
     g_alarmCount = 0;
     feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 2.0f);
     CHECK("报警未变不发 alarmChanged", g_alarmCount == 0);
 
     /* 全部清除。 */
-    feedRaw(&fx, XFlowMeterRole_UpperAlarm, 0);
-    feedRaw(&fx, XFlowMeterRole_EmptyAlarm, 0);
+    feedWord(&fx, XFlowMeterRole_UpperAlarm, 0);
+    feedWord(&fx, XFlowMeterRole_EmptyAlarm, 0);
     CHECK("报警全部清除", XFlowMeter_alarms(fx.m_dev) == 0);
 
     flowFixtureDeinit(&fx);
@@ -393,8 +497,8 @@ static void test_unitsAndAlarms(void)
  * @details C 型（0~11）把精度档塞进高两位：基础单位仍取低两位。两条口径
  *          必须**分开**暴露——`totalUnit` 给语义（M3/L/…），`unitCodes`
  *          给原始码（含精度档）。若二者混用，上层要么显示错单位、要么
- *          把精度档当单位渲染成 Unknown。更新时刻则必须按"值变化"记账，
- *          否则趋势图会把一段静止数据的点全画在同一时刻。
+ *          把精度档当单位渲染成 Unknown。更新时刻按"最后到达的帧"记账
+ *          （第 4 代契约：块更新值变没变都发，通道层去重已不存在）。
  */
 static void test_unitPrecisionAndUpdateTime(void)
 {
@@ -414,19 +518,10 @@ static void test_unitPrecisionAndUpdateTime(void)
     CHECK("挂接后未收数无时刻",
           !XFlowMeter_lastUpdateMs(fx.m_dev, &ms));
 
-    /* [为什么不用 1.0f / 12.5f] 这两个值的 IEEE754 位模式低位字恰好是
-     * 0x0000（1.0f=0x3F800000、12.5f=0x41480000）。feedU32 先喂高字
-     * （真值变更，触发整拍重算），再喂低字（值 0，与点初值相同）——
-     * 低字这一拍若被判"值未变"，通道层按既有契约静默，
-     * 随后的重算就会因"低字尚无值"失败、时刻不推进。
-     * 这条断言的本意是"收到数据就该有时间戳"，不该依赖位模式的巧合，
-     * 故喂 12.53f（高 0x4148 / 低 0x7AE1，两字都非 0）：语义等价。 */
-    feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 12.53f);
-    /* [口径已改：桌面端现在可断言纪元刻度] 历史注释（2026-11-05 之前）说
-     * XDateTime_currentMSecsSinceEpoch 四平台统一是"单调时长"口径、零点
-     * 在进程/开机、0 是合法时刻——那个口径已在 2026-11-05 改为
-     * **Unix 纪元毫秒**（Win32 QPC + 首调墙钟锚、POSIX CLOCK_MONOTONIC +
-     * 首调 REALTIME 锚），桌面端启动即 ~1.7e12，不可能为 0。
+    feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 12.5f);
+    /* [口径已改：桌面端现在可断言纪元刻度] XDateTime_currentMSecsSinceEpoch
+     * 已统一为 **Unix 纪元毫秒**（Win32 QPC + 首调墙钟锚、POSIX
+     * CLOCK_MONOTONIC + 首调 REALTIME 锚），桌面端启动即 ~1.7e12。
      * 但判"有没有收到数据"仍以本函数返回值为权威判据（内部即 m_received
      * 标志），不依赖时间戳数值——裸机后端（ESP8266/STM32）零点仍是 0，
      * 保持这个写法跨平台安全。 */
@@ -438,17 +533,17 @@ static void test_unitPrecisionAndUpdateTime(void)
 #endif
 
     /* ---- C 型精度档：code=6 → 6%4=2 → T；原始码仍是 6 ---- */
-    feedRaw(&fx, XFlowMeterRole_TotalUnit, 6);
+    feedWord(&fx, XFlowMeterRole_TotalUnit, 6);
     XFlowMeter_unitCodes(fx.m_dev, &fc, &tc);
     CHECK("精度档原始码保留 6", tc == 6u);
     CHECK("精度档语义取低两位（6%4=2 → T）",
           XFlowMeter_totalUnit(fx.m_dev) == XFlowMeterTotalUnit_T);
     /* code=7 → 7%4=3 → 仍是一个合法基础单位（不是 Unknown）。 */
-    feedRaw(&fx, XFlowMeterRole_TotalUnit, 7);
+    feedWord(&fx, XFlowMeterRole_TotalUnit, 7);
     CHECK("精度档 7 不落 Unknown",
           XFlowMeter_totalUnit(fx.m_dev) != XFlowMeterTotalUnit_Unknown);
     /* code=11（C 型上界）→ 11%4=3，同样合法。 */
-    feedRaw(&fx, XFlowMeterRole_TotalUnit, 11);
+    feedWord(&fx, XFlowMeterRole_TotalUnit, 11);
     {
         uint16_t raw = 0;
         XFlowMeter_unitCodes(fx.m_dev, NULL, &raw);
@@ -457,25 +552,22 @@ static void test_unitPrecisionAndUpdateTime(void)
               XFlowMeter_totalUnit(fx.m_dev) != XFlowMeterTotalUnit_Unknown);
     }
     /* code=12 已越过 C 型上界：语义仍按 %4 兜底（不崩、不 Unknown）。 */
-    feedRaw(&fx, XFlowMeterRole_TotalUnit, 12);
+    feedWord(&fx, XFlowMeterRole_TotalUnit, 12);
     CHECK("越界码 12 仍给基础单位",
           XFlowMeter_totalUnit(fx.m_dev) != XFlowMeterTotalUnit_Unknown);
 
-    /* ---- 更新时刻语义：**随整拍重算推进**（=最近一次数据帧到达） ----
-     * 注意与通道层去重的交互：值未变时 XIoChannelGroup_feedRole **静默**，
-     * 设备层收不到事件，故时刻不动。也就是说 lastUpdateMs 的精度受通道层
-     * 去重约束，只有在"值真的变了"时才必然推进。这是既有跨层契约
-     * （设备层注释与三台同族设备一致），断言按此口径写。 */
+    /* ---- 更新时刻语义：按「最后到达的帧」记账 ----
+     * 第 4 代契约：块更新「值变没变都发」（「数据是这一拍读回来的」本身就是
+     * 信息），旧通道层「值未变静默」的去重已不存在——同值帧也推进时刻。 */
     spinMs(20);
     feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 3.0f);   /* 变值 */
     CHECK("值变化推进时刻（整拍重算打戳）",
           XFlowMeter_lastUpdateMs(fx.m_dev, &ms2) && ms2 > ms);
     ms = ms2;
-    /* 值不变：通道层去重 → 设备层无事件 → 时刻不动（文档化而非"缺陷"）。 */
     spinMs(20);
-    feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 3.0f);
-    CHECK("值不变时刻不动（通道层去重所致）",
-          XFlowMeter_lastUpdateMs(fx.m_dev, &ms2) && ms2 == ms);
+    feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 3.0f);   /* 同值帧 */
+    CHECK("同值帧时刻仍推进（第 4 代：一帧到即发）",
+          XFlowMeter_lastUpdateMs(fx.m_dev, &ms2) && ms2 > ms);
 
     /* ---- NULL / 输出指针安全 ---- */
     CHECK("NULL 时刻查询失败", !XFlowMeter_lastUpdateMs(NULL, &ms));
@@ -494,36 +586,46 @@ static void test_unitPrecisionAndUpdateTime(void)
 }
 
 /**
- * @brief 质量：陈旧阈值经巡检定时器翻转；再喂值恢复；staleMs=0 恒有效。
+ * @brief 质量：组按块判陈旧（设备基线经 setStaleMs 转发）；喂帧恢复；
+ *        块不启用周期采集则不按时间判陈旧（旧 staleMs=0 口径）。
  */
 static void test_qualityStale(void)
 {
+    /* 快表：周期 50ms、声明基线 0 ⇒ 组门限 = max(基线, 周期×3, 200ms)。
+     * 无论链路把实际周期报成 50 还是 0，门限都落在 200ms 量级。 */
+    static const XFlowMeterRegWindow kWindow = { 0x1010u, 22u };
+    static const XIoBlockSpec kFastBlocks[] = { { 0, "flowFast", 44, 50, 0, &kWindow } };
     FlowFixture fx;
 
     XPrintf("---- 质量与陈旧 ----\n");
     resetFlowFlags();
-    flowFixtureInit(&fx);
+    if (!flowFixtureInitTable(&fx, "flowFast", kFastBlocks, 1)) {
+        flowFixtureDeinit(&fx);
+        return;
+    }
     XFlowMeter_attach(fx.m_dev, fx.m_group);
     feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 3.0f);
     CHECK("初始质量 true", XFlowMeter_isValid(fx.m_dev));
 
-    /* 阈值 50ms：等巡检（周期 1000ms）触发陈旧翻转。 */
+    /* 基线 50ms（设备入口转发给组）：等组巡检翻陈旧。 */
     g_qualityCount = 0;
     XFlowMeter_setStaleMs(fx.m_dev, 50);
     spinMs(1300);
     CHECK("超阈值后质量翻 false", !XFlowMeter_isValid(fx.m_dev));
     CHECK("发 qualityChanged(false)", g_qualityCount > 0 && !g_qualityValid);
 
-    /* 再喂值恢复。 */
+    /* 再喂帧恢复（BlockData → 块回 Good → 设备翻转沿转发）。 */
     feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 4.0f);
     CHECK("喂值后质量恢复 true", XFlowMeter_isValid(fx.m_dev));
 
-    /* staleMs=0：恒有效，长时间不喂也不陈旧。 */
-    XFlowMeter_setStaleMs(fx.m_dev, 0);
+    /* 旧「staleMs=0 不判陈旧」的第 4 代口径：不启用周期采集的块不按
+     * 时间判陈旧（契约：只有周期采集启用中的块按时间判）。 */
+    XIoDataGroup_setSchedule(fx.m_group, 0, 0, false);
     spinMs(1300);
-    CHECK("staleMs=0 不判陈旧", XFlowMeter_isValid(fx.m_dev));
+    CHECK("块未启用周期采集不判陈旧（旧 staleMs=0 恒有效口径）",
+          XFlowMeter_isValid(fx.m_dev));
 
-    /* 阈值读写。 */
+    /* 阈值读写（设备侧镜像；转发在组侧生效，上一步已验证判定路径）。 */
     CHECK("setStaleMs/staleMs 往返", XFlowMeter_setStaleMs(fx.m_dev, 1234) &&
           XFlowMeter_staleMs(fx.m_dev) == 1234);
     CHECK("NULL 时 staleMs 返回 0", XFlowMeter_staleMs(NULL) == 0u);
@@ -544,7 +646,7 @@ static void test_detach(void)
     flowFixtureInit(&fx);
     XFlowMeter_attach(fx.m_dev, fx.m_group);
     feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 7.5f);
-    feedRaw(&fx, XFlowMeterRole_SystemAlarm, 1);
+    feedWord(&fx, XFlowMeterRole_SystemAlarm, 1);
     CHECK("解挂前质量 true", XFlowMeter_isValid(fx.m_dev));
     CHECK("解挂前有报警", XFlowMeter_alarms(fx.m_dev) != 0);
 
@@ -556,7 +658,7 @@ static void test_detach(void)
     CHECK("detach 清报警", XFlowMeter_alarms(fx.m_dev) == 0);
     CHECK("detach 发 alarmChanged(0)", g_alarmCount > 0 && g_alarmBits == 0);
 
-    /* 解挂后喂值不应再触发信号，查询也不可见。 */
+    /* 解挂后喂帧不应再触发信号，查询也不可见。 */
     g_valCount = 0;
     feedFloat(&fx, XFlowMeterRole_InstantFlowHi, 9.9f);
     CHECK("解挂后喂值不触发 valueChanged", g_valCount == 0);
@@ -586,8 +688,8 @@ static void test_codec(void)
     feedU32(&fx, XFlowMeterRole_InstantFlowHi, 0xC41C6000u);   /* -625.5 */
     feedU32(&fx, XFlowMeterRole_InstantSpeedHi, 0xC1B08000u);  /* -22.0625 */
     feedU32(&fx, XFlowMeterRole_ForwardIntHi, 0x01234567u);    /* 19088743 */
-    feedRaw(&fx, XFlowMeterRole_InstantFlowUnit, 5);           /* M3/H */
-    feedRaw(&fx, XFlowMeterRole_TotalUnit, 1);                 /* M3 */
+    feedWord(&fx, XFlowMeterRole_InstantFlowUnit, 5);          /* M3/H */
+    feedWord(&fx, XFlowMeterRole_TotalUnit, 1);                /* M3 */
 
     /* JSON 全键往返。 */
     allKeys = XFlowMeterCodec_allKeys(&allCount);
@@ -598,7 +700,7 @@ static void test_codec(void)
     if (json) {
         CHECK("JSON 解析成功",
               XFlowMeterCodec_stateFromJson(&snap, XByteArray_constData(json),
-                                            XByteArray_size_base(json)));
+                                            XByteArray_size_base((const XContainer*)json)));
         CHECK("往返：瞬时流量 -625.5", NEAR(snap.m_instantFlow, -625.5));
         CHECK("往返：瞬时流速 -22.0625", NEAR(snap.m_instantSpeed, -22.0625));
         CHECK("往返：正向累积 19088743", NEAR(snap.m_forwardTotal, 19088743.0));
@@ -614,7 +716,7 @@ static void test_codec(void)
     if (bson) {
         CHECK("BSON 解析成功",
               XFlowMeterCodec_stateFromBson(&snap, XByteArray_constData(bson),
-                                            XByteArray_size_base(bson)));
+                                            XByteArray_size_base((const XContainer*)bson)));
         CHECK("BSON 往返：瞬时流量 -625.5", NEAR(snap.m_instantFlow, -625.5));
         CHECK("BSON 往返：正向累积 19088743", NEAR(snap.m_forwardTotal, 19088743.0));
         XClassDelete((XClass*)bson);
@@ -666,7 +768,7 @@ static void flowRunAll(void)
 }
 
 /**
- * @brief 泄漏压测快速体（去掉两个长 spin 用例，正确性由单跑保证）。
+ * @brief 泄漏压测快速体（去掉长 spin 的质量用例，正确性由单跑保证）。
  */
 static void flowLeakFast(void)
 {
@@ -702,8 +804,9 @@ static void flowLeakLoop(int iterations)
     base = XMemory_statistics(XMEMORY_TYPE_SYSTEM);
     for (i = 0; i < iterations; ++i)
         flowLeakFast();
-    /* 事件泵收尾：压测期间产生的延迟事件（对象销毁、定时器摘除）由事件
-     * 队列驱动才真正落地，不收尾会把「待派发的在途事件」误判成泄漏。 */
+    /* 事件泵收尾：压测期间产生的延迟事件（对象销毁、定时器摘除、延后的
+     * 块更新通知）由事件队列驱动才真正落地，不收尾会把「待派发的在途
+     * 事件」误判成泄漏。 */
     spinMs(50);
     now = XMemory_statistics(XMEMORY_TYPE_SYSTEM);
     CHECK("泄漏压测：堆在用字节数回基线", now.systemBytes == base.systemBytes);

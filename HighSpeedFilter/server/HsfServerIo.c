@@ -2,12 +2,16 @@
 /**
  * @file       HsfServerIo.c
  * @brief      服务端工业 IO 门面实现：多路 485 总线 + 模拟量站编排。
- * @details    [编排顺序] 每条启用的 485 总线走同一套三步：
- *               1) HsfServerBus_open      —— 建 Hub + RTU 客户端 + 开串口；
- *               2) 各站 mount             —— 往该路映射表登记段、建组/链路/设备；
- *               3) HsfServerBus_start     —— 提交映射 + 放开轮询 + 起轮询。
+ * @details    [编排顺序（2026-12-06 XIoData 第 4 代）] 每条启用的 485 总线
+ *             走同一套两步：
+ *               1) HsfServerBus_open —— 建 Hub + 客户端 + 开串口（注入
+ *                  链路随后挂自愈看门狗）；
+ *               2) 各站 mount —— 站内自建 XModbusLink（一台从站一个链路）
+ *                  + XIoDataGroup + 品牌声明表并自启采集：映射段/虚拟
+ *                  地址/总线节拍/轮询区/startPolling 全部由链路在登记块与
+ *                  设调度时自动完成，本模块不再建映射表、不再提交 Hub。
  *             [拆除顺序] 与装配严格反向：
- *               各站 unmount（先退订 Hub 信号、删设备、删组）
+ *               各站 unmount（先退订 Hub 信号、删设备、删组与链路）
  *               → HsfServerBus_stop（Hub 最后死）。
  *             顺序错了就是悬垂：站链路订阅的是 Hub 信号，Hub 先死则站
  *             析构时退订会碰已释放对象。
@@ -24,10 +28,11 @@
 #include "XModbusHub.h"
 #include "XModbusClient.h"        /* XModbusClient 类型（注入客户端的形参）。 */
 #include "XModbusVirtualClient.h"
-#include "XFlowMeter.h"           /* XFlowMeter_setStaleMs（陈旧阈值随周期）。 */
-#include "XTurbidityMeter.h"      /* XTurbidityMeter_setStaleMs（同上）。 */
-#include "XTempHumTransmitter.h"  /* XTempHumTransmitter_setStaleMs（同上）。 */
+#include "XIoDataGroup.h"      /* 流量计/变频器的运行期块调度（setSchedule）。 */
+#include "XIoTable.h"             /* 遍历变频器品牌声明表的周期采集块。 */
+#include "XFlowMeter.h"           /* 流量计陈旧阈值回灌（applyCollect 联动）。 */
 #include "XVfdM512.h"
+#include "XDateTime.h"           /* 看门狗启用时刻（单调毫秒）。 */
 #include "XPrintf.h"
 #include <string.h>
 #include <stdio.h>
@@ -35,11 +40,14 @@
 /* [2026-11-05] 数字量/电磁阀参数**全部在 HsfServerConfig.h 宏里**（不进
  * INI）：它们是现场接线/部署的组成部分，与设备一起版本化。 */
 
-/* [停用从站的最小发送间隔 2026-11-10] Hub 的 XModbusHubUnitLimits 没有
- * enabled 字段，hubUnitDue 只按 `now - last >= m_minPollIntervalMs` 判到期；
- * 把间隔顶到 ~24.8 天（0x7FFFFFF0ms）即"永不轮询"，而且随时能写回正常
- * 周期恢复（不必重建组/链路）。仅用于逐台停采的浊度仪。 */
-#define HSF_IO_UNIT_DISABLED_MS 0x7FFFFFF0
+/**
+ * @brief 传感器站声明表的块 id（单块站约定）。
+ * @details 温湿度/浊度/流量计的设备类各自导出的 XIoTable 都只有**一块**
+ *          （一帧 = 一块，GUIDE §3.1 装配范式的块 id 从 0 起连续），故
+ *          运行期对块调 setSchedule 一律用本 id；装配是否成功由站自己的
+ *          mount 兜底，这里不需要再探测。
+ */
+#define HSF_IO_SENSOR_BLOCK_ID  0u
 
 /* ==================== 模拟模式开关 ==================== */
 
@@ -136,83 +144,24 @@ static const HsfServerIoBusParam s_busParamB = {
 
 /* ==================== 单路装配 ==================== */
 
-/** @brief 采集节拍读 INI（定义见本文件下方；提前声明供装配期取周期）。 */
+/** @brief 采集节拍读 INI（定义见本文件下方；提前声明供启动后应用）。 */
 static void hsfIoCollectFromIni(HsfCollectConfig* out);
-
-/**
- * @brief 有效陈旧阈值：不得短于该设备的采集周期。
- * @param baseStaleMs 设备基线阈值（各设备的 STALE_MS 宏）。
- * @param pollMs 该设备**当前生效**的采集周期（毫秒；<=0 视作不限）。
- * @return 有效阈值（毫秒）。
- * @details [为什么不能写死] 2026-11-10 现场实锅：用户把温湿度采集周期
- *          改成 1 分钟，几秒后主界面温湿度变 "--" —— 固定 stale=5000ms
- *          短于周期 60000ms，值在下一拍到达前必然被判陈旧。
- *          口径：有效阈值 = max(基线, 周期 × HSF_STALE_FROM_POLL_MULT)。
- *          与 HsfServerBus.c 的 healStaleMs（周期 × 20，夹 2~5s）同思路：
- *          阈值跟着周期走。**装配期与运行期（改周期）都要算**，
- *          否则只改周期不改阈值 ⇒ 同样的 "--" 依旧。
- */
-static uint32_t hsfIoStaleMs(uint32_t baseStaleMs, int pollMs)
-{
-    uint32_t v = (pollMs > 0)
-                     ? (uint32_t)pollMs * HSF_STALE_FROM_POLL_MULT : 0u;
-    if (v < baseStaleMs) v = baseStaleMs;
-    return v;
-}
-
-/**
- * @brief 浊度站的「轮转 + 静默」口径阈值项（毫秒；0=算不出，调用方忽略）。
- * @param hub 本侧 Hub；devId 设备句柄；unitId 浊度从站号。
- * @details [2026-11-11 浊度偶发「数据过期」根修·应用层] 站 1 配了发帧前
- *          静默闸（HSF_TURBIDITY1_TX_QUIET_MS）：Hub 每拍只发一个读组，
- *          同总线上**其它站**的流量会把「距上一笔事务收口」一直顶在静默期
- *          以内 ⇒ 该站被静默闸连续挡住，真实刷新节拍既不是采集周期、也不是
- *          轮转周期，而是**逃逸节拍**（连续挡 XMODBUS_HUB_QUIET_ESCAPE_MS
- *          放行一帧，板端实测稳态 ≈2.9s）+ 逃逸帧偶发的在途超时尾巴。
- *          变频器式轮转口径（组数×拍长×2）不含静默闸的合成窗口，须把
- *          该站静默期加进去再乘 2 兜底：
- *              阈值 ≥ (读组数 × Hub 拍长 + 该站静默期) × 2
- *          读组数/拍长取**装配事实**（XModbusHub_readGroupCount /
- *          XModbusHub_pollInterval——拍长是本侧最紧档，不是本站自己的
- *          周期）；静默期取 Hub 登记的 m_preTxQuietMs（入口体检夹过上限
- *          的生效值，与框架实际执行的闸一致）。
- *          任一项查不到返回 0＝「没有这项」，调用方回落原口径（周期×3
- *          与宏基线），不为改而改。
- */
-static uint32_t hsfIoTurbRoundStaleMs(XModbusHub* hub, int devId, int unitId)
-{
-    XModbusHubUnitLimits lim;
-    size_t tickMs;
-    int groups;
-    uint64_t v;
-    if (!hub || devId < 0 || unitId < 0) return 0;
-    tickMs = XModbusHub_pollInterval(hub, devId);
-    groups = XModbusHub_readGroupCount(hub, devId);
-    if (tickMs == 0 || groups <= 0) return 0;
-    v = (uint64_t)tickMs * (uint64_t)groups;      /* 轮转 = 组数 × 拍长。 */
-    XMemset(&lim, 0, sizeof(lim));
-    if (XModbusHub_getUnitLimits(hub, devId, unitId, &lim))
-        v += (uint64_t)lim.m_preTxQuietMs;        /* + 该站发帧前静默期。 */
-    v *= 2u;
-    if (v > 0xFFFFFFFFull) v = 0xFFFFFFFFull;
-    return (uint32_t)v;
-}
 
 /**
  * @brief 装配一条 485 侧（总线 + 按参数决定挂哪些站）。
  * @param side 侧号；slot 该侧槽位；p 该路链路参数（不能让）。
  * @return 总线打开且至少一站挂成功返回 true。
+ * @details [第 4 代] 各站 mount 自带链路/声明表/通道组装配并自启采集
+ *          （映射段、虚拟地址、总线节拍、轮询区、startPolling 由
+ *          XModbusLink 完成），mount 的 map 形参只为兼容签名保留、传
+ *          NULL。陈旧基线经 mount 的 staleMs 形参下发（编译期宏基线），
+ *          最终门限 = max(基线, 实际刷新周期 × 3) 由通道组判——采集周期
+ *          改了门限自动放大，编排层不再按周期换算阈值。
  */
 static bool hsfIoMountSide(HsfSide side, HsfServerIoSlot* slot,
                            const HsfServerIoBusParam* p)
 {
-    XModbusMapping* map = NULL;
     bool anyStation = false;
-    /* [陈旧阈值随周期走 2026-11-10] 装配期就要按**实际生效的采集周期**
-     * 算陈旧阈值：周期来自 INI（用户可能已改大），阈值若还写死 5s ⇒
-     * 周期 1 分钟时值在两拍之间必被判陈旧 ⇒ 界面恒 "--"。 */
-    HsfCollectConfig cfg;
-    hsfIoCollectFromIni(&cfg);
 
     if (!slot || !p) return false;
     HsfServerIoTempHum_init(&slot->m_tempHum);
@@ -243,14 +192,13 @@ static bool hsfIoMountSide(HsfSide side, HsfServerIoSlot* slot,
                                   p->m_timeoutMs, p->m_retries)) {
         return false;
     }
-    /* 映射表：本路一张，各站往里登记段，最后由 bus_start 一并提交。 */
-    map = HsfServerBus_createMapping(&slot->m_bus);
-    if (!map) {
-        XPrintf("HsfServerIo: [%s] 映射表创建失败\n", p->m_name);
-        goto fail;
-    }
+    /* [注入链路：挂自愈看门狗] 第 4 代起挂在 open 之后（旧 start 已删）。
+     * 节拍基准取编译期扫描拍——只用于停滞阈值估算与定时器重挂的兜底值，
+     * 真实节拍由各站链路折算；物理串口（m_injected=false）为空操作。 */
+    (void)HsfServerBus_armWatchdog(&slot->m_bus, p->m_scanMs,
+                                   (uint64_t)XDateTime_currentMSecsSinceEpoch());
     if (p->m_hasVfd) {
-        if (!HsfServerIoVfd_mount(&slot->m_vfd, &slot->m_bus, map,
+        if (!HsfServerIoVfd_mount(&slot->m_vfd, &slot->m_bus, NULL,
                                   HSF_VFD_UNIT_ID, HSF_VFD_ACTION_MS,
                                   HSF_VFD_STATUS_MS)) {
             XPrintf("HsfServerIo: [%s] 变频器站装配失败（继续其它站）\n", p->m_name);
@@ -259,10 +207,9 @@ static bool hsfIoMountSide(HsfSide side, HsfServerIoSlot* slot,
         }
     }
     if (p->m_hasTempHum) {
-        if (!HsfServerIoTempHum_mount(&slot->m_tempHum, &slot->m_bus, map,
+        if (!HsfServerIoTempHum_mount(&slot->m_tempHum, &slot->m_bus, NULL,
                                       HSF_TEMPHUM_UNIT_ID, HSF_TEMPHUM_VADDR,
-                                      hsfIoStaleMs(HSF_TEMPHUM_STALE_MS,
-                                                   cfg.temphumPollMs))) {
+                                      HSF_TEMPHUM_STALE_MS)) {
             XPrintf("HsfServerIo: [%s] 温湿度站装配失败（继续其它站）\n", p->m_name);
         } else {
             anyStation = true;
@@ -271,17 +218,16 @@ static bool hsfIoMountSide(HsfSide side, HsfServerIoSlot* slot,
     /* [站 1 恢复期 ≥200ms 的保障机制] 2026-11-09 板端实测（ttyS4 总线，
      * docs/HSF板端ttyS4三设备取数实测总表_20261109.md §8）：站 1 浊度仪在
      * 站 5 流量计的 49 字节长帧之后需要 ≥100~125ms 才恢复应答（200ms 稳定
-     * 10/10），站 2 完全免疫。Hub 的读组序是**区优先**（IR 先于 HR，与登记
-     * 顺序无关）⇒ 流量计的组恒排在两台浊度仪之前，「流量计帧尾 → 站 1
-     * 帧头」恒 ≈ 一个扫描节拍（20ms），恰落在站 1 的恢复期死区。这道间隙
-     * **不靠装配顺序或节拍错相**（改周期只会让相位漂移周期性扫过坏相位），
-     * 而是给站 1 配发帧前静默闸 HSF_TURBIDITY1_TX_QUIET_MS=200ms（经
-     * XModbusHubUnitLimits.m_preTxQuietMs 生效，见 mount 实参）。 */
+     * 10/10），站 2 完全免疫。这道间隙**不靠装配顺序或节拍错相**（改周期
+     * 只会让相位漂移周期性扫过坏相位），而是给站 1 配发帧前静默闸
+     * HSF_TURBIDITY1_TX_QUIET_MS=200ms（第 4 代经站 mount 的 txQuietMs
+     * 形参落到链路从站约束 m_preTxQuietMs 生效，见 mount 实参）。 */
     if (p->m_hasTurbidity) {
-        /* 逐台参数表（站号 / 虚拟地址 / 寄存器数 / 字序 / 静默期）全部来自
+        /* 逐台参数表（站号 / 寄存器数 / 字序 / 静默期）全部来自
          * HsfServerConfig.h——换表/改站号只改那个头文件，不动本文件。
-         * [2026-11-09 实测] 站 1=CDAB ×2 + 静默 200ms；站 2=DCBA ×4
-         * （浊度+温度同刻）+ 无静默（免疫）。
+         * [2026-11-09 实测] 站 1=CDAB ×2 + 静默 200ms；站 3=DCBA ×4
+         * （浊度+温度同刻）+ 无静默（免疫）。vbase 为兼容签名保留
+         * （虚拟地址现由链路分配）。
          * 某台失败**不影响另一台**——现场两台表是独立接线，一台没接不该
          * 让另一台也不显示。 */
         static const int s_turbIds[HSF_TURBIDITY_COUNT] = {
@@ -302,12 +248,9 @@ static bool hsfIoMountSide(HsfSide side, HsfServerIoSlot* slot,
         int t;
         for (t = 0; t < HSF_TURBIDITY_COUNT; ++t) {
             if (!HsfServerIoTurbidity_mount(&slot->m_turbidity[t],
-                                            &slot->m_bus, map, s_turbIds[t], t,
+                                            &slot->m_bus, NULL, s_turbIds[t], t,
                                             s_turbVbase[t],
-                                            hsfIoStaleMs(HSF_TURBIDITY_STALE_MS,
-                                                         (t == 0)
-                                                             ? cfg.turbidity1PollMs
-                                                             : cfg.turbidity2PollMs),
+                                            HSF_TURBIDITY_STALE_MS,
                                             s_turbCounts[t], s_turbOrders[t],
                                             s_turbQuiet[t])) {
                 XPrintf("HsfServerIo: [%s] 浊度仪%d 装配失败（站 %d，继续其它站）\n",
@@ -318,11 +261,10 @@ static bool hsfIoMountSide(HsfSide side, HsfServerIoSlot* slot,
         }
     }
     if (p->m_hasFlowMeter) {
-        if (!HsfServerIoFlowMeter_mount(&slot->m_flowMeter, &slot->m_bus, map,
+        if (!HsfServerIoFlowMeter_mount(&slot->m_flowMeter, &slot->m_bus, NULL,
                                         HSF_FLOWMETER_UNIT_ID,
                                         HSF_FLOWMETER_VADDR,
-                                        hsfIoStaleMs(HSF_FLOWMETER_STALE_MS,
-                                                     cfg.flowmeterPollMs))) {
+                                        HSF_FLOWMETER_STALE_MS)) {
             XPrintf("HsfServerIo: [%s] 流量计站装配失败（继续其它站）\n", p->m_name);
         } else {
             anyStation = true;
@@ -332,14 +274,9 @@ static bool hsfIoMountSide(HsfSide side, HsfServerIoSlot* slot,
         XPrintf("HsfServerIo: [%s] 无一站装配成功，放弃本路\n", p->m_name);
         goto fail;
     }
-    if (!HsfServerBus_start(&slot->m_bus, map, p->m_scanMs)) {
-        map = NULL;                 /* start 已接管所有权（内部已释放）。 */
-        goto fail;
-    }
-    map = NULL;                      /* 所有权已移交 Hub。 */
     slot->m_ready = true;
     XPrintf("HsfServerIo: [%s] 侧 %c 就绪（变频器=%s 温湿度=%s 流量计=%s "
-            "浊度仪=%s/%s 节拍=%dms/读组）\n",
+            "浊度仪=%s/%s 自愈基准拍=%dms）\n",
             p->m_name, side == HsfSide_A ? 'A' : 'B',
             HsfServerIoVfd_isMounted(&slot->m_vfd) ? "OK" : "无",
             HsfServerIoTempHum_isMounted(&slot->m_tempHum) ? "OK" : "无",
@@ -359,7 +296,6 @@ fail:
     HsfServerIoFlowMeter_unmount(&slot->m_flowMeter);
     HsfServerIoTempHum_unmount(&slot->m_tempHum);
     HsfServerIoVfd_unmount(&slot->m_vfd);
-    if (map) XClassDelete((XClass*)map);
     HsfServerBus_stop(&slot->m_bus);
     slot->m_ready = false;
     return false;
@@ -672,20 +608,39 @@ void HsfServerIo_collectConfig(HsfCollectConfig* out)
 }
 
 /**
- * @brief 把某个从站的最小发送间隔写进 Hub 的从站约束（保留其它约束字段）。
- * @param hub Hub。
- * @param devId 设备号。
- * @param unitId 从站号。
- * @param ms 最小发送间隔（<=0 不设限）。
- * @return 该从站有约束条目且写入成功返回 true。
+ * @brief 对变频器站的全部周期采集块下发期望周期与启停（薄封装）。
+ * @param st 变频器站；want 目标采集配置。
+ * @return 至少成功设置一块返回 true。
+ * @details [第 4 代的变频器采集配置落点] 遍历品牌声明表
+ *          XVfdM512_ioTable() 里 m_periodMs > 0 的块（= 旧的「通信组」，
+ *          只写命令字区与参数块都是周期 0、永不参与），逐块调
+ *          XIoDataGroup_setSchedule：
+ *            · want->vfdPollMs > 0 ⇒ 块期望周期改为该值（远端「变频器采集
+ *              周期」兑现；总线节拍与从站帧间隔由链路按块周期折算）；
+ *            · want->vfdPollMs <= 0 ⇒ 不覆盖（跟随声明表周期——旧
+ *              「HSF_VFD_MIN_POLL_MS=0 = 占满轮转」口径的第 4 代表达；
+ *              注意组契约里 periodMs=0 是「停采」，绝不能把 0 直接下发）；
+ *            · want->vfdEnabled == false ⇒ 停采（旧「从站最小发送间隔顶
+ *              天文数字」的 HSF_IO_UNIT_DISABLED_MS hack 已删除）。
  */
-static bool hsfIoApplyUnitMinPoll(XModbusHub* hub, int devId, int unitId, int ms)
+static bool vfdApplySchedule(HsfServerIoVfd* st, const HsfCollectConfig* want)
 {
-    XModbusHubUnitLimits lim;
-    if (!hub || unitId < 0) return false;
-    if (!XModbusHub_getUnitLimits(hub, devId, unitId, &lim)) return false;
-    lim.m_minPollIntervalMs = (ms > 0) ? (uint32_t)ms : 0u;
-    return XModbusHub_setUnitLimits(hub, devId, unitId, &lim);
+    const XIoTable* tab = XVfdM512_ioTable();
+    bool any = false;
+    int i;
+
+    if (!st || !st->m_mounted || !st->m_group || !tab) return false;
+    for (i = 0; i < tab->m_blockCount; ++i) {
+        const XIoBlockSpec* b = &tab->m_blocks[i];
+        uint32_t period;
+        if (!b || b->m_periodMs == 0u) continue;   /* 只写/参数块不周期采集。 */
+        period = (want->vfdPollMs > 0) ? (uint32_t)want->vfdPollMs
+                                       : b->m_periodMs;
+        if (XIoDataGroup_setSchedule(st->m_group, b->m_id, period,
+                                        want->vfdEnabled))
+            any = true;
+    }
+    return any;
 }
 
 bool HsfServerIo_applyCollectConfig(const HsfCollectConfig* cfg)
@@ -710,183 +665,90 @@ bool HsfServerIo_applyCollectConfig(const HsfCollectConfig* cfg)
     if (want.digitalPollMs <= 0) want.digitalPollMs = (int)HSF_DIG_POLL_MS;
 
     for (si = 0; si < (int)HsfSide_Count; ++si) {
-        HsfSide side = (HsfSide)si;
         HsfServerIoSlot* slot = &s_io.m_sides[si];
-        XModbusHub* hub;
-        int devId;
-        int fastest = 0;
-        /* [编译期扫描拍] 装配时 HsfServerBus_start 用的就是它（20ms）；设备
-         * 节拍只允许被用户配置**下调**到更快，绝不因慢设备上调（见下）。 */
-        const int scanMs = (side == HsfSide_A) ? (int)HSF_BUS_A_SCAN_MS
-                                               : (int)HSF_BUS_B_SCAN_MS;
         if (!slot->m_ready) continue;
-        hub = HsfServerBus_hub(&slot->m_bus);
-        devId = HsfServerBus_deviceId(&slot->m_bus);
-        if (!hub || devId < 0) continue;
 
-        /* 逐从站下发最小发送间隔；同时记录本侧最紧的一档作为设备节拍
-         * （Hub 每设备一个定时器、每拍只发一个读组）。
-         * [逐设备开关 2026-11-11] 停用的台与浊度同款：最小发送间隔顶
-         * 天文数字 ⇒ hubUnitDue 永不到期（静默不采），且不参与设备节拍
-         * 取最紧——重新启用时同一入口写回正常周期即恢复。 */
-        if (HsfServerIo_vfdDevice(side)) {
-            const int applyMs = want.vfdEnabled ? want.vfdPollMs
-                                                : HSF_IO_UNIT_DISABLED_MS;
-            if (hsfIoApplyUnitMinPoll(hub, devId, HSF_VFD_UNIT_ID, applyMs))
+        /* [温湿度] 站保留的调度入口（内部 = 组对块的 XIoDataGroup_
+         * setSchedule：周期 + 启停）。 */
+        if (slot->m_tempHum.m_mounted) {
+            if (HsfServerIoTempHum_applyCollect(&slot->m_tempHum,
+                                                (uint32_t)want.temphumPollMs,
+                                                want.temphumEnabled))
                 any = true;
-            if (want.vfdEnabled && want.vfdPollMs > 0 &&
-                (fastest == 0 || want.vfdPollMs < fastest))
-                fastest = want.vfdPollMs;
         }
-        if (HsfServerIo_tempHum(side)) {
-            const int applyMs = want.temphumEnabled ? want.temphumPollMs
-                                                    : HSF_IO_UNIT_DISABLED_MS;
-            if (hsfIoApplyUnitMinPoll(hub, devId, HSF_TEMPHUM_UNIT_ID, applyMs))
-                any = true;
-            if (want.temphumEnabled && want.temphumPollMs > 0 &&
-                (fastest == 0 || want.temphumPollMs < fastest))
-                fastest = want.temphumPollMs;
-        }
+        /* [浊度 ×2 逐台] 站 1 有发帧前静默闸、站 3 没有，周期天然逐台；
+         * 停用 = 停采（enabled=false），旧「最小发送间隔顶天文数字」的
+         * HSF_IO_UNIT_DISABLED_MS hack 已删除。 */
         {
             int t;
             for (t = 0; t < HSF_TURBIDITY_COUNT; ++t) {
-                const HsfServerIoTurbidity* tb = HsfServerIo_turbidity(side, t);
-                int uid;
-                if (!tb) continue;
-                uid = HsfServerIoTurbidity_unitId(tb);
-                /* [逐台周期 2026-11-10] 站1 有 200ms 发帧前静默期、站3 没有，
-                 * 共用一个周期会互相拖累。t==0 是进水浊度仪（站1）。
-                 * [逐台开关] 停用的台把最小发送间隔顶到天文数字 ⇒
-                 * hubUnitDue 永不到期（静默不读），且不参与设备节拍取最紧
-                 * ——另一台照常按自己的周期采，不被拖慢。Hub 的
-                 * XModbusHubUnitLimits 没有 enabled 字段，这是不扩框架的
-                 * 等价实现（重新启用时同一入口写回正常周期即可）。 */
-                {
-                    const bool on = (t == 0) ? want.turbidity1Enabled
-                                             : want.turbidity2Enabled;
-                    const int ms = (t == 0) ? want.turbidity1PollMs
-                                            : want.turbidity2PollMs;
-                    const int applyMs = on ? ms : HSF_IO_UNIT_DISABLED_MS;
-                    if (hsfIoApplyUnitMinPoll(hub, devId, uid, applyMs))
+                const bool on = (t == 0) ? want.turbidity1Enabled
+                                         : want.turbidity2Enabled;
+                const int ms = (t == 0) ? want.turbidity1PollMs
+                                        : want.turbidity2PollMs;
+                if (slot->m_turbidity[t].m_mounted) {
+                    if (HsfServerIoTurbidity_applyCollect(&slot->m_turbidity[t],
+                                                          (uint32_t)ms, on))
                         any = true;
-                    if (on && ms > 0 && (fastest == 0 || ms < fastest))
-                        fastest = ms;
                 }
             }
         }
-        if (HsfServerIo_flowMeter(side)) {
-            /* [流量计独立键 2026-11-10] 原先跟随温湿度周期；现场要求单列可调
-             * （49 字节长帧最慢，常需要比温湿度更大的间隔）。 */
-            const int applyMs = want.flowmeterEnabled ? want.flowmeterPollMs
-                                                      : HSF_IO_UNIT_DISABLED_MS;
-            if (hsfIoApplyUnitMinPoll(hub, devId, HSF_FLOWMETER_UNIT_ID, applyMs))
+        /* [流量计] 站未设逐站调度入口 ⇒ 直对站通道组的周期采集块调
+         * XIoDataGroup_setSchedule（薄封装；块 id 见
+         * HSF_IO_SENSOR_BLOCK_ID 的单块站约定）。
+         * [流量计独立键 2026-11-10] 原先跟随温湿度周期；现场要求单列可调
+         * （49 字节长帧最慢，常需要比温湿度更大的间隔）。 */
+        if (slot->m_flowMeter.m_mounted && slot->m_flowMeter.m_group) {
+            if (XIoDataGroup_setSchedule(slot->m_flowMeter.m_group,
+                                            HSF_IO_SENSOR_BLOCK_ID,
+                                            (uint32_t)want.flowmeterPollMs,
+                                            want.flowmeterEnabled)) {
                 any = true;
-            if (want.flowmeterEnabled && want.flowmeterPollMs > 0 &&
-                (fastest == 0 || want.flowmeterPollMs < fastest))
-                fastest = want.flowmeterPollMs;
-        }
-        /* [设备节拍只下调不上调 2026-11-11 实测坑] 设备定时器节拍（"扫描
-         * 拍"）原取「本侧最快档」——用户把任一台的周期设大（如流量计
-         * 2000ms）会把**整侧**的扫描拍放大到同量级（实测：路 B 3 组全体
-         * 2444ms/帧、侧 A 变频器读组间隔 2s 级）。各从站的真实节拍由各自的
-         * m_minPollIntervalMs 实现（到期前被跳过，XModbusHub.h 分级轮询），
-         * 拍长不需要陪跑 ⇒ 拍长 = min(用户最紧档, 编译期扫描拍)：
-         * 有比编译期更紧的档就下调，否则钉回编译期扫描拍（顺带清掉上一轮
-         * 的下调残留，不钉回的话改回慢值后拍长仍停在旧的快档）。 */
-        if (fastest > 0 && fastest < scanMs) {
-            if (XModbusHub_setPollInterval(hub, devId, (size_t)fastest))
-                any = true;
-        } else if (XModbusHub_pollInterval(hub, devId) != (size_t)scanMs) {
-            if (XModbusHub_setPollInterval(hub, devId, (size_t)scanMs))
-                any = true;
-        }
-    }
-
-    /* [陈旧阈值随周期走 · 运行期 2026-11-10] 改了采集周期就必改陈旧阈值：
-     * 阈值短于周期 ⇒ 两拍之间值被判陈旧 ⇒ 界面恒 "--"（现场实锅：温湿度
-     * 周期改 1 分钟后几秒就 "--"）。装配期已按 INI 算过一次，这里再按
-     * **本次生效的周期**推到设备层，两处口径一致。
-     * 设备层已有 setStaleMs（框架现成能力，不新造）：温湿度/流量计各一，
-     * 两台浊度仪各用各的周期（逐台可调）。 */
-    {
-        int si2;
-        for (si2 = 0; si2 < (int)HsfSide_Count; ++si2) {
-            HsfSide sd = (HsfSide)si2;
-            const HsfServerIoTempHum* th = HsfServerIo_tempHum(sd);
-            const HsfServerIoFlowMeter* fm = HsfServerIo_flowMeter(sd);
-            /* [直取槽位 2026-11-10] 站点层缓存了阈值（m_staleMs，质量判定
-             * 用它而不是编译期宏）；访问器返回 const，故这里从本模块自己的
-             * 槽位取可写指针（对象归本模块所有）。 */
-            HsfServerIoSlot* slot = &s_io.m_sides[si2];
-            /* [轮转+静默口径 2026-11-11] 浊度阈值要用**装配事实**（Hub 读组数
-             * 与真实拍长）算第三档；本侧没起就取不到，回落原口径。 */
-            XModbusHub* hub = slot->m_ready ? HsfServerBus_hub(&slot->m_bus)
-                                            : NULL;
-            const int devId = slot->m_ready ? HsfServerBus_deviceId(&slot->m_bus)
-                                            : -1;
-            int t;
-            if (th) {
-                XTempHumTransmitter* dev =
-                    HsfServerIoTempHum_device(th);
-                const uint32_t ms = hsfIoStaleMs(HSF_TEMPHUM_STALE_MS,
-                                                 want.temphumPollMs);
-                if (dev) XTempHumTransmitter_setStaleMs(dev, ms);
-                /* 站点层同步（质量判定口径），漏了就会「设备层不陈旧、
-                 * 站点层判陈旧」⇒ 界面照抖。 */
-                if (slot->m_tempHum.m_mounted)
-                    slot->m_tempHum.m_staleMs = ms;
-            }
-            if (fm) {
-                XFlowMeter* dev = HsfServerIoFlowMeter_device(fm);
-                const uint32_t ms = hsfIoStaleMs(HSF_FLOWMETER_STALE_MS,
-                                                 want.flowmeterPollMs);
-                if (dev) XFlowMeter_setStaleMs(dev, ms);
-                if (slot->m_flowMeter.m_mounted)
+                /* [陈旧阈值随采集周期联动 2026-11-10 口径] 站级镜像值 =
+                 * max(基线, 周期×HSF_STALE_FROM_POLL_MULT, 轮转×2)：轮转
+                 * 取链路回报的实际刷新周期（=拍长×组数）。组层按
+                 * max(块基线, 实际周期×3) 判，站级镜像（健康分级与诊断读
+                 * m_staleMs）必须跟着周期重算并回灌块基线，否则远端改大
+                 * 周期后站层还按装配期基线报「数据过期」。停采不改阈值。 */
+                if (want.flowmeterEnabled) {
+                    uint32_t round =
+                        XIoDataGroup_periodMs(slot->m_flowMeter.m_group,
+                                                 HSF_IO_SENSOR_BLOCK_ID);
+                    uint32_t ms =
+                        (uint32_t)want.flowmeterPollMs * HSF_STALE_FROM_POLL_MULT;
+                    round *= 2u;
+                    if ((uint32_t)HSF_FLOWMETER_STALE_MS > ms) {
+                        ms = (uint32_t)HSF_FLOWMETER_STALE_MS;
+                    }
+                    if (round > ms) {
+                        ms = round;
+                    }
                     slot->m_flowMeter.m_staleMs = ms;
-            }
-            for (t = 0; t < HSF_TURBIDITY_COUNT; ++t) {
-                const HsfServerIoTurbidity* tb = HsfServerIo_turbidity(sd, t);
-                XTurbidityMeter* dev;
-                const int pollMs = (t == 0) ? want.turbidity1PollMs
-                                            : want.turbidity2PollMs;
-                uint32_t ms = hsfIoStaleMs(HSF_TURBIDITY_STALE_MS, pollMs);
-                if (!tb) continue;
-                /* [轮转+静默口径 2026-11-11 浊度偶发「数据过期」根修]
-                 * 站 1 的静默闸把它的真实刷新节拍顶成逃逸节拍（≈2s 一帧），
-                 * 周期×3（默认 500×3=1500 < 基线 5000）与轮转×2
-                 * （3 组 × 拍长）都盖不住「逃逸 + 静默」的合成窗口
-                 * ⇒ 阈值再抬一档：(轮转 + 本站静默期) × 2。逐台各算各的
-                 * （站 3 静默期 0，退化为纯轮转口径）。 */
-                if (hub && devId >= 0 && slot->m_turbidity[t].m_mounted) {
-                    const uint32_t byRound =
-                        hsfIoTurbRoundStaleMs(hub, devId,
-                                              HsfServerIoTurbidity_unitId(tb));
-                    if (byRound > ms) ms = byRound;
+                    if (slot->m_flowMeter.m_dev) {
+                        (void)XFlowMeter_setStaleMs(slot->m_flowMeter.m_dev, ms);
+                    }
                 }
-                dev = HsfServerIoTurbidity_device(tb);
-                if (dev) XTurbidityMeter_setStaleMs(dev, ms);
-                if (slot->m_turbidity[t].m_mounted)
-                    slot->m_turbidity[t].m_staleMs = ms;
-            }
-            /* [变频器陈旧阈值随**轮转周期** 2026-11-10] 变频器与上面几个
-             * 设备不同：它的数据刷新节拍不是「周期」，而是 Hub 把该总线
-             * 的读组轮完一圈的时间（Hub 每拍只发一个读组 ⇒ 一圈 = 组数 ×
-             * 拍长；现场 14 组 × 200ms = 2.8s）。设备层缺省阈值「发布周期 ×
-             * 5」=1s 盖不住一圈 ⇒ 每隔两拍判陈旧、掩码清零 ⇒ 客户端变频器
-             * 在「---」与真值之间来回闪（用户报"有时候显示 --- 然后又恢复
-             * 循环"）。⇒ 阈值由站模块按组数算好（轮转 × 2）。 */
-            if (slot->m_vfd.m_mounted) {
-                (void)HsfServerIoVfd_applyStaleMs(&slot->m_vfd,
-                                                  want.vfdPollMs);
             }
         }
+        /* [变频器] 声明表全部周期采集块统一设调度（薄封装，见
+         * vfdApplySchedule）；基线随轮转周期刷新走站保留入口
+         * applyStaleMs（基线只能抬长，最终门限由组按周期 × 3 再放大）。 */
+        if (slot->m_vfd.m_mounted) {
+            if (vfdApplySchedule(&slot->m_vfd, &want)) any = true;
+            (void)HsfServerIoVfd_applyStaleMs(&slot->m_vfd, want.vfdPollMs);
+        }
+        /* [陈旧阈值不再由本模块换算] 温湿度/浊度/流量计的门限 =
+         * max(块声明基线, 实际刷新周期 × 3)，通道组按链路回报的真实刷新
+         * 周期统一判——周期改大阈值自动放大（旧 hsfIoStaleMs /
+         * hsfIoTurbRoundStaleMs 已删除）。变频器的「轮转 × 2」基线由
+         * applyStaleMs 自己按组内实际周期算，仍在。 */
     }
 
-    /* 模拟量/数字量：各自独占一个 Hub（TCP，无总线共享问题）⇒ 直接改该
-     * Hub 的设备节拍即可。[逐设备开关 2026-11-11] 停用 = 设备轮询间隔 0
-     * （XModbusHub 口径：0=该设备不轮询）；重新启用 = 写回正常周期。
-     * 数字量经站模块的 setPollMs：主 + 扩展两台设备一起切换（扩展模块
-     * devId≠1，只写 devId=1 的话扩展模块不跟随）。 */
+    /* 模拟量/数字量：各自独占一个 TCP 站 ⇒ 走站保留接口 setPollMs
+     * （第 4 代内部 = 组 setSchedule；0=停采）。[逐设备开关 2026-11-11]
+     * 停用 = 0（停采）；重新启用 = 写回正常周期。数字量经站模块的
+     * setPollMs：主 + 扩展两台设备一起切换（扩展模块 devId≠1，只写
+     * devId=1 的话扩展模块不跟随）。 */
     if (HsfServerIoAnalog_isMounted(&s_io.m_analog)) {
         if (HsfServerIoAnalog_setPollMs(&s_io.m_analog,
                                         want.analogEnabled
@@ -902,7 +764,7 @@ bool HsfServerIo_applyCollectConfig(const HsfCollectConfig* cfg)
 
     XPrintf("HsfServerIo: 采集节拍已应用（变频器=%d(%s) 温湿度=%d(%s) "
             "浊度1=%d(%s) 浊度2=%d(%s) 流量计=%d(%s) 模拟量=%d(%s) "
-            "数字量=%d(%s) ms）\n",
+            "数字量=%d(%s) ms；陈旧门限=max(块基线, 实际刷新周期×3) 组自动判）\n",
             want.vfdPollMs, want.vfdEnabled ? "开" : "停",
             want.temphumPollMs, want.temphumEnabled ? "开" : "停",
             want.turbidity1PollMs,
@@ -912,31 +774,6 @@ bool HsfServerIo_applyCollectConfig(const HsfCollectConfig* cfg)
             want.flowmeterPollMs, want.flowmeterEnabled ? "开" : "停",
             want.analogPollMs, want.analogEnabled ? "开" : "停",
             want.digitalPollMs, want.digitalEnabled ? "开" : "停");
-    /* [陈旧阈值随周期走 2026-11-10] 一并打印有效阈值：阈值 < 周期 ⇒
-     * 两拍之间值必被判陈旧 ⇒ 界面恒 "--"（现场实锅：温湿度周期改 1 分钟
-     * 后几秒就 "--"）。这行是排查该类问题的第一手证据。
-     * [2026-11-11] 打印**站点槽位的生效值**而不是重新算——浊度在重算式
-     * 之外还有「轮转+静默」第三档（hsfIoTurbRoundStaleMs），打印口径与
-     * 实际判定口径必须同源，否则这行证据自己就会骗人。B 侧未装配时
-     * 槽位值是 0（init 清零），回落公式值，别打一个误导性的 0。 */
-    {
-        const HsfServerIoSlot* bslot = &s_io.m_sides[HsfSide_B];
-        const uint32_t t1Log = bslot->m_turbidity[0].m_mounted
-                                   ? bslot->m_turbidity[0].m_staleMs
-                                   : hsfIoStaleMs(HSF_TURBIDITY_STALE_MS,
-                                                  want.turbidity1PollMs);
-        const uint32_t t2Log = bslot->m_turbidity[1].m_mounted
-                                   ? bslot->m_turbidity[1].m_staleMs
-                                   : hsfIoStaleMs(HSF_TURBIDITY_STALE_MS,
-                                                  want.turbidity2PollMs);
-        XPrintf("HsfServerIo: 陈旧阈值已随周期联动（温湿度=%u 浊度1=%u 浊度2=%u "
-                "流量计=%u 变频器=%u ms）\n",
-                hsfIoStaleMs(HSF_TEMPHUM_STALE_MS, want.temphumPollMs),
-                t1Log, t2Log,
-                hsfIoStaleMs(HSF_FLOWMETER_STALE_MS, want.flowmeterPollMs),
-                /* 变频器按「轮转周期」（组数 × 拍长）算，见站模块的打印行。 */
-                s_io.m_sides[0].m_vfd.m_staleMs);
-    }
     return any;
 }
 
@@ -1022,7 +859,7 @@ bool HsfServerIo_vfdOnline(HsfSide side)
      * 正确判据：**该从站自己的数据是否新鲜有效**。XVfdDevice_status_const
      * 已按发布周期做陈旧判定（陈旧即清 valid），所以这里直接看它。
      * 这也与客户端"页面能显示什么"的口径一致。 */
-    dev = HsfServerIoVfd_device(&slot->m_vfd);
+    dev = (const XVfdDevice*)HsfServerIoVfd_device(&slot->m_vfd);
     if (!dev) return false;
     st = XVfdDevice_status_const(dev);
     return st && st->m_valid;

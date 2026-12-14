@@ -1,7 +1,7 @@
 ﻿# ==================== Industry（工业设备层）====================
 # 2026-11-01 迁入 Src/ 与 XCore/XGui 平级（框架扩展层与 GUI 同级的模块布局；
-# HighSpeedFilter 为自带 main 的模板/演示项目，仍留仓库根）。通道接口
-# （XChannel：XIoChannel + DI/DO/AI/AO 四接口 + 传输适配器）与
+# HighSpeedFilter 为自带 main 的模板/演示项目，仍留仓库根）。数据接口
+# （XIoData：XIoLink 链路 + XIoDataGroup 数据组 + 声明表/编码，第 4 代）与
 # 工业设备（XSolenoidValve 电磁阀等）以子目录静态库方式集成（与 Library/
 # 同款规矩），并挂进主库组合（Drive 模块对 XinYueCS/XinYueC 预挂本库，
 # XGui 同款；动态库 PRIVATE 编入 .so）。
@@ -15,7 +15,7 @@
 # 回归纯库目标。
 #
 # [2026-11-06 收编工业协议子集] 原 Src/XCore/XProtocol 下的 **XModbus /
-# XCan / PLC** 三个工业协议子目录迁入本模块（与 XChannel/XVfd 等工业设备
+# XCan / PLC** 三个工业协议子目录迁入本模块（与 XIoData/XVfd 等工业设备
 # 同层：协议与设备同属工业域）。通用通信协议（XLink 传输层、XPoll、XMqtt、
 # XFtp、XHttp、XNtp、XDdns、XSsh、XTelnet）仍留 XCore/XProtocol——它们是
 # 框架级能力，不属工业域。依赖方向不变：Industry → XCore（单向，无环）。
@@ -33,10 +33,10 @@ add_library(XinYueIndustry STATIC ${INDUSTRY_FILE})
 # .so，XGui/XCore 模块同款要求。
 set_target_properties(XinYueIndustry PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# 传播头文件路径（XChannel/XSolenoidValve 子目录供裸文件名 include）
+# 传播头文件路径（XIoData/XSolenoidValve 子目录供裸文件名 include）
 target_include_directories(XinYueIndustry PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/XChannel"
+    "${CMAKE_CURRENT_SOURCE_DIR}/XIoData"
     "${CMAKE_CURRENT_SOURCE_DIR}/XSolenoidValve"
     "${CMAKE_CURRENT_SOURCE_DIR}/XVfd"
     "${CMAKE_CURRENT_SOURCE_DIR}/XTempHum"
@@ -48,6 +48,8 @@ target_include_directories(XinYueIndustry PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/XAccessControl"
     "${CMAKE_CURRENT_SOURCE_DIR}/XModbus"
     "${CMAKE_CURRENT_SOURCE_DIR}/XCan"
+    "${CMAKE_CURRENT_SOURCE_DIR}/XEtherCAT"
+    "${CMAKE_CURRENT_SOURCE_DIR}/XEtherCATAdapter"
     "${CMAKE_CURRENT_SOURCE_DIR}/CanOpen"
     "${CMAKE_CURRENT_SOURCE_DIR}/PLC"
     "${CMAKE_CURRENT_SOURCE_DIR}/PLC/S7")
@@ -61,11 +63,11 @@ target_include_directories(XinYueIndustry PUBLIC
 # 而共享库对本库是 PRIVATE 链接（不能改 PUBLIC：会把未导出的
 # XinYueIndustry 带进 install(EXPORT) 导出集，破坏安装包生成），故共享库
 # 的消费者拿不到本库的 PUBLIC 头目录 → Test/XIndustryTest/
-# xindustry_modbus_test.c / xindustry_valve_test.c 的 #include "XIoChannel.h"
-# 解析失败（裸名包含，XIoChannel.h 在 XChannel/ 子目录）。
+# xindustry_modbus_test.c / xindustry_valve_test.c 的 #include "XIoTypes.h"
+# 解析失败（裸名包含，XIoTypes.h 在 XIoData/ 子目录）。
 set(INCLUDE_INDUSTRY_LIST_LIFT
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/XChannel"
+    "${CMAKE_CURRENT_SOURCE_DIR}/XIoData"
     "${CMAKE_CURRENT_SOURCE_DIR}/XSolenoidValve"
     "${CMAKE_CURRENT_SOURCE_DIR}/XVfd"
     "${CMAKE_CURRENT_SOURCE_DIR}/XTempHum"
@@ -77,6 +79,8 @@ set(INCLUDE_INDUSTRY_LIST_LIFT
     "${CMAKE_CURRENT_SOURCE_DIR}/XAccessControl"
     "${CMAKE_CURRENT_SOURCE_DIR}/XModbus"
     "${CMAKE_CURRENT_SOURCE_DIR}/XCan"
+    "${CMAKE_CURRENT_SOURCE_DIR}/XEtherCAT"
+    "${CMAKE_CURRENT_SOURCE_DIR}/XEtherCATAdapter"
     "${CMAKE_CURRENT_SOURCE_DIR}/CanOpen"
     "${CMAKE_CURRENT_SOURCE_DIR}/PLC"
     "${CMAKE_CURRENT_SOURCE_DIR}/PLC/S7"

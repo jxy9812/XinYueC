@@ -7,12 +7,18 @@
  *             open 之前设置**；open 之后再改 XSerialPort_* 不生效。
  *             因此本实现在 open 之前把串口名/波特率/数据位/校验/停止位
  *             全部写进连接参数表。
+ *
+ *             [2026-12-06 XIoData 第 4 代] 本模块不再做装配期编排：
+ *             映射段/虚拟地址/轮询区/节拍由各站的 XModbusLink 在登记块
+ *             与设调度时自动完成（含 startPolling），本文件的 start /
+ *             createMapping 已随之删除。Hub 侧只保留 addDevice 与看门狗；
+ *             设备状态镜像由 addDevice 在入编时同步（dev.state 取客户端
+ *             当前态），因此旧 start 里 connectAll 那步也不再有存在必要。
  */
 #include "HsfServerBus.h"
 #include "XMemory.h"
 
 #include "XModbusHub.h"
-#include "XModbusMapping.h"
 #include "XModbusRtuSerialClient.h"
 #include "XModbusDevice.h"
 #include "XModbusClient.h"
@@ -29,7 +35,7 @@
 #define HSF_HEAL_STALE_MIN_MS   2000u
 /** @brief 停滞判定上限（毫秒）：必须 ≤ 上层 5000ms 陈旧阈值，否则救不回来。 */
 #define HSF_HEAL_STALE_MAX_MS   5000u
-/** @brief 停滞阈值 = 轮询节拍 × 该倍数（20ms 节拍 ⇒ 400ms，夹到下限 2000）。 */
+/** @brief 停滞阈值 = 节拍基准 × 该倍数（20ms 节拍 ⇒ 400ms，夹到下限 2000）。 */
 #define HSF_HEAL_STALE_MULT     20u
 /** @brief 首次重试间隔（毫秒）：失联第一拍就动手，不等。 */
 #define HSF_HEAL_BACKOFF_MIN_MS 500u
@@ -41,7 +47,7 @@
 #define HSF_HEAL_HARD_CYCLE_AT  4u
 
 /* [自愈看门狗内部辅助] 实现在文件末「注入客户端自愈看门狗」段；
- * 这里前向声明是因为 HsfServerBus_start 起看门狗时要打印停滞阈值。 */
+ * 这里前向声明是因为 HsfServerBus_armWatchdog 启用看门狗时要打印停滞阈值。 */
 static uint64_t healStaleMs(int pollMs);
 
 /**
@@ -68,6 +74,7 @@ bool HsfServerBus_open(HsfServerBus* bus, const char* name, const char* port,
                        int baud, int timeoutMs, int retries)
 {
     XModbusRtuSerialClient* client;
+    XModbusClient* base;
 
     if (!bus) return false;
     XMemset(bus, 0, sizeof(*bus));
@@ -112,14 +119,16 @@ bool HsfServerBus_open(HsfServerBus* bus, const char* name, const char* port,
         XClassDelete((XClass*)client);      /* 未入 Hub，自持所有权。 */
         goto fail;
     }
-    bus->m_devId = XModbusHub_addDevice_2(bus->m_hub, (XModbusClient*)client,
-                                          bus->m_name);
+    base = (XModbusClient*)client;
+    bus->m_devId = XModbusHub_addDevice_2(bus->m_hub, base, bus->m_name);
     if (bus->m_devId < 0) {
         XPrintf("HsfServerBus: [%s] 客户端挂 Hub 失败\n", bus->m_name);
         XClassDelete((XClass*)client);      /* addDevice 失败不接管。 */
         goto fail;
     }
-    bus->m_client = client;
+    bus->m_client = base;
+    /* [状态镜像] addDevice 入编时同步客户端当前态（Connected），Hub 的泵
+     * 直接可用；轮询由各站 XModbusLink 启动采集时自动 startPolling。 */
     XPrintf("HsfServerBus: [%s] %s 已打开（%d 8N1，超时 %dms，重试 %d）\n",
             bus->m_name, port, baud, timeoutMs, retries);
     return true;
@@ -131,7 +140,6 @@ fail:
         bus->m_hub = NULL;
     }
     bus->m_client = NULL;
-    bus->m_started = false;
     return false;
 }
 
@@ -158,7 +166,7 @@ bool HsfServerBus_openWithClient(HsfServerBus* bus, const char* name,
     /* [注入链路必须自愈] 现场实测：注入的客户端一旦被判失联，Hub 的泵被
      * `state != Connected` 门槛永久挡住，温湿度/流量计/阀反馈全部变"无数据"，
      * 只有重启服务端能恢复。autoReconnect 对虚拟客户端是空操作（它没有
-     * 重连实现），真正的兜底是 HsfServerBus_start 里挂上的看门狗；
+     * 重连实现），真正的兜底是 HsfServerBus_armWatchdog 挂上的看门狗；
      * 对注入的 RTU/TCP 客户端则让底层先自己重试。 */
     XModbusClient_setAutoReconnect(client, true);
     XModbusClient_setReconnectInterval(client, (size_t)HSF_HEAL_BACKOFF_MIN_MS);
@@ -181,7 +189,7 @@ bool HsfServerBus_openWithClient(HsfServerBus* bus, const char* name,
         return false;
     }
     bus->m_client = client;
-    bus->m_injected = true;         /* 标记注入链路：start 时挂自愈看门狗。 */
+    bus->m_injected = true;         /* 标记注入链路：armWatchdog 时挂自愈看门狗。 */
     XPrintf("HsfServerBus: [%s] 已接入注入客户端（超时 %dms，重试 %d）\n",
             bus->m_name, timeoutMs, retries);
     return true;
@@ -192,54 +200,22 @@ XModbusHub* HsfServerBus_hub(const HsfServerBus* bus)
     return bus ? bus->m_hub : NULL;
 }
 
-XModbusMapping* HsfServerBus_createMapping(const HsfServerBus* bus)
-{
-    if (!bus || !bus->m_hub) return NULL;
-    return XModbusMapping_create();
-}
-
 int HsfServerBus_deviceId(const HsfServerBus* bus)
 {
     return bus ? bus->m_devId : -1;
 }
 
-bool HsfServerBus_start(HsfServerBus* bus, XModbusMapping* map, int pollMs)
+bool HsfServerBus_armWatchdog(HsfServerBus* bus, int pollMs, uint64_t nowMs)
 {
-    if (!bus || !bus->m_hub) {
-        if (map) XClassDelete((XClass*)map);
-        return false;
-    }
-    if (!map) {
-        XPrintf("HsfServerBus: [%s] 映射表为空\n", bus->m_name);
-        return false;
-    }
-    /* 提交映射（所有权移交 Hub；Hub 内部据此重建缓存块与读组）。 */
-    XModbusHub_setMapping(bus->m_hub, map);
-    bus->m_map = NULL;
-    XModbusHub_setPollAreas(bus->m_hub,
-                            (1u << XModbusDiscreteInputs) |
-                            (1u << XModbusCoils) |
-                            (1u << XModbusInputRegisters) |
-                            (1u << XModbusHoldingRegisters));
-    XModbusHub_setPollIntervalDefault(bus->m_hub, (size_t)pollMs);
-    XModbusHub_setPollInterval(bus->m_hub, bus->m_devId, (size_t)pollMs);
-    XModbusHub_connectAll(bus->m_hub);
-    XModbusHub_startPolling(bus->m_hub);
-    bus->m_started = true;
-    /* [注入链路：挂自愈看门狗] 节拍此刻才确定（重挂定时器要用它），故在
-     * start 而不是 openWithClient 里启用。物理串口（m_injected=false）不挂。 */
-    if (bus->m_injected) {
-        HsfServerBusHeal_arm(&bus->m_heal, (XModbusClient*)bus->m_client,
-                             pollMs,
-                             (uint64_t)XDateTime_currentMSecsSinceEpoch());
-        XPrintf("HsfServerBus: [%s] 注入链路自愈已启用（失联重连 + 数据停滞"
-                "重挂定时器；停滞阈值 %llu ms，退避 %u~%u ms）\n",
-                bus->m_name,
-                (unsigned long long)healStaleMs(pollMs),
-                (unsigned)HSF_HEAL_BACKOFF_MIN_MS,
-                (unsigned)HSF_HEAL_BACKOFF_MAX_MS);
-    }
-    XPrintf("HsfServerBus: [%s] 轮询已启动（节拍 %dms）\n", bus->m_name, pollMs);
+    if (!bus || !bus->m_injected || !bus->m_hub || bus->m_devId < 0) return false;
+    HsfServerBusHeal_arm(&bus->m_heal, (XModbusClient*)bus->m_client,
+                         pollMs, nowMs);
+    XPrintf("HsfServerBus: [%s] 注入链路自愈已启用（失联重连 + 数据停滞"
+            "重挂定时器；停滞阈值 %llu ms，退避 %u~%u ms）\n",
+            bus->m_name,
+            (unsigned long long)healStaleMs(pollMs),
+            (unsigned)HSF_HEAL_BACKOFF_MIN_MS,
+            (unsigned)HSF_HEAL_BACKOFF_MAX_MS);
     return true;
 }
 
@@ -255,9 +231,7 @@ void HsfServerBus_stop(HsfServerBus* bus)
         bus->m_hub = NULL;
     }
     bus->m_client = NULL;
-    bus->m_map = NULL;
     bus->m_devId = -1;
-    bus->m_started = false;
 }
 
 bool HsfServerBus_isOpen(const HsfServerBus* bus)
@@ -276,13 +250,16 @@ bool HsfServerBus_isOpen(const HsfServerBus* bus)
  *     **没有任何重连实现**（RTU/TCP 客户端的 attemptReconnect 它没有），
  *     XModbusClient_setAutoReconnect 对它是纯空操作；
  *   · 于是设备一旦被判失联/轮询定时器一旦停摆，读组再也不提交，
- *     上层（pointValid，阈值 5000ms）只能显示"无数据"，直到重启进程。
+ *     上层（站点质量）只能显示"无数据"，直到重启进程。
  * 看门狗就是补这条缺失的恢复路径，且只用可观测量（状态 + 最后成功应答时刻）
  * 作判据，不依赖具体客户端类型。
+ * [第 4 代] 重连成功后**无需总线层做任何恢复**：各站 XModbusLink 的块
+ * 调度一直挂在大轮询上，客户端一回来读组自然继续提交，块数据经通道组
+ * 照常上报——"自愈重连后由各站自己恢复"。
  */
 
 /**
- * @brief 由轮询节拍推停滞阈值（夹在 [2000, 5000] 毫秒）。
+ * @brief 由节拍基准推停滞阈值（夹在 [2000, 5000] 毫秒）。
  */
 static uint64_t healStaleMs(int pollMs)
 {
@@ -442,7 +419,8 @@ bool HsfServerBusHeal_step(HsfServerBusHeal* heal, XModbusHub* hub,
 
     if (state != XModbusDevice_ConnectedState) {
         uint32_t suppressed = heal->m_suppressed;
-        /* ---- ② 失联：直接重连（虚拟客户端 Open 即 Connected，零成本） ---- */
+        /* ---- ② 失联：直接重连（虚拟客户端 Open 即 Connected，零成本）。
+         * 连上即恢复：各站链路的块调度一直挂着，读组自然继续提交。 ---- */
         if (XModbusDevice_connectDevice((XModbusDevice*)client)) {
             XPrintf("HsfServerBus: [%s] 重连成功（第 %u 次尝试，中断 %llu ms）\n",
                     devName, heal->m_attempts,
@@ -480,9 +458,32 @@ bool HsfServerBusHeal_step(HsfServerBusHeal* heal, XModbusHub* hub,
      * stop/start 会 hubRebuildAll：块表被重建，而在途应答是按**块下标**
      * 回填的，重建与在途事务并发时会写错块（UAF/串值）。setPollInterval
      * 只 kill+start 该设备的周期定时器，块表、在途事务、脏区间全不动，
-     * 足以恢复"定时器被误杀/丢失"这一类静默停摆。 */
+     * 足以恢复"定时器被误杀/丢失"这一类静默停摆。
+     * [第 4 代：重挂值取当前节拍] 总线节拍是 XModbusLink 按块期望周期
+     * 折算的所有物——看门狗只负责把被误杀的定时器救活，不覆盖链路算好
+     * 的值；当前值读不到（0）才退回装配期基准。
+     * [2026-12-08 慢节拍站不被看门狗饿死] setPollInterval 在轮询中是
+     * kill+start：**重启会清定时器相位**。动作退避（≥500ms）短于站的
+     * 实际节拍时（第 4 代流量站 = 块周期 1000ms），无条件重挂会让
+     * 1000ms 定时器每 500ms 被清一次相位、永远到不了触发点 ⇒ 自锁
+     * （现场：流量站 0/14 次采样有效）。改为只在「收口计数自上次动作
+     * 起冻结（定时器确实死了——活定时器在 2× 节拍内必有一次收口自证）
+     * 且距上次重挂 ≥2× 节拍」时才重挂；否则只记录基线，不动定时器。 */
     heal->m_stalled = true;
-    (void)XModbusHub_setPollInterval(hub, devId, (size_t)heal->m_pollMs);
+    {
+        const size_t curMs = XModbusHub_pollInterval(hub, devId);
+        const uint32_t nowCnt = XModbusHub_pollOkCount(hub, devId)
+                              + XModbusHub_pollErrCount(hub, devId);
+        const uint64_t base = (uint64_t)(curMs ? curMs : (size_t)heal->m_pollMs);
+        const bool frozen = (nowCnt == heal->m_lastPollCount);
+        if (frozen && nowMs - heal->m_lastRearmMs >= base * 2u) {
+            (void)XModbusHub_setPollInterval(hub, devId,
+                                             curMs ? curMs
+                                                   : (size_t)heal->m_pollMs);
+            heal->m_lastRearmMs = nowMs;
+        }
+        heal->m_lastPollCount = nowCnt;
+    }
 
     /* ---- ④ 连续失败：断链再连，强制一次状态跃迁 ---- */
     if (heal->m_attempts >= (uint32_t)HSF_HEAL_HARD_CYCLE_AT) {
@@ -496,14 +497,15 @@ bool HsfServerBusHeal_step(HsfServerBusHeal* heal, XModbusHub* hub,
     heal->m_nextTryMs = nowMs + backoffMs;
     if (healLogAllowed(heal, nowMs)) {
         XPrintf("HsfServerBus: [%s] 数据停滞 %llu ms（设备报在线，%s %llu ms；"
-                "%s），重挂 %d ms 轮询定时器，第 %u 次，%llu ms 后再查\n",
+                "%s），重挂轮询定时器（当前节拍 %u ms），第 %u 次，%llu ms 后再查\n",
                 devName,
                 (unsigned long long)(nowMs - heal->m_sinceMs),
                 (lastOk != 0) ? "距上次成功应答" : "自看门狗启用",
                 (unsigned long long)elapsed,
                 (heal->m_attempts >= (uint32_t)HSF_HEAL_HARD_CYCLE_AT)
                     ? "已做一次断链重连" : "暂不动链路",
-                heal->m_pollMs, heal->m_attempts,
+                (unsigned)XModbusHub_pollInterval(hub, devId),
+                heal->m_attempts,
                 (unsigned long long)backoffMs);
     }
     return true;

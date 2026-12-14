@@ -1,9 +1,10 @@
 /**
  * @file       XVfdAtv61.c
  * @brief      施耐德 Altivar 61 (ATV61) 变频器子类实现（通道点驱动）。
- * @details    本文件只含 ATV61 的协议知识：点规格表、CiA402/Drivecom 画像表
- *             （ETA/CMD 常量 + 时序常量）、ETI 品牌专有位解码、给定量标度
- *             换算、故障表。
+ * @details    本文件只含 ATV61 的语义与状态机知识：语义目录（role/div/tag/
+ *             caps，地址在 XVfdAtv61_Modbus.c 的声明表）、CiA402/Drivecom
+ *             画像表（ETA/CMD 常量 + 时序常量）、ETI 品牌专有位解码、
+ *             给定量标度换算、故障表。
  *             CiA402 状态机骨架（启动序列逐级推进、期望态轮询、停机族命令、
  *             故障复位两步序列、状态字解码）已在通用基类 XVfdCiA402，本文件
  *             只给一张 XVfdCiA402Profile 与品牌专有辅助位语义。
@@ -19,28 +20,33 @@
 #include "XVfdDevice_Protected.h"
 #include <string.h>
 
-/* ==================== 点规格表（语义角色 → ATV61 逻辑地址 + 原生单位） ==================== */
+/* ==================== 语义目录（role / div / tag / caps） ====================
+ * [2026-12-06 XIoData 第 4 代] 本表只承载语义：角色、展示名、能力位，以及
+ * 给界面换算用的原生单位除率说明（工程值 = 原生值 / div）。原生编码（类型、
+ * 符号、标度）与寄存器地址全部在品牌声明表 XVfdAtv61_ioTable()（定义在
+ * XVfdAtv61_Modbus.c）的数据描述里；设备层从通道点读到的已是工程值，
+ * 不再自己解类型与符号。 */
 
 static const XVfdPointSpec s_atv61Specs[] = {
-    /* role                    type                   div  tag     caps */
-    { XVfdRole_StatusWord,     XIoPoint_AnalogInput,   1, "ETA",   0 },
-    { XVfdRole_AuxStateWord,   XIoPoint_AnalogInput,   1, "ETI",   0 },
-    { XVfdRole_FaultCode,      XIoPoint_AnalogInput,   1, "LFT",   0 },
-    { XVfdRole_OutputFreq,     XIoPoint_AnalogInput,  10, "RFR",   0 },
-    { XVfdRole_SetFreq,        XIoPoint_AnalogInput,  10, "FRH",   0 },
-    { XVfdRole_OutputCurrent,  XIoPoint_AnalogInput,   1, "LCR",   0 },
-    { XVfdRole_OutputVoltage,  XIoPoint_AnalogInput,   1, "UOP",   0 },
-    { XVfdRole_MainsVoltage,   XIoPoint_AnalogInput,  10, "ULN",   0 },
-    { XVfdRole_BusVoltage,     XIoPoint_AnalogInput,  10, "VBUS",  0 },
-    { XVfdRole_Torque,         XIoPoint_AnalogInput,  10, "OTR",   XVfdCap_TorqueReport },
-    { XVfdRole_SpeedRpm,       XIoPoint_AnalogInput,   1, "RFRD",  0 },
-    { XVfdRole_DriveThermal,   XIoPoint_AnalogInput,   1, "THD",   XVfdCap_ThermalReport },
-    { XVfdRole_MotorThermal,   XIoPoint_AnalogInput,   1, "THR",   0 },
-    { XVfdRole_CommandWord,    XIoPoint_AnalogOutput,  1, "CMD",   0 },
-    { XVfdRole_FreqSet,        XIoPoint_AnalogOutput, 10, "LFR1",  0 },
-    { XVfdRole_SpeedSet,       XIoPoint_AnalogOutput,  1, "LFRD",  XVfdCap_SpeedRpmGiven },
-    { XVfdRole_AccelTime,      XIoPoint_AnalogOutput, 100, "ACC",   0 },
-    { XVfdRole_DecelTime,      XIoPoint_AnalogOutput, 100, "DEC",   0 },
+    /* role                    div  tag     caps */
+    { XVfdRole_StatusWord,     1, "ETA",   0 },
+    { XVfdRole_AuxStateWord,   1, "ETI",   0 },
+    { XVfdRole_FaultCode,      1, "LFT",   0 },
+    { XVfdRole_OutputFreq,    10, "RFR",   0 },
+    { XVfdRole_SetFreq,       10, "FRH",   0 },
+    { XVfdRole_OutputCurrent,  1, "LCR",   0 },
+    { XVfdRole_OutputVoltage,  1, "UOP",   0 },
+    { XVfdRole_MainsVoltage,  10, "ULN",   0 },
+    { XVfdRole_BusVoltage,    10, "VBUS",  0 },
+    { XVfdRole_Torque,        10, "OTR",   XVfdCap_TorqueReport },
+    { XVfdRole_SpeedRpm,       1, "RFRD",  0 },
+    { XVfdRole_DriveThermal,   1, "THD",   XVfdCap_ThermalReport },
+    { XVfdRole_MotorThermal,   1, "THR",   0 },
+    { XVfdRole_CommandWord,    1, "CMD",   0 },
+    { XVfdRole_FreqSet,       10, "LFR1",  0 },
+    { XVfdRole_SpeedSet,       1, "LFRD",  XVfdCap_SpeedRpmGiven },
+    { XVfdRole_AccelTime,    100, "ACC",   0 },
+    { XVfdRole_DecelTime,    100, "DEC",   0 },
 };
 
 #define ATV61_SPEC_COUNT ((int)(sizeof(s_atv61Specs) / sizeof(s_atv61Specs[0])))
@@ -274,11 +280,15 @@ static void VXVfdAtv61_DecodeBrand(XVfdCiA402* base, uint16_t status, uint16_t a
  * @param d 设备实例。
  * @param hz 目标频率（Hz）。
  * @return 受理返回 true。
+ * @note  [第 4 代标度] FreqSet 点工程值 = Hz（声明表 NUMDEN(1,10)）；写
+ *        工程值，原生码（0.1Hz 定点）由组编码还原（工程值 ×10，四舍五入，
+ *        负值按 0 与旧 U16 钳位同口径）。不能再在这里先乘 FreqDiv——
+ *        那会落成 ×100 的错误码。
  */
 static bool VXVfdAtv61_SetFrequency(XVfdDevice* d, double hz)
 {
-    int32_t native = XVfdDevice_engineeringToRaw(hz, XVfdAtv61_FreqDiv, -32768, 32767);
-    return XVfdDevice_actionWrite(d, XVfdOperation_SetFrequency, XVfdRole_FreqSet, native);
+    return XVfdDevice_actionWriteDouble(d, XVfdOperation_SetFrequency,
+                                        XVfdRole_FreqSet, hz);
 }
 
 /**
@@ -306,17 +316,20 @@ static bool VXVfdAtv61_SetSpeedRpm(XVfdDevice* d, int rpm)
 static bool VXVfdAtv61_SetAccelDecel(XVfdDevice* d, int index, double accelS, double decelS)
 {
     XVfdAtv61* dev = (XVfdAtv61*)d;
-    int32_t acc;
     int32_t dec;
     if (index != 0) {
         XVfdDevice_setLastError(d, XVfdError_InvalidParam);
         return false;
     }
-    acc = XVfdDevice_engineeringToRaw(accelS, XVfdAtv61_TimeDiv, -32768, 32767);
+    /* 暂存**原生码**（秒 ×TimeDiv=0.01s 定点）——落定后第二跳按原生码
+     * ÷TimeDiv 还原成工程秒数下发（writeRoleDouble 保精度），码距与旧
+     * engineeringToRaw 逐位一致。 */
     dec = XVfdDevice_engineeringToRaw(decelS, XVfdAtv61_TimeDiv, -32768, 32767);
     if (!XVfdDevice_beginAction(d, XVfdOperation_SetAccelDecel)) return false;
     dev->m_pendingDecel = (int16_t)dec;   /* 暂存待写减速值 */
-    if (!XVfdDevice_writeRole(d, XVfdRole_AccelTime, acc)) {
+    /* [第 4 代标度] AccelTime 点工程值 = 秒（声明表 NUMDEN(1,100)），写
+     * 工程值，原生码由组编码还原。 */
+    if (!XVfdDevice_writeRoleDouble(d, XVfdRole_AccelTime, accelS)) {
         XVfdDevice_finishAction(d, false);
         return false;
     }
@@ -341,7 +354,11 @@ static void VXVfdAtv61_ActionWriteDone(XVfdDevice* d, XIoPoint* point, bool ok)
             XVfdDevice_finishAction(d, false);
             return;
         }
-        if (!XVfdDevice_writeRole(d, XVfdRole_DecelTime, (int32_t)dev->m_pendingDecel)) {
+        /* [第 4 代标度] 暂存的是原生码（秒 ×TimeDiv）：写工程值 =
+         * 原生码 ÷TimeDiv，由组编码还原（码距不丢）。 */
+        if (!XVfdDevice_writeRoleDouble(d, XVfdRole_DecelTime,
+                                        (int32_t)dev->m_pendingDecel /
+                                            (double)XVfdAtv61_TimeDiv)) {
             XVfdDevice_finishAction(d, false);
             return;
         }

@@ -15,7 +15,7 @@
  * 关闭后若仍有其它模块无条件引用 XProtocol 符号，需同步裁剪对应依赖。
  *
  * [2026-11-06 工业协议子集迁出] XCan / XModbus / PLC 三个**工业协议**
- *   的实现已由 Src/XCore/XProtocol 迁至 **Src/Industry**（与 XChannel/XVfd
+ *   的实现已由 Src/XCore/XProtocol 迁至 **Src/Industry**（与 XIoData/XVfd
  *   等工业设备同层——协议与设备同属工业域）；本目录保留通用通信协议
  *   （XLink 传输层、XPoll、XMqtt、XFtp、XHttp、XNtp、XDdns、XSsh、
  *   XTelnet），它们是框架级能力。
@@ -127,7 +127,7 @@ extern "C" {
 /** @brief 通用总线轮询计划表（XPoll：XPollScheduler 纯逻辑排拍/退避表，
  *  XModbus 聚合设备使用；缺省随其开启）。
  *  @note [2026-11-02 XVfd 迁出 Industry] XVfd 不再自建轮询，排拍改由
- *  XChannel 通道组承担，故缺省表达式不再引用 XVFD_ON，仅随
+ *  XIoData 通道组承担，故缺省表达式不再引用 XVFD_ON，仅随
  *  XMODBUS_HUB_ON 开启（Hub 的 (设备,从站) 失联退避依赖本组件）。
  *  显式置 0 时须同时关闭 XMODBUS_HUB_ON。 */
 #ifndef XPOLL_SCHEDULER_ON

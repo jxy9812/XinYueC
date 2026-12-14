@@ -1,15 +1,27 @@
-﻿/**
+/**
  * @file       XVfdDevice.c
  * @brief      变频器抽象父类实现（通道点驱动）。
- * @details    [2026-11-01 通道化重构] 本文件实现：
- *               1) 装配：挂接通道组 + 绑定语义槽点/参数点（全部借用）；
- *               2) 数据进：组 inputChanged → 语义槽命中 → DecodePoint 虚槽分派
- *                  （基类做通用遥测解码，品牌重写消化状态字等特有语义）；
- *               3) 控制出：组 writeDone → ActionWriteDone 虚槽分派（缺省收口）；
- *               4) 节拍：快照发布定时器（脏标记消费）+ 动作监督定时器；
- *               5) 动作单飞、参数通道、信号发射、标度换算与故障表查找。
- *             本文件**只依赖 XChannel**：不出现任何 XModbus/链路/编帧符号，
- *             协议细节全部在品牌子类与点实现中。
+ * @details    [2026-12-06 XIoData 第 4 代] 本文件实现：
+ *               1) 装配：XVfdDevice_mount = XIoAssembly_mount（块、点、调度
+ *                  一次装完）+ 按 role 把声明表里的点绑进语义槽（参数点
+ *                  role = XVFD_PARAM_ROLE_BASE + paramId，经组 pointAt 直取）；
+ *               2) 数据进：订阅组 blockUpdated（按块），槽里过滤「块里有
+ *                  我的语义槽」的点，把点的工程值交 DecodePoint 虚槽
+ *                  （基类做通用遥测回填，品牌重写消化状态字等特有语义）；
+ *               3) 控制出：写动作经组 writeInt32/writeBool 发出（返回请求号），
+ *                  请求号登记在文件内在途表里；订阅组 writeFinished 按请求号
+ *                  对回，走 ActionWriteDone 虚槽分派（缺省=单写动作收口）。
+ *                  全异步：受理与完成分离，完成一定晚于写调用返回，监督
+ *                  定时器在写请求受理之后再 arm；
+ *               4) 参数：readParam = 对参数点所在块发异步读，等 readFinished
+ *                  (该请求号) 后从点读出原始码发 paramReadDone；writeParam =
+ *                  写参数点，writeFinished 后发 paramWriteDone；
+ *               5) 质量：快照有效性由块质量决定（XIoDataGroup_quality），
+ *                  本层不再自设陈旧定时判断；setStaleMs 转调组的
+ *                  setStaleMs（0 = 恢复块声明基线）；
+ *               6) 节拍：快照发布定时器（脏标记消费）+ 动作监督定时器。
+ *             本文件只依赖 Industry/XIoData：不出现任何 XModbus/链路/编帧
+ *             符号，协议细节全部在品牌声明表与品牌子类中。
  */
 #include "XVfdDevice.h"
 #include "XMemory.h"
@@ -36,13 +48,22 @@
  */
 #define XVFD_DEFAULT_RATED_RPM 1440.0
 
+/**
+ * @brief 在途请求登记表容量。
+ * @details 一台设备同时挂在途上的写 = 一个动作序列的步数（CiA402 启动最多
+ *          6 步 + 给定），外加异步参数读；乘以总线上挂的设备数，64 足够。
+ *          满表是异常配置（几十台设备同一拍全部下发动作），此时 fail-closed：
+ *          拒绝受理让上层立刻看到失败，而不是让动作悬到监督超时。
+ */
+#define XVFD_PENDING_CAP 64
+
 /* 定时器事件槽（定义在文件后半，类初始化处需取其地址）。 */
 static void VXVfdDevice_timerEvent(XObject* obj, XTimerEvent* event);
 
 /* ==================== 内部工具 ==================== */
 
 /**
- * @brief 角色是否合法。
+ * @brief 角色是否合法（语义角色域；参数点 role 在此域之外）。
  * @param role 角色值。
  * @return 合法返回 true。
  */
@@ -56,9 +77,6 @@ static bool xvfdRoleValid(int role)
  * @param dev 设备实例；不能为 NULL。
  * @param role 角色。
  * @return 槽指针；未绑定返回 NULL。
- * @note [2026-11-02 零遍历] 旧实现另有 xvfdSlotByPoint 按点指针线性扫 68 槽
- *       （每次数据到达都扫一遍）。现在组信号直接携带 role，本函数一步到位，
- *       那个扫描函数已删除。
  */
 static XVfdSlot* xvfdSlot(XVfdDevice* dev, int role)
 {
@@ -67,51 +85,130 @@ static XVfdSlot* xvfdSlot(XVfdDevice* dev, int role)
     return &dev->m_slots[role];
 }
 
-/**
- * @brief 写一个点（按点类型选组写 API）。
- * @param dev 设备实例；不能为 NULL。
- * @param point 目标点；不能为 NULL。
- * @param value 点单位值。
- * @return 通道受理返回 true。
- * @note [2026-11-02] 组写入口已改 role 口径：点指针转 role 后下发。
+/* ==================== 在途请求登记（请求号 → 设备） ==================== */
+/*
+ * [为什么需要这张表] 第 4 代的完成信号 writeFinished/readFinished 只带
+ * 请求号，不带 role、也不带发送者。一台通道组上可能挂多台变频器设备，
+ * A 设备写的落定会广播进所有设备的槽——不按请求号对回就会认错。请求号
+ * 无法记进 XVfdDevice 结构体（公开结构体已定稿、不得加成员），故放文件内
+ * 静态登记表：单线程事件循环下无并发问题；detach/析构时把该设备的条目
+ * 全部摘除，防止悬垂设备指针。
  */
-static bool xvfdWritePoint(XVfdDevice* dev, XIoPoint* point, int32_t value)
+
+/**
+ * @brief 在途请求条目。
+ */
+typedef struct XvfdPendingReq {
+    uint32_t m_reqId;       /**< 组请求号（0 = 空槽；组保证受理号非 0）。 */
+    XVfdDevice* m_dev;      /**< 发起设备（借用）。 */
+    XIoPoint* m_point;      /**< 写动作的目标点（借用；参数读写为 NULL）。 */
+    uint16_t m_paramId;     /**< 参数读写的描述表下标（其余为 0）。 */
+    uint8_t m_isParamWrite; /**< 1 = 参数写落定（走 paramWriteDone 收口）。 */
+    uint8_t m_isRead;       /**< 1 = 显式读（走 paramReadDone 收口）。 */
+} XvfdPendingReq;
+
+/** @brief 在途请求登记表（文件内静态；单线程事件循环，无锁）。 */
+static XvfdPendingReq s_xvfdPending[XVFD_PENDING_CAP];
+
+/**
+ * @brief 登记一笔在途请求。
+ * @param dev 设备实例；不能为 NULL。
+ * @param reqId 组请求号（非 0）。
+ * @param point 写动作目标点（可 NULL）。
+ * @param paramId 参数下标（非参数请求传 0）。
+ * @param isParamWrite 是否参数写。
+ * @param isRead 是否显式读。
+ * @return 登记成功返回 true；表满返回 false（调用方应 fail-closed）。
+ */
+static bool xvfdPendingAdd(XVfdDevice* dev, uint32_t reqId, XIoPoint* point,
+                           uint16_t paramId, bool isParamWrite, bool isRead)
 {
-    uint16_t role;
-    if (!dev || !dev->m_group || !point) return false;
-    role = XIoPoint_role(point);
-    if (XIoPoint_type(point) == XIoPoint_AnalogOutput) {
-        return XIoChannelGroup_writeAnalogOutput(dev->m_group, role, value);
-    }
-    if (XIoPoint_type(point) == XIoPoint_DigitalOutput) {
-        return XIoChannelGroup_writeDigitalOutput(dev->m_group, role, value != 0);
+    int i;
+    if (!dev || reqId == 0) return false;
+    for (i = 0; i < XVFD_PENDING_CAP; ++i) {
+        XvfdPendingReq* slot = &s_xvfdPending[i];
+        if (slot->m_reqId != 0) continue;
+        slot->m_reqId = reqId;
+        slot->m_dev = dev;
+        slot->m_point = point;
+        slot->m_paramId = paramId;
+        slot->m_isParamWrite = isParamWrite ? 1u : 0u;
+        slot->m_isRead = isRead ? 1u : 0u;
+        return true;
     }
     return false;
 }
 
 /**
- * @brief 读一个点（读本地缓存，不发起传输）。
- * @param point 目标点；不能为 NULL。
- * @param outValue 输出点单位值；不能为 NULL。
- * @return 取到有效值返回 true。
- * @note [2026-11-02] 点不再有 ReadRaw 虚槽，读的是组喂进来的缓存值。
+ * @brief 按请求号取出并摘除登记条目。
+ * @param reqId 组请求号。
+ * @param outEntry 输出条目副本；不能为 NULL。
+ * @return 命中返回 true；无此请求号（别人的请求/已摘除）返回 false。
  */
-static bool xvfdReadPoint(XIoChannelGroup* group, XIoPoint* point, int32_t* outValue)
+static bool xvfdPendingTake(uint32_t reqId, XvfdPendingReq* outEntry)
 {
-    /* 优先读组内缓存（链路推过来的已标度工程值）。
-     * 缓存无值时（首拍前/刚绑定）回落到链路当前值，与旧实现
-     * 「直接读 Hub 缓存」一致：部分业务判定（如命令源未配置时拒绝 start）
-     * 依赖「首拍已回、值为默认 0」而非「完全无数据」。 */
-    if (XIoPoint_value(point, outValue)) return true;
-    if (!point || !group) return false;
-    {
-        XIoLink* link = XIoChannelGroup_link(group);
-        int32_t raw = 0;
-        if (!link) return false;
-        if (!XIoLink_readRole_base(link, XIoPoint_role(point), &raw)) return false;
-        *outValue = XIoPoint_toEngineering(point, raw);
+    int i;
+    if (reqId == 0 || !outEntry) return false;
+    for (i = 0; i < XVFD_PENDING_CAP; ++i) {
+        XvfdPendingReq* slot = &s_xvfdPending[i];
+        if (slot->m_reqId != reqId) continue;
+        *outEntry = *slot;
+        memset(slot, 0, sizeof(*slot));
         return true;
     }
+    return false;
+}
+
+/**
+ * @brief 摘除某设备的全部在途登记（detach/析构时防悬垂指针）。
+ * @param dev 设备实例；可为 NULL（NULL 无操作）。
+ * @return 无。
+ */
+static void xvfdPendingDropDev(XVfdDevice* dev)
+{
+    int i;
+    if (!dev) return;
+    for (i = 0; i < XVFD_PENDING_CAP; ++i) {
+        XvfdPendingReq* slot = &s_xvfdPending[i];
+        if (slot->m_reqId != 0 && slot->m_dev == dev) {
+            memset(slot, 0, sizeof(*slot));
+        }
+    }
+}
+
+/* ==================== 语义规格合成 ==================== */
+
+/*
+ * [为什么合成] 第 4 代里原生编码（类型/符号/除率）与地址都在品牌声明表
+ * （XIoTable）的数据描述里，语义槽的 XVfdPointSpec 只剩 role/tag/div/caps
+ * 四个纯语义字段；mount 只拿到声明表，拿不到品牌的 XVfdPointSpec 表。
+ * 而品牌子类的 DecodePoint 虚槽仍按 spec->m_role 分派（spec 为 NULL 会把
+ * 解码整个掐死），故对每个绑定的 role 合成一份最小规格（role 本身 + 空
+ * div/tag/caps）。内容只依赖 role ⇒ 多设备实例共享同一份静态数组安全。
+ * div 的旧消费者（基类标度换算）已随第 4 代删除——标度在 XIoCodec 一处。
+ */
+static XVfdPointSpec s_xvfdSynthSpecs[XVFD_ROLE_CAP];
+
+/* 编译期断言（C99 无 _Static_assert，用负数组长度 typedef）：合成规格表按
+ * XVFD_ROLE_CAP 开口、按 role（< XVfdRole_Count）下标 ⇒ 容量必须盖住角色总数。
+ * 不匹配时 typedef 报 C2118/C2148，在编译期拦住而不是运行期越界。 */
+typedef XVfdPointSpec XvfdSynthSpecRow[XVFD_ROLE_CAP];
+typedef char XvfdRoleCapAssert[(sizeof(XvfdSynthSpecRow) >=
+                                sizeof(XVfdPointSpec) * (size_t)XVfdRole_Count) ? 1 : -1];
+
+/**
+ * @brief 取（并惰性初始化）某角色的合成语义规格。
+ * @param role 语义角色。
+ * @return 规格指针（静态存储，禁释放）；非法角色返回 NULL。
+ */
+static const XVfdPointSpec* xvfdSynthSpec(int role)
+{
+    if (!xvfdRoleValid(role)) return NULL;
+    if (s_xvfdSynthSpecs[role].m_role != (uint16_t)role) {
+        memset(&s_xvfdSynthSpecs[role], 0, sizeof(XVfdPointSpec));
+        s_xvfdSynthSpecs[role].m_role = (uint16_t)role;
+    }
+    return &s_xvfdSynthSpecs[role];
 }
 
 /**
@@ -133,81 +230,144 @@ static void xvfdStatusTimerStart(XVfdDevice* dev)
 /* ==================== 数据进：组信号槽 ==================== */
 
 /**
- * @brief 组 inputChanged 槽：role 直达语义槽 → DecodePoint 虚槽分派。
- * @param receiver 连接的接收者（即本设备）；**不是**组，禁止按组强转。
- * @param args 信号参数（uint16_t role, int32_t value）。
+ * @brief 解码一个语义槽：把点的工程值交 DecodePoint 虚槽。
+ * @param dev 设备实例；不能为 NULL。
+ * @param slot 语义槽（须已绑定）。
  * @return 无。
- * @note [2026-11-02 零遍历] 信号带 role，直接 m_slots[role] 取址；
- *       旧实现带点指针再线性扫 68 槽匹配，已删除。
+ * @note [口径变化] 虚槽的 raw 参数现在是**点的工程值**（整数视图）——标度
+ *       已由声明表的数据描述在 XIoCodec 一处完成，设备层不再做「原生值 ÷
+ *       div」。小数字段的 double 精度由 decodePoint_base 直接从点取。
  */
-static void xvfdOnInputChanged(XObject* receiver, XVarList* args)
+static void xvfdDecodeSlot(XVfdDevice* dev, XVfdSlot* slot)
 {
-    XVfdDevice* dev = (XVfdDevice*)receiver;
-    XVfdSlot* slot;
-    uint16_t role;
-    int32_t value;
-    if (!dev || !args) return;
-    XVarList_args_2(args, uint16_t, roleArg, int32_t, valueArg);
-    role = roleArg;
-    value = valueArg;
-    if (!xvfdRoleValid((int)role)) return;
-    slot = &dev->m_slots[role];
-    if (!slot->m_point) return;
+    XIoPoint* point;
+    int32_t value = 0;
+    if (!dev || !slot || !slot->m_point) return;
+    point = slot->m_point;
+    if (!XIoPoint_hasValue(point)) return;
+    if (XIoPoint_valueIsNumeric(point))
+        value = XVariant_toInt32(XIoPoint_value_const(point));
     XClassGetVirtualFunc(dev, EXVfdDevice_DecodePoint,
         void (*)(XVfdDevice*, const XVfdPointSpec*, int32_t))(dev, slot->m_spec, value);
+}
+
+/**
+ * @brief 组 blockUpdated 槽：过滤「块里有我的语义槽」的点，逐槽解码。
+ * @param receiver 连接的接收者（即本设备）；**不是**组，禁止按组强转。
+ * @param args 信号参数（uint16_t blockId）。
+ * @return 无。
+ * @note 第 4 代按块订阅：一拍数据到齐只发一次，槽里过滤块 id 再读点。
+ *       68 个语义槽的指针比较是亚微秒级，不值得再建块 → 槽索引。
+ */
+static void xvfdOnBlockUpdated(XObject* receiver, XVarList* args)
+{
+    XVfdDevice* dev = (XVfdDevice*)receiver;
+    uint16_t blockId;
+    int role;
+    if (!dev || !args) return;
+    /* 手动解包（不用 XVarList_args_N：它展开成「const T const」双限定符，
+     * MSVC C 模式报 C4114——XModbusLink.c 同款纪律）。 */
+    XVarList_start(args);
+    blockId = XVarList_arg(args, uint16_t);
+    for (role = (int)XVfdRole_None + 1; role < (int)XVfdRole_Count; ++role) {
+        XVfdSlot* slot = &dev->m_slots[role];
+        if (!slot->m_point) continue;
+        if (XIoPoint_blockId(slot->m_point) != blockId) continue;
+        xvfdDecodeSlot(dev, slot);
+    }
 }
 
 /* 前向声明：参数写落定信号定义在本文件后段（信号区）。 */
 void* XVfdDevice_paramWriteDone_signal(XVfdDevice* dev, uint16_t paramId, bool ok);
 
 /**
- * @brief 组 writeDone 槽：动作在途时交 ActionWriteDone 虚槽分派。
+ * @brief 组 writeFinished 槽：按请求号对回在途登记，分派落定。
  * @param receiver 连接的接收者（即本设备）；**不是**组。
- * @param args 信号参数（uint16_t role, bool ok）。
+ * @param args 信号参数（uint32_t reqId, int status, int32_t nativeError）。
  * @return 无。
- * @note 无动作在途的 writeDone（例如业务层直接写点）静默丢弃。
+ * @note 请求号不在登记表里的落定（别的设备发出的、或本设备已 detach 的）
+ *       直接忽略。动作已收口（超时）后的迟到落定静默丢弃——对齐旧口径
+ *       「无动作在途的写落定不惊动任何人」。
  */
-static void xvfdOnWriteDone(XObject* receiver, XVarList* args)
+static void xvfdOnWriteFinished(XObject* receiver, XVarList* args)
 {
-    XVfdDevice* dev = (XVfdDevice*)receiver;
-    XIoPoint* point;
-    uint16_t role;
+    XVfdDevice* dev;
+    XvfdPendingReq entry;
+    uint32_t reqIdArg;
+    int statusArg;
+    int32_t errArg;
     bool ok;
-    if (!dev || !args) return;
-    XVarList_args_2(args, uint16_t, roleArg, bool, okArg);
+    if (!args) return;
+    /* 手动解包（同 xvfdOnBlockUpdated：不用 XVarList_args_N，见其注释）。 */
+    XVarList_start(args);
+    reqIdArg = XVarList_arg(args, uint32_t);
+    statusArg = XVarList_arg(args, int);
+    errArg = XVarList_arg(args, int32_t);
+    if (!xvfdPendingTake(reqIdArg, &entry)) return;
+    dev = entry.m_dev;
+    if (!dev || !dev->m_group) return;   /* 已解挂（防御；detach 已清登记）。 */
     /* [诊断 XHSF_VFD_TRACE] 写落定到达（动作在途与否都打）：现场"每个动作
-     * 都要等满 8s 动作超时才放开"的唯一分水岭就是这条有没有到。 */
+     * 都要等满超时才放开"的唯一分水岭就是这条有没有到。 */
     {
         const char* tr = getenv("XHSF_VFD_TRACE");
         if (tr && tr[0] && tr[0] != '0')
-            XPrintf("[vfd] writeDone role=%u ok=%d busy=%d\n",
-                    (unsigned)roleArg, (int)okArg, (int)dev->m_busy);
+            XPrintf("[vfd] writeFinished req=%u status=%d err=%ld busy=%d\n",
+                    (unsigned)reqIdArg, statusArg, (long)errArg, (int)dev->m_busy);
     }
+    ok = (statusArg == (int)XIoStatus_Ok);
     if (!dev->m_busy) return;
-    role = roleArg;
-    ok = okArg;
-    /* [2026-11-02 参数点收口] 参数点的 role 是 128+paramId，不属于语义角色域
-     * （<XVfdRole_Count）。若在在途动作是参数写，直接走参数写落定收口，不经语义槽。 */
-    if (!xvfdRoleValid((int)role)) {
-        if (dev->m_op == XVfdOperation_WriteParam) {
-            XVfdDevice_finishAction(dev, ok);
-            XVfdDevice_paramWriteDone_signal(dev, dev->m_opParamId, ok);
-        }
+    if (entry.m_isParamWrite) {
+        XVfdDevice_finishAction(dev, ok);
+        XVfdDevice_paramWriteDone_signal(dev, entry.m_paramId, ok);
         return;
     }
-    point = dev->m_slots[role].m_point;
-    if (!point) return;
     XClassGetVirtualFunc(dev, EXVfdDevice_ActionWriteDone,
-        void (*)(XVfdDevice*, XIoPoint*, bool))(dev, point, ok);
+        void (*)(XVfdDevice*, XIoPoint*, bool))(dev, entry.m_point, ok);
+}
+
+/**
+ * @brief 组 readFinished 槽：参数读落定 → 从点读原始码 → paramReadDone。
+ * @param receiver 连接的接收者（即本设备）；**不是**组。
+ * @param args 信号参数（uint32_t reqId, int status）。
+ * @return 无。
+ * @note 成功时组先发 blockUpdated（点已更新）再发 readFinished ⇒ 此刻读点
+ *       拿到的就是本次应答解码出的原始码（参数点声明无标度：值 = 原始码）。
+ */
+static void xvfdOnReadFinished(XObject* receiver, XVarList* args)
+{
+    XVfdDevice* dev;
+    XvfdPendingReq entry;
+    XIoPoint* point;
+    uint32_t reqIdArg;
+    int statusArg;
+    int32_t raw = 0;
+    bool ok;
+    if (!args) return;
+    /* 手动解包（同 xvfdOnBlockUpdated：不用 XVarList_args_N，见其注释）。 */
+    XVarList_start(args);
+    reqIdArg = XVarList_arg(args, uint32_t);
+    statusArg = XVarList_arg(args, int);
+    if (!xvfdPendingTake(reqIdArg, &entry)) return;
+    dev = entry.m_dev;
+    if (!dev) return;
+    ok = (statusArg == (int)XIoStatus_Ok);
+    point = XVfdDevice_paramPoint(dev, entry.m_paramId);
+    if (ok && point) {
+        if (XIoPoint_valueIsNumeric(point))
+            raw = XVariant_toInt32(XIoPoint_value_const(point));
+    } else {
+        ok = false;   /* 点没了（参数点被摘除）= 没读到，不编造。 */
+    }
+    XVfdDevice_paramReadDone_signal(dev, entry.m_paramId, ok ? raw : 0, ok);
 }
 
 /* ==================== 缺省虚函数实现 ==================== */
 
 /**
- * @brief DecodePoint 缺省实现：通用遥测解码。
+ * @brief DecodePoint 缺省实现：通用遥测回填。
  * @param dev 设备实例。
  * @param spec 点规格。
- * @param raw 原生值。
+ * @param raw 工程值（整数视图）。
  * @return 无。
  */
 static void VXVfdDevice_DecodePoint(XVfdDevice* dev, const XVfdPointSpec* spec, int32_t raw)
@@ -262,8 +422,10 @@ static bool VXVfdDevice_Jog(XVfdDevice* dev, bool reverse) { (void)reverse; retu
 static bool VXVfdDevice_SetFrequency(XVfdDevice* dev, double hz) { (void)hz; return xvfdNotSupported(dev); }
 /**
  * @brief 缺省「带给定启动/点动」：先写给定、再发命令（尽力而为）。
- * @details 仅适用于**没有设备级单飞闸冲突**的传输场景。M512 已重载为多阶段
- *          单动作（见 XVfdM512.c），因为分两次调用会被单飞闸自拒。
+ * @details [第 4 代限制] 全异步契约下第一笔写的完成必晚于调用返回 ⇒ 第二笔
+ *          的 beginAction 必然撞上设备级单飞闸。仅在品牌未重载本虚槽时走到
+ *          这里——此时它表现为「设备忙」拒绝（fail-closed），不会错发命令；
+ *          多步序列应由品牌子类在同一 busy 周期内推进（M512 已实现）。
  */
 static bool VXVfdDevice_StartWithGiven(XVfdDevice* dev, XVfdOperation op,
                                        bool reverse, double hz)
@@ -292,13 +454,11 @@ bool XVfdDevice_startWithGiven(XVfdDevice* dev, XVfdOperation op, bool reverse,
  * @param dev 设备。
  * @param rpm 目标转速（负值=反转方向给定，与频率给定负值同语义）。
  * @return 受理返回 true；无频率通道（SetFrequency 未实现）返回 false。
- * @details [2026-11-05 转速给定通用化] 多数品牌只有一个频率给定寄存器
- *          （M512 的 1000H 百分比），没有独立转速给定。与其每个品牌各写
- *          一遍乘法，不如在基类按
+ * @details 多数品牌只有一个频率给定寄存器，没有独立转速给定。与其每个品牌
+ *          各写一遍乘法，不如在基类按
  *              hz = rpm / ratedRpm × maxFreqHz
- *          换算后交给子类的 SetFrequency——子类的源校验（如"主频率源必须
- *          是通讯给定"）、标度、写序全部复用，不会被绕过。
- *          有原生转速通道的品牌（ATV61）自行覆盖本虚槽。
+ *          换算后交给子类的 SetFrequency——子类的源校验、标度、写序全部
+ *          复用，不会被绕过。有原生转速通道的品牌（ATV61）自行覆盖本虚槽。
  */
 static bool VXVfdDevice_SetSpeedRpm(XVfdDevice* dev, int rpm)
 {
@@ -341,21 +501,17 @@ static bool VXVfdDevice_ReadFaultHistory(XVfdDevice* dev) { return xvfdNotSuppor
 /* ==================== 虚函数表 ==================== */
 
 /**
- * @brief 析构：释放参数点表（唯一堆成员）后走父类链。
+ * @brief 析构：清在途登记后走父类链。
  * @param dev 设备实例；可为 NULL。
  * @return 无。
- * @note [2026-11-02] 参数点表由 setParamTable 按 paramCount 分配，
- *       必须在这里回收，否则每次换参数表都泄漏一块。
+ * @note 在途登记里存着本设备指针，不清会悬垂（下一个同地址对象被误认）。
  */
 static void VXVfdDevice_deinit(XVfdDevice* dev)
 {
     if (!dev) return;
-    if (dev->m_paramPoints) {
-        XMemory_free(dev->m_paramPoints, XCLASS_DEFAULT_MEMORY_TYPE);
-        dev->m_paramPoints = NULL;
-    }
-    dev->m_paramCount = 0;
+    xvfdPendingDropDev(dev);
     dev->m_params = NULL;
+    dev->m_paramCount = 0;
     XClass_Deinit_Parent(XObject, (XObject*)dev);
 }
 
@@ -415,29 +571,43 @@ void XVfdDevice_init(XVfdDevice* dev)
 
 /* ==================== 装配 ==================== */
 
-bool XVfdDevice_attach(XVfdDevice* dev, XIoChannelGroup* group)
+bool XVfdDevice_attach(XVfdDevice* dev, XIoDataGroup* group)
 {
     XConnection* c1;
     XConnection* c2;
+    XConnection* c3;
     if (!dev || !group) return false;
     if (dev->m_group) XVfdDevice_detach(dev);
     dev->m_group = group;
-    c1 = XObject_connect((XObject*)group, XSignal(XIoChannelGroup_inputChanged_signal),
-                           (XObject*)dev, xvfdOnInputChanged, XConnectionType_Direct);
-    c2 = XObject_connect((XObject*)group, XSignal(XIoChannelGroup_writeDone_signal),
-                           (XObject*)dev, xvfdOnWriteDone, XConnectionType_Direct);
-    if (!c1 || !c2) {
+    c1 = XObject_connect((XObject*)group, XSignal(XIoDataGroup_blockUpdated_signal),
+                           (XObject*)dev, xvfdOnBlockUpdated,
+                           XConnectionType_Direct | XConnectionType_RawReceiver);
+    c2 = XObject_connect((XObject*)group, XSignal(XIoDataGroup_writeFinished_signal),
+                           (XObject*)dev, xvfdOnWriteFinished,
+                           XConnectionType_Direct | XConnectionType_RawReceiver);
+    c3 = XObject_connect((XObject*)group, XSignal(XIoDataGroup_readFinished_signal),
+                           (XObject*)dev, xvfdOnReadFinished,
+                           XConnectionType_Direct | XConnectionType_RawReceiver);
+    if (!c1 || !c2 || !c3) {
         if (c1) {
-            XObject_disconnect((XObject*)group, XSignal(XIoChannelGroup_inputChanged_signal),
-                                 (XObject*)dev, xvfdOnInputChanged);
+            XObject_disconnect((XObject*)group,
+                                 XSignal(XIoDataGroup_blockUpdated_signal),
+                                 (XObject*)dev, xvfdOnBlockUpdated);
         }
         if (c2) {
-            XObject_disconnect((XObject*)group, XSignal(XIoChannelGroup_writeDone_signal),
-                                 (XObject*)dev, xvfdOnWriteDone);
+            XObject_disconnect((XObject*)group,
+                                 XSignal(XIoDataGroup_writeFinished_signal),
+                                 (XObject*)dev, xvfdOnWriteFinished);
+        }
+        if (c3) {
+            XObject_disconnect((XObject*)group,
+                                 XSignal(XIoDataGroup_readFinished_signal),
+                                 (XObject*)dev, xvfdOnReadFinished);
         }
         dev->m_group = NULL;
         return false;
     }
+    xvfdPendingDropDev(dev);   /* 换组重挂：旧组的在途对回不再认领。 */
     xvfdStatusTimerStart(dev);
     return true;
 }
@@ -446,10 +616,15 @@ void XVfdDevice_detach(XVfdDevice* dev)
 {
     if (!dev) return;
     if (dev->m_group) {
-        XObject_disconnect((XObject*)dev->m_group, XSignal(XIoChannelGroup_inputChanged_signal),
-                             (XObject*)dev, xvfdOnInputChanged);
-        XObject_disconnect((XObject*)dev->m_group, XSignal(XIoChannelGroup_writeDone_signal),
-                             (XObject*)dev, xvfdOnWriteDone);
+        XObject_disconnect((XObject*)dev->m_group,
+                             XSignal(XIoDataGroup_blockUpdated_signal),
+                             (XObject*)dev, xvfdOnBlockUpdated);
+        XObject_disconnect((XObject*)dev->m_group,
+                             XSignal(XIoDataGroup_writeFinished_signal),
+                             (XObject*)dev, xvfdOnWriteFinished);
+        XObject_disconnect((XObject*)dev->m_group,
+                             XSignal(XIoDataGroup_readFinished_signal),
+                             (XObject*)dev, xvfdOnReadFinished);
         dev->m_group = NULL;
     }
     if (dev->m_statusTimer != XTIMER_INVALID_ID) {
@@ -457,10 +632,9 @@ void XVfdDevice_detach(XVfdDevice* dev)
         dev->m_statusTimer = XTIMER_INVALID_ID;
     }
     XVfdDevice_stopActionTimer(dev);
+    xvfdPendingDropDev(dev);   /* 在途对回表摘除本设备：悬垂指针防线。 */
     XMemset(dev->m_slots, 0, sizeof(dev->m_slots));
-    if (dev->m_paramPoints) {
-        XMemset(dev->m_paramPoints, 0, sizeof(XIoPoint*) * (size_t)dev->m_paramCount);
-    }
+
     dev->m_boundCount = 0;
     dev->m_busy = false;
     dev->m_op = XVfdOperation_None;
@@ -471,68 +645,54 @@ bool XVfdDevice_isAttached(const XVfdDevice* dev)
     return dev ? (dev->m_group != NULL) : false;
 }
 
-XIoChannelGroup* XVfdDevice_channelGroup(const XVfdDevice* dev)
+XIoDataGroup* XVfdDevice_channelGroup(const XVfdDevice* dev)
 {
     return dev ? dev->m_group : NULL;
 }
 
-bool XVfdDevice_bindPoint(XVfdDevice* dev, const XVfdPointSpec* spec, XIoPoint* point)
+bool XVfdDevice_mount(XVfdDevice* dev, XIoDataGroup* group, XIoLink* link,
+                      const XIoTable* table)
 {
-    /* [2026-11-02] 保留旧签名：内部委托给 bindSpec（规格字段内联进槽）。
-     * 新代码应直接用 XVfdDevice_bindSpec / XVfdDevice_bindRole。 */
-    return XVfdDevice_bindSpec(dev, spec, point);
-}
-
-bool XVfdDevice_bindRole(XVfdDevice* dev, uint16_t role, XIoPoint* point)
-{
-    int32_t seed = 0;
-    if (!dev || !point) return false;
-    if (!dev->m_group) {
+    char err[160];
+    int i;
+    int role;
+    if (!dev || !group || !link || !table) return false;
+    /* 先校验声明表：装配失败会留下「登记了一半」的组，越早拦越好。 */
+    if (!XIoTable_valid(table, err, sizeof(err))) {
+        XPrintf("[vfd] mount: 声明表不自洽：%s\n", (err[0] ? err : "未知原因"));
+        dev->m_lastError = XVfdError_InvalidParam;
+        return false;
+    }
+    if (dev->m_group) XVfdDevice_detach(dev);
+    if (!XIoAssembly_mount(group, link, table)) {
         dev->m_lastError = XVfdError_NotAttached;
         return false;
     }
-    if (!xvfdRoleValid((int)role)) return false;
-    if (!XIoChannelGroup_contains(dev->m_group, point)) {
-        dev->m_lastError = XVfdError_NotAttached;
+    /* 绑语义槽：声明表里的语义点（role 在 XVfdPointRole 域内）逐点认领。
+     * 参数点（role >= XVFD_PARAM_ROLE_BASE）不占语义槽：paramPoint 经组
+     * pointAt 直取，这里无需登记。 */
+    for (i = 0; i < table->m_pointCount; ++i) {
+        const XIoPointSpec* ps = &table->m_points[i];
+        XIoPoint* point;
+        role = (int)ps->m_role;
+        if (!xvfdRoleValid(role)) continue;
+        point = XIoDataGroup_pointAt(group, ps->m_role);
+        if (!point) continue;   /* 装配已成功仍取不到 = 防御性跳过。 */
+        if (!dev->m_slots[role].m_point) ++dev->m_boundCount;
+        dev->m_slots[role].m_spec = xvfdSynthSpec(role);
+        dev->m_slots[role].m_point = point;
+    }
+    if (!XVfdDevice_attach(dev, group)) {
+        /* 订阅失败：拆掉刚装上的表，保持组干净（调用方看到 false）。 */
+        XIoAssembly_unmount(group);
         return false;
     }
-    if (!dev->m_slots[role].m_point) ++dev->m_boundCount;  /* 计数器维护。 */
-    dev->m_slots[role].m_point = point;
-    /* [2026-11-02 零遍历] 高频字段内联进槽：解码路径不再经 spec 指针取值。 */
-    dev->m_slots[role].m_div = 0;
-    dev->m_slots[role].m_signed = XIoPoint_isSigned(point) ? 1u : 0u;
-    /* 播种：点若已有数据（数据源已首拍）立即入快照，避免"绑定后等下一拍"。 */
-    if (xvfdReadPoint(dev->m_group, point, &seed)) {
-        XClassGetVirtualFunc(dev, EXVfdDevice_DecodePoint,
-            void (*)(XVfdDevice*, const XVfdPointSpec*, int32_t))(
-                dev, dev->m_slots[role].m_spec, seed);
-    }
-    return true;
-}
-
-bool XVfdDevice_bindSpec(XVfdDevice* dev, const XVfdPointSpec* spec, XIoPoint* point)
-{
-    int32_t seed = 0;
-    if (!dev || !spec || !point) return false;
-    if (!dev->m_group) {
-        dev->m_lastError = XVfdError_NotAttached;
-        return false;
-    }
-    if (!xvfdRoleValid((int)spec->m_role)) return false;
-    if (!XIoChannelGroup_contains(dev->m_group, point)) {
-        dev->m_lastError = XVfdError_NotAttached;
-        return false;
-    }
-    if (!dev->m_slots[spec->m_role].m_point) ++dev->m_boundCount;
-    dev->m_slots[spec->m_role].m_spec = spec;
-    dev->m_slots[spec->m_role].m_point = point;
-    /* 规格高频字段内联：解码路径零间接。 */
-    dev->m_slots[spec->m_role].m_div = spec->m_div;
-    dev->m_slots[spec->m_role].m_signed = spec->m_signed;
-    dev->m_caps |= spec->m_caps;
-    if (xvfdReadPoint(dev->m_group, point, &seed)) {
-        XClassGetVirtualFunc(dev, EXVfdDevice_DecodePoint,
-            void (*)(XVfdDevice*, const XVfdPointSpec*, int32_t))(dev, spec, seed);
+    /* 播种：点若已有值（重挂到采集中的组）立即解码进快照，避免「绑定后
+     * 等下一拍」。首拍未到的点 hasValue=false，解码自然跳过。 */
+    for (role = (int)XVfdRole_None + 1; role < (int)XVfdRole_Count; ++role) {
+        if (dev->m_slots[role].m_point) {
+            xvfdDecodeSlot(dev, &dev->m_slots[role]);
+        }
     }
     return true;
 }
@@ -541,18 +701,6 @@ const XVfdPointSpec* XVfdDevice_spec(const XVfdDevice* dev, XVfdPointRole role)
 {
     if (!dev || !xvfdRoleValid((int)role)) return NULL;
     return dev->m_slots[role].m_spec;
-}
-
-bool XVfdDevice_unbindPoint(XVfdDevice* dev, XVfdPointRole role)
-{
-    if (!dev || !xvfdRoleValid((int)role)) return false;
-    if (!dev->m_slots[role].m_point) return false;
-    dev->m_slots[role].m_spec = NULL;
-    dev->m_slots[role].m_point = NULL;
-    dev->m_slots[role].m_div = 0;
-    dev->m_slots[role].m_signed = 0;
-    --dev->m_boundCount;
-    return true;
 }
 
 bool XVfdDevice_hasPoint(const XVfdDevice* dev, XVfdPointRole role)
@@ -569,43 +717,18 @@ XIoPoint* XVfdDevice_point(const XVfdDevice* dev, XVfdPointRole role)
 
 int XVfdDevice_boundCount(const XVfdDevice* dev)
 {
-    /* [2026-11-02 零遍历] 改读 bind/unbind 维护的计数器，不再扫 96 槽。 */
     return dev ? dev->m_boundCount : 0;
 }
 
-bool XVfdDevice_bindParamPoint(XVfdDevice* dev, uint16_t paramId, XIoPoint* point)
-{
-    if (!dev || !point) return false;
-    if (!dev->m_group || !XIoChannelGroup_contains(dev->m_group, point)) {
-        dev->m_lastError = XVfdError_NotAttached;
-        return false;
-    }
-    /* [2026-11-02 零遍历] paramId 是参数表连续下标，直接作数组下标；
-     * 旧实现是「扫 m_paramBinds 找 id」。 */
-    if (paramId >= (uint16_t)dev->m_paramCount) {
-        dev->m_lastError = XVfdError_ParamRejected;
-        return false;
-    }
-    /* [惰性分配] 首次绑定参数点时才分配下标表（见 setParamTable 注）。 */
-    if (!dev->m_paramPoints) {
-        size_t bytes = sizeof(XIoPoint*) * (size_t)dev->m_paramCount;
-        dev->m_paramPoints = (XIoPoint**)XMemory_malloc(bytes,
-                                                        XCLASS_DEFAULT_MEMORY_TYPE);
-        if (!dev->m_paramPoints) {
-            dev->m_lastError = XVfdError_ParamRejected;
-            return false;
-        }
-        XMemset(dev->m_paramPoints, 0, bytes);
-    }
-    dev->m_paramPoints[paramId] = point;
-    return true;
-}
 
 XIoPoint* XVfdDevice_paramPoint(const XVfdDevice* dev, uint16_t paramId)
 {
-    if (!dev || !dev->m_paramPoints) return NULL;
-    if (paramId >= (uint16_t)dev->m_paramCount) return NULL;
-    return dev->m_paramPoints[paramId];
+    if (!dev || !dev->m_group) return NULL;
+    /* 参数点在声明表里全部预声明（第 4 代）：role = 基址 + paramId，
+     * 经组 pointAt 直取；描述表边界之外的下标不合法。 */
+    if ((int)paramId >= dev->m_paramCount) return NULL;
+    return XIoDataGroup_pointAt(dev->m_group,
+                                   (uint16_t)(XVFD_PARAM_ROLE_BASE + paramId));
 }
 
 /* ==================== 状态与配置 ==================== */
@@ -622,35 +745,14 @@ bool XVfdDevice_hasCapability(const XVfdDevice* dev, uint32_t cap)
 
 const XVfdStatus* XVfdDevice_status_const(const XVfdDevice* dev)
 {
-    /* [2026-11-05 陈旧快照根修] m_valid / m_validMask 一旦置位就再没人清：
-     * 链路断开（485 没接 / 变频器断电）后 m_status 仍保留最后一拍的字段与
-     * 掩码，服务端据此持续发布"看起来有值"的遥测——实测客户端显示母线
-     * 电压 553.2V、输出功率 0.0kW，而变频器根本没应答。
-     *
-     * 正确语义：快照只在"足够新"时有效。阈值取发布周期的 5 倍（最慢
-     * 100ms 发布 → 500ms），既覆盖单拍抖动，又能在链路死掉后约 0.5s 内
-     * 把 valid 翻成 false。**清掩码是必须的**：消费方（客户端页、服务端
-     * 编码器）都按 mask 判"这个字段有没有值"，只翻 valid 不够。
-     * 就地清理、不额外分配，返回值仍是对内部存储的借用（既有契约不变）。 */
-    if (dev) {
-        XVfdStatus* st = (XVfdStatus*)&dev->m_status;
-        uint32_t interval = dev->m_statusIntervalMs ? dev->m_statusIntervalMs
-                                                    : 200u;
-        /* [阈值可由装配层覆盖 2026-11-10] 缺省「发布周期 × 5」假定数据刷新
-         * 节拍 = 发布节拍；Modbus 总线是**轮转发读组**（一圈 = 组数 × 拍长，
-         * 现场变频器一圈 2.8s），阈值短于一圈就会每隔几拍误判陈旧 ⇒ 客户端
-         * 遥测在「---」与真值之间闪。装配层按真实轮转周期算好后经
-         * XVfdDevice_setStaleMs 传进来（m_staleMs=0 表示沿用缺省）。 */
-        uint64_t limitMs = dev->m_staleMs ? (uint64_t)dev->m_staleMs
-                                          : (uint64_t)interval * 5u;
-        uint64_t nowMs = XDateTime_currentMSecsSinceEpoch();
-        if (st->m_valid && st->m_timestampMs != 0 &&
-            nowMs > st->m_timestampMs &&
-            (nowMs - st->m_timestampMs) > limitMs) {
-            st->m_valid = false;
-            st->m_validMask = 0;
-        }
-    }
+    /* [2026-12-06 第 4 代] 快照「还新不新鲜」由通道组的**块质量**统一判定
+     * （XIoDataGroup_quality / isGood：链路报数 = Good、超过
+     * max(块基线, 周期×3) 没再成功 = Stale、链路报不可达 = Offline）。
+     * 本层不再自设「距上次发布超过阈值就清掩码」的陈旧定时判断——那套
+     * 假定「刷新节拍 = 发布节拍」，在 Modbus 轮转（一圈 = 组数 × 拍长）
+     * 下必然误判，正是现场「变频器 --- 与真值循环闪」的根因。需要判
+     * 有效性的一方直接问组。m_valid 的语义收窄为「已发布过至少一次含
+     * 遥测字段的快照」（见 emitStatus）。 */
     return dev ? &dev->m_status : NULL;
 }
 
@@ -688,40 +790,30 @@ uint32_t XVfdDevice_statusInterval(const XVfdDevice* dev)
     return dev ? dev->m_statusIntervalMs : 0;
 }
 
-/* ==================== 快照陈旧阈值（随轮转周期联动） ==================== */
+/* ==================== 快照陈旧阈值（转交通道组） ==================== */
 
 void XVfdDevice_setStaleMs(XVfdDevice* dev, uint32_t staleMs)
 {
+    int role;
     if (!dev) return;
     dev->m_staleMs = staleMs;
-    /* 阈值变了要立刻重判一次：否则旧阈值下已判失效的快照要等下一拍
-     * 才恢复（现场：改采集周期后界面仍闪几秒「---」）。 */
-    {
-        XVfdStatus* st = (XVfdStatus*)&dev->m_status;
-        if (st->m_valid && st->m_timestampMs != 0) {
-            const uint64_t nowMs = XDateTime_currentMSecsSinceEpoch();
-            const uint32_t interval = dev->m_statusIntervalMs
-                                          ? dev->m_statusIntervalMs : 200u;
-            const uint64_t limitMs = staleMs ? (uint64_t)staleMs
-                                             : (uint64_t)interval * 5u;
-            if (nowMs > st->m_timestampMs &&
-                (nowMs - st->m_timestampMs) > limitMs) {
-                st->m_valid = false;
-                st->m_validMask = 0;
-            }
-        }
+    if (!dev->m_group) return;
+    /* [第 4 代] 设备层不再自判陈旧：把装配层按真实轮转周期算好的阈值
+     * 落到每个绑定了语义槽的块上（同一块被多槽共享时重复设置幂等）。
+     * 0 = 恢复块声明里的基线。最终门限仍由组按 max(基线, 周期×3) 算——
+     * 基线只能抬长、抬不短。 */
+    for (role = (int)XVfdRole_None + 1; role < (int)XVfdRole_Count; ++role) {
+        XVfdSlot* slot = &dev->m_slots[role];
+        if (!slot->m_point) continue;
+        (void)XIoDataGroup_setStaleMs(dev->m_group,
+                                         XIoPoint_blockId(slot->m_point), staleMs);
     }
 }
 
 uint32_t XVfdDevice_staleMs(const XVfdDevice* dev)
 {
-    if (!dev) return 0;
-    if (dev->m_staleMs) return dev->m_staleMs;
-    {
-        const uint32_t interval = dev->m_statusIntervalMs
-                                      ? dev->m_statusIntervalMs : 200u;
-        return interval * 5u;
-    }
+    /* 返回装配层设置的覆盖值；0 = 未覆盖（用各块的声明基线）。 */
+    return dev ? dev->m_staleMs : 0;
 }
 
 /** @brief 阶段判定死区（Hz；与 Python VfdDevice.PHASE_DEADBAND_HZ 同值）。 */
@@ -882,15 +974,9 @@ double XVfdDevice_rawToFrequency(const XVfdDevice* dev, XVfdFreqBasis basis,
 void XVfdDevice_setParamTable(XVfdDevice* dev, const XVfdParamDesc* table, int count)
 {
     if (!dev) return;
-    /* [2026-11-02 零遍历] 参数点表按 paramId 直接下标，随参数表规模一次性分配。
-     * 旧实现是定长 m_paramBinds[64] + 线性查 id。
-     * [惰性分配] 分配推迟到首次 bindParamPoint：部分品牌在 init 期就设参数表
-     * （此时设备尚未挂接通道组），提前分配只是徒增一次堆交互，且掩盖了
-     * 「表设了但没有点」这层语义。 */
-    if (dev->m_paramPoints) {
-        XMemory_free(dev->m_paramPoints, XCLASS_DEFAULT_MEMORY_TYPE);
-        dev->m_paramPoints = NULL;
-    }
+    /* [第 4 代] 参数点在品牌声明表里全部预声明（role = 基址 + paramId），
+     * 设备层不再维护点下标表——paramPoint 经组 pointAt 直取，这里只记
+     * 描述表本身（边界校验用）。 */
     dev->m_params = table;
     dev->m_paramCount = (table && count > 0) ? count : 0;
 }
@@ -908,34 +994,54 @@ const XVfdParamDesc* XVfdDevice_paramDesc_const(const XVfdDevice* dev, uint16_t 
 
 bool XVfdDevice_readParam_base(XVfdDevice* dev, uint16_t paramId)
 {
-    XIoPoint* pt;
-    int32_t raw = 0;
+    XIoPoint* point;
+    uint16_t blockId;
+    uint32_t reqId;
     if (!dev) return false;
-    pt = XVfdDevice_paramPoint(dev, paramId);   /* O(1) 下标直达 */
-    if (!pt) {
-        dev->m_lastError = XVfdError_ParamRejected;
-        XVfdDevice_emitError(dev, "参数点未绑定：请先 bindParamPoint");
+    if (!dev->m_group) {
+        dev->m_lastError = XVfdError_NotAttached;
         return false;
     }
-    if (!xvfdReadPoint(dev->m_group, pt, &raw)) {
-        dev->m_lastError = XVfdError_NoData;
-        XVfdDevice_paramReadDone_signal(dev, paramId, 0, false);
-        return true;
+    point = XVfdDevice_paramPoint(dev, paramId);
+    if (!point) {
+        dev->m_lastError = XVfdError_ParamRejected;
+        XVfdDevice_emitError(dev, "参数点未绑定：声明表里没有该参数点");
+        return false;
+    }
+    /* [第 4 代真异步读] 旧实现读点缓存（首拍前必然 NoData）；参数点在
+     * 周期为 0 的按需块里永不轮询 ⇒ 缓存只可能停留在旧值。对块发一次
+     * 显式读，readFinished 后从点取原始码（参数点声明无标度）。 */
+    blockId = XIoPoint_blockId(point);
+    reqId = XIoDataGroup_read(dev->m_group, blockId);
+    if (reqId == 0) {
+        dev->m_lastError = XVfdError_ParamRejected;
+        XVfdDevice_emitError(dev, "参数读请求被通道组拒绝（无链路或块未登记）");
+        return false;
+    }
+    if (!xvfdPendingAdd(dev, reqId, NULL, paramId, false, true)) {
+        (void)XIoDataGroup_cancel(dev->m_group, reqId);
+        dev->m_lastError = XVfdError_ParamRejected;
+        XVfdDevice_emitError(dev, "在途请求登记表已满");
+        return false;
     }
     dev->m_lastError = XVfdError_OK;
-    XVfdDevice_paramReadDone_signal(dev, paramId, raw, true);
     return true;
 }
 
 bool XVfdDevice_writeParam_base(XVfdDevice* dev, uint16_t paramId, int32_t raw)
 {
-    XIoPoint* pt;
+    XIoPoint* point;
     const XVfdParamDesc* desc;
+    uint32_t reqId;
     if (!dev) return false;
-    pt = XVfdDevice_paramPoint(dev, paramId);   /* O(1) 下标直达 */
-    if (!pt) {
+    point = XVfdDevice_paramPoint(dev, paramId);
+    if (!point) {
         dev->m_lastError = XVfdError_ParamRejected;
-        XVfdDevice_emitError(dev, "参数点未绑定：请先 bindParamPoint");
+        XVfdDevice_emitError(dev, "参数点未绑定：声明表里没有该参数点");
+        return false;
+    }
+    if (!dev->m_group) {
+        dev->m_lastError = XVfdError_NotAttached;
         return false;
     }
     desc = XVfdDevice_paramDesc_const(dev, paramId);
@@ -954,11 +1060,20 @@ bool XVfdDevice_writeParam_base(XVfdDevice* dev, uint16_t paramId, int32_t raw)
     }
     if (!XVfdDevice_beginAction(dev, XVfdOperation_WriteParam)) return false;
     dev->m_opParamId = paramId;
-    if (!xvfdWritePoint(dev, pt, raw)) {
+    /* 写参数点：组按数据描述编码后交链路（值 = 原始码，参数点声明无标度）。 */
+    reqId = XIoDataGroup_writeInt32(dev->m_group, XIoPoint_role(point), raw);
+    if (reqId == 0) {
         dev->m_lastError = XVfdError_WriteRejected;
         XVfdDevice_finishAction(dev, false);
         return false;
     }
+    if (!xvfdPendingAdd(dev, reqId, NULL, paramId, true, false)) {
+        (void)XIoDataGroup_cancel(dev->m_group, reqId);
+        dev->m_lastError = XVfdError_WriteRejected;
+        XVfdDevice_finishAction(dev, false);
+        return false;
+    }
+    /* 受理成功之后再 arm 监督：完成一定晚于本调用返回。 */
     XVfdDevice_armActionTimer(dev, dev->m_actionTimeoutMs);
     return true;
 }
@@ -1159,15 +1274,11 @@ void XVfdDevice_markDirty(XVfdDevice* dev)
 void XVfdDevice_emitStatus(XVfdDevice* dev)
 {
     if (!dev) return;
-    /* [2026-11-05 空快照误判在线根修] 原先无条件置 m_valid=true。
-     * 后果：从站根本不应答时快照仍被当成"有效" → 健康列表报
-     * "变频器正常"、客户端显示一片 0.0 而非"--"（实测：vm=0 但
-     * online=True，自相矛盾）。
-     *
-     * 判据取**遥测字段**的有效位，不能直接用 m_validMask 整体非零：
-     * 掩码里还包含 RawStateWord 这类"非遥测"位（情上报上来的原始
-     * 状态字），它们使掩码非零但遥测字段全空 → 快照编码为
-     * 只剩 "vm":0 ，客户端一无所获。 */
+    /* [2026-11-05 空快照误判在线根修] 判据取**遥测字段**的有效位，不能直接
+     * 用 m_validMask 整体非零：掩码里还包含 RawStateWord 这类"非遥测"位，
+     * 它们使掩码非零但遥测字段全空 → 快照编码为只剩 "vm":0，客户端一无所获。
+     * [第 4 代] m_valid 只说「发过含遥测的快照」；新鲜度由块质量判定（见
+     * status_const），不再在这里做过期回收。 */
     if ((dev->m_status.m_validMask & XVfdField_TelemetryMask) != 0) {
         dev->m_status.m_valid = true;
         dev->m_haveStatus = true;
@@ -1278,26 +1389,68 @@ bool XVfdDevice_readRole(XVfdDevice* dev, XVfdPointRole role, int32_t* outValue)
         if (dev) dev->m_lastError = XVfdError_NotAttached;
         return false;
     }
-    if (!xvfdReadPoint(dev->m_group, slot->m_point, outValue)) {
+    /* [第 4 代] 读的是点的工程值（整数视图）：标度已由声明表的数据描述在
+     * 通道层完成。品牌子类按工程值语义消费（如最大频率 50.0 → 50）。 */
+    if (!XIoPoint_valueIsNumeric(slot->m_point)) {
         if (dev) dev->m_lastError = XVfdError_NoData;
         return false;
     }
+    *outValue = XVariant_toInt32(XIoPoint_value_const(slot->m_point));
     return true;
 }
 
 bool XVfdDevice_writeRole(XVfdDevice* dev, XVfdPointRole role, int32_t nativeValue)
 {
     XVfdSlot* slot = xvfdSlot(dev, (int)role);
+    uint32_t reqId;
     if (!slot) {
         if (dev) dev->m_lastError = XVfdError_NotAttached;
         return false;
     }
-    /* [有符号原生量 2026-11-02 归口] 补码归一已下沉到 XIoAnalogPoint_toRaw
-     *   （2026-11-03 拆分后标度换算在模拟量子类）：
-     *   有符号点（点上的 m_signed=1）负值输出 16 位补码原码，无符号点钳 0。
-     *   本层不再做符号处理——同一语义只在通道层定义一次（旧实现两处各有一套，
-     *   走设备层与走组层结果不同）。 */
-    if (!xvfdWritePoint(dev, slot->m_point, nativeValue)) {
+    if (!dev->m_group) {
+        if (dev) dev->m_lastError = XVfdError_NotAttached;
+        return false;
+    }
+    /* [第 4 代] 统一经 writeInt32 下发：组按点的数据描述反向编码成原生
+     * 字节，不再有「按点类型选写入口」的分支（isAsync 也没有了——受理
+     * 即返回，落定必经 writeFinished）。 */
+    reqId = XIoDataGroup_writeInt32(dev->m_group, (uint16_t)role, nativeValue);
+    if (reqId == 0) {
+        if (dev) dev->m_lastError = XVfdError_WriteRejected;
+        return false;
+    }
+    if (!xvfdPendingAdd(dev, reqId, slot->m_point, 0, false, false)) {
+        (void)XIoDataGroup_cancel(dev->m_group, reqId);
+        if (dev) dev->m_lastError = XVfdError_WriteRejected;
+        return false;
+    }
+    return true;
+}
+
+bool XVfdDevice_writeRoleDouble(XVfdDevice* dev, XVfdPointRole role, double value)
+{
+    XVfdSlot* slot = xvfdSlot(dev, (int)role);
+    uint32_t reqId;
+    if (!slot) {
+        if (dev) dev->m_lastError = XVfdError_NotAttached;
+        return false;
+    }
+    if (!dev->m_group) {
+        if (dev) dev->m_lastError = XVfdError_NotAttached;
+        return false;
+    }
+    /* [为什么要有 double 入口] 带标度的点（声明表 desc 的 NumDen den≠1）
+     * 写入值是**点的工程值**（组经 XIoCodec 反向编码成原生字节）。用
+     * int32 承载会先截掉小数、再编码——原生码精度损失一截（如 M512
+     * 频率给定的 0.01% 码被量化到 1%）。double 全程保精度，取整交给
+     * XIoCodec 的四舍五入（与旧 engineeringToRaw 同口径）。 */
+    reqId = XIoDataGroup_writeDouble(dev->m_group, (uint16_t)role, value);
+    if (reqId == 0) {
+        if (dev) dev->m_lastError = XVfdError_WriteRejected;
+        return false;
+    }
+    if (!xvfdPendingAdd(dev, reqId, slot->m_point, 0, false, false)) {
+        (void)XIoDataGroup_cancel(dev->m_group, reqId);
         if (dev) dev->m_lastError = XVfdError_WriteRejected;
         return false;
     }
@@ -1384,6 +1537,22 @@ bool XVfdDevice_actionWrite(XVfdDevice* dev, XVfdOperation op,
         XVfdDevice_finishAction(dev, false);
         return false;
     }
+    /* 受理成功之后再 arm：完成一定晚于写调用返回（第 4 代契约）。 */
+    XVfdDevice_armActionTimer(dev, dev->m_actionTimeoutMs);
+    return true;
+}
+
+bool XVfdDevice_actionWriteDouble(XVfdDevice* dev, XVfdOperation op,
+                                  XVfdPointRole role, double value)
+{
+    if (!dev) return false;
+    if (!XVfdDevice_beginAction(dev, op)) return false;
+    if (!XVfdDevice_writeRoleDouble(dev, role, value)) {
+        xvfdKeepErrorText(dev, XVfdDevice_errorText(dev->m_lastError));
+        XVfdDevice_finishAction(dev, false);
+        return false;
+    }
+    /* 受理成功之后再 arm：完成一定晚于写调用返回（第 4 代契约）。 */
     XVfdDevice_armActionTimer(dev, dev->m_actionTimeoutMs);
     return true;
 }
@@ -1421,10 +1590,9 @@ const XVfdFaultEntry* XVfdDevice_faultEntry_const(const XVfdFaultEntry* table, i
 
 /**
  * @brief 转速是**换算值**：由输出频率按铭牌额定点线性换算（50Hz ↔ 1440rpm）。
- * @details [为什么设备层算] 变频器本体没有转速寄存器（M512 只有频率），
- *          转速只能由频率按额定点比例换算——滑差随负载变化，故这是**估算**，
- *          界面上必须标明"换算值"，不能当实测转速。
- *          与 Python 侧 VfdDevice.rpm_of 同一口径（50Hz → 1440rpm）。
+ * @details 变频器本体没有转速寄存器时（M512 只有频率），转速只能由频率按
+ *          额定点比例换算——滑差随负载变化，故这是**估算**，界面上必须标明
+ *          "换算值"，不能当实测转速。与 Python 侧 VfdDevice.rpm_of 同一口径。
  *          [谁优先] 设备**真带**转速寄存器时（如 ATV61 的 RFRD）以寄存器
  *          为准，本函数不覆盖——寄存器值是实测，比换算可信。
  * @param dev 设备实例。
@@ -1447,12 +1615,18 @@ void XVfdDevice_decodePoint_base(XVfdDevice* dev, const XVfdPointSpec* spec, int
 {
     XVfdStatus* st;
     double eng;
+    XIoPoint* point;
     if (!dev || !spec) return;
     st = &dev->m_status;
-    /* [2026-11-02 标度归属] 语义点在通道层不标度（点标度恒为 1/1），故这里
-     * 拿到的就是原生量，标度换算在本层用 double 做（保留小数，如 69/10=6.9）。
-     * 通道层的 XIoPoint_toEngineering 返回 int32_t，做不了小数标度。 */
-    eng = XVfdDevice_rawToEngineering(raw, spec->m_div);
+    /* [第 4 代标度归属] raw 是点的**工程值**（整数视图）——标度换算已由
+     * 声明表的数据描述在 XIoCodec 一处完成，本层不再做「原生值 ÷ div」。
+     * 小数字段的 double 精度直接从点取（XIoPoint_valueIsNumeric +
+     * XVariant_toDouble）；点不可得或无值时回落整数视图，保证品牌显式调用
+     * 本入口（传自造值）仍可用。 */
+    eng = (double)raw;
+    point = xvfdRoleValid((int)spec->m_role) ? dev->m_slots[spec->m_role].m_point : NULL;
+    if (point && XIoPoint_valueIsNumeric(point))
+        eng = XVariant_toDouble(XIoPoint_value_const(point));
     switch (spec->m_role) {    case XVfdRole_StatusWord:
         st->m_rawStateWord = (uint16_t)raw;
         st->m_validMask |= XVfdField_RawStateWord;

@@ -1,16 +1,19 @@
 ﻿/**
  * @file       xfdv_atv61_test.c
  * @brief      ATV61 变频器 XVfd 通道化设备层闭环测试（端到端）。
- * @details    [2026-11-01 通道化重构] 拓扑改为：
- *               Python 模拟从站（mbtest_atv61_slave.py，虚拟串口 pty）
- *               → XModbusRtuSerialClient（总线主站）
+ * @details    [2026-12-06 XIoData 第 4 代] 拓扑改为：
+ *               进程内 TCP 模拟从站（xvfd_slave_emu.h，按品牌声明表镜像）
+ *               → XModbusTcpClient（总线主站）
  *               → XModbusHub（聚合轮询/写队列，虚拟地址空间）
- *               → XModbusPoint（数据源点）
- *               → XIoChannelGroup（通道组）
+ *               → XModbusLink（一台从站一条链路：登记块映射、拼块字节上报）
+ *               → XIoDataGroup（通道组：解码、质量、块调度）
  *               → XVfdAtv61（设备层：语义槽 + CiA402 状态机）
- *             **设备层零 XModbus 依赖**：本文件负责装配，VFD 只见通道点。
+ *             **设备层零 XModbus 依赖**：本文件负责装配（xvfd_harness 五步），
+ *             VFD 只见通道点。地址知识全部在品牌声明表
+ *             （XVfdAtv61_ioTable() 的 XModbusBlockAddr）里，脚手架与测试
+ *             不再手工编映射/轮询——XModbusLink 在登记块与设调度时自动完成。
  *             用例：
- *               ①串口上线（38400/8E1，pty 从端）→ Connected；
+ *               ①串口上线（进程内 TCP 从站，38400/8E1 参数语义同串口）→ Connected；
  *               ②轮询状态：Hub 段轮询 → ETA/电流/转矩/热状态快照回填；
  *               ③调速：写 50.0 Hz → 回读输出频率 50.0 Hz（0.1 Hz 定点）；
  *               ④启动：CiA402 状态机推进 → ETA bit2 置位（运行中）；
@@ -45,6 +48,7 @@
 static int g_fail = 0;
 static const char* g_case = "";
 static uint64_t g_bootMs = 0;
+static int g_devId = 0;                 /* 调试：本站 Hub 设备句柄 */
 
 #define CHECK(cond, msg) do { \
     if (cond) { printf("  [OK] %s\n", msg); fflush(stdout); } \
@@ -82,10 +86,14 @@ static bool waitStatus(StatusCond cond, int timeoutMs)
             XIoPoint* pt = XVfdDevice_point(g_devbase, XVfdRole_StatusWord);
             uint16_t hv = 0;
             uint16_t va1 = 0;
+            uint16_t cnt1 = 0;
             int ar1 = 0;
-            /* [2026-11-02] 点不再持有链路地址：改由链路反查。 */
-            if (pt && g_link && XModbusLink_queryBinding(g_link, XIoPoint_role(pt), &ar1, &va1))
-                (void)XModbusHub_value(g_hub, XModbusLink_hubAreaType(ar1), va1, &hv);
+            /* [2026-12-06 第 4 代] 点不再持有链路地址：块 id → 链路反查虚拟
+             * 区间，虚拟寄存器地址 = 区间起点 + 块内偏移÷2（寄存器每格 2 字节）。 */
+            if (pt && g_link &&
+                XModbusLink_queryBlock(g_link, XIoPoint_blockId(pt), &ar1, &va1, &cnt1))
+                (void)XModbusHub_value(g_hub, (XModbusRegisterType)ar1,
+                                       (uint16_t)(va1 + XIoPoint_offset(pt) / 2u), &hv);
             printf("[dbg-ws] hubETA=0x%04X devRaw=0x%04X running=%d emuState=%d emuCmd=0x%04X\n",
                    (unsigned)hv, (unsigned)XVfdDevice_status_const(g_devbase)->m_rawStateWord,
                    (int)XVfdDevice_status_const(g_devbase)->m_running,
@@ -143,27 +151,24 @@ static void pump(int ms)
             dbgAt = XDateTime_currentMSecsSinceEpoch();
             XIoPoint* pt = g_devbase ? XVfdDevice_point(g_devbase, XVfdRole_StatusWord) : NULL;
             uint16_t va = 0;
-            {
-                int ar2 = 0;
-                if (pt && g_link)
-                    (void)XModbusLink_queryBinding(g_link, XIoPoint_role(pt), &ar2, &va);
-            }
+            uint16_t cnt2 = 0;
+            int ar2 = 0;
+            if (pt && g_link)
+                (void)XModbusLink_queryBlock(g_link, XIoPoint_blockId(pt), &ar2, &va, &cnt2);
             uint16_t hv = 0;
-            bool ok = (g_hub && pt) ? XModbusHub_value(g_hub, XModbusHoldingRegisters, va, &hv) : false;
-            uint16_t hvRemote = 0;
-            bool okRemote = (g_hub && pt) ? XModbusHub_value(g_hub, XModbusHoldingRegisters,
-                                                             (uint16_t)(va + 3201), &hvRemote) : false;
-            (void)okRemote;
-            printf("[dbg] tick LCR=%u ETA=0x%04X | hub va=%u ok=%d val=%u ptValid=%d online=%d polling=%d groups=%d devState=%d netR=%d netW=%d %s remote(ok=%d val=%u)\n",
+            bool ok = (g_hub && pt)
+                ? XModbusHub_value(g_hub, (XModbusRegisterType)ar2,
+                                   (uint16_t)(va + XIoPoint_offset(pt) / 2u), &hv)
+                : false;
+            printf("[dbg] tick LCR=%u ETA=0x%04X | hub va=%u ok=%d val=%u ptHasValue=%d online=%d polling=%d groups=%d devState=%d netR=%d netW=%d %s\n",
                    xvfdEmuGet(&g_emu, 3204), xvfdEmuGet(&g_emu, 3201),
                    (unsigned)va, (int)ok, (unsigned)hv,
-                   pt ? (int)XIoPoint_isValid(pt) : -1,
+                   pt ? (int)XIoPoint_hasValue(pt) : -1,
                    g_hub ? (int)XModbusHub_isOnline(g_hub) : -1,
                    g_hub ? (int)XModbusHub_isPolling(g_hub) : -1,
-                   g_hub ? (int)XModbusHub_readGroupCount(g_hub, 1) : -1,
-                   g_hub ? (int)XModbusHub_deviceState(g_hub, 1) : -1,
-                   g_netReads, g_netWrites, g_devErr,
-                   (int)okRemote, (unsigned)hvRemote);
+                   g_hub ? (int)XModbusHub_readGroupCount(g_hub, g_devId) : -1,
+                   g_hub ? (int)XModbusHub_deviceState(g_hub, g_devId) : -1,
+                   g_netReads, g_netWrites, g_devErr);
             fflush(stdout);
         }
         XCoreApplication_processEvents(XEventLoop_AllEvents);
@@ -241,8 +246,16 @@ static void onNetWrite(XObject* sender, XVarList* args)
 static int gvc = 0;
 static void onHubValueChanged(XObject* sender, XVarList* args)
 {
+    int type;
+    int vStart;
+    int count;
     if (!args) return;
-    XVarList_args_3(args, int, type, int, vStart, int, count);
+    /* 手动解包（不用 XVarList_args_N：它展开成「const int const」双限定符，
+     * MSVC C 模式报 C4114——XModbusLink.c 同款纪律）。 */
+    XVarList_start(args);
+    type = XVarList_arg(args, int);
+    vStart = XVarList_arg(args, int);
+    count = XVarList_arg(args, int);
     (void)sender;
     if (gvc < 14) {
         uint16_t v0 = 0, v1 = 0;
@@ -320,10 +333,9 @@ int XVfdAtv61Test_runEx(const char* ptyOverride)
     CHECK(XModbusDevice_connectDevice(mdev), "connectDevice 返回 true");
     CHECK(waitUntil(predConnected, mdev, 3000), "设备进入 ConnectedState");
 
-    /* ---------- 装配：Hub 注入 + 通道组 + 点 + 设备绑定 ---------- */
+    /* ---------- 装配：Hub 注入 + 链路 + 声明表 + 设备挂接（一次装完） ---------- */
     g_case = "assemble";
-    CHECK(xvfdHarnessInit(&harness), "脚手架初始化（Hub/映射/通道组）");
-    xvfdHarnessSetIdentity(&harness);   /* 单站：虚拟地址=品牌地址 */
+    CHECK(xvfdHarnessInit(&harness), "脚手架初始化（Hub/通道组）");
     devId = xvfdHarnessAddStation(&harness, (XModbusClient*)client, 1, "atv61");
     CHECK(devId > 0, "从站注入 Hub（unit=1）");
 
@@ -331,12 +343,14 @@ int XVfdAtv61Test_runEx(const char* ptyOverride)
     CHECK(drive != NULL, "XVfdAtv61 创建");
     if (!drive) goto cleanup;
     base = (XVfdDevice*)drive;
-    CHECK(XVfdDevice_attach(base, xvfdHarnessStationGroup(&harness, devId, 1)),
-          "设备挂接通道组");
     specs = XVfdAtv61_pointSpecs(&specCount);
-    CHECK(xvfdHarnessMount(&harness, base, devId, 1, specs, specCount,
-                           XVfdAtv61_modbusBinding()),
-          "按品牌点表建点并绑定全部语义槽");
+    /* [2026-12-06 第 4 代] mount = XIoAssembly_mount（块+点+调度）+ 全部语义
+     * 槽绑定 + 挂接通道组（取代旧 attach + 逐点 bindPoint）。参数点已全部
+     * 预声明在品牌表里，不再惰性挂载。 */
+    CHECK(xvfdHarnessMount(&harness, base, devId, 1,
+                           XVfdAtv61_ioTable(), XVfdAtv61_unitProtocol()),
+          "按品牌声明表建点并绑定全部语义槽");
+    CHECK(XVfdDevice_isAttached(base), "设备挂接通道组（mount 内部完成）");
     CHECK(XVfdDevice_boundCount(base) == specCount, "语义槽绑定数 = 点表条目数");
     CHECK(XVfdDevice_hasCapability(base, XVfdCap_Reverse), "能力位图：反转");
     CHECK(!XVfdDevice_hasCapability(base, XVfdCap_Jog), "能力位图：无点动（ATV61 无通讯点动）");
@@ -347,9 +361,12 @@ int XVfdAtv61Test_runEx(const char* ptyOverride)
     XObject_connect_2((XObject*)drive, XSignal(XVfdDevice_commandCompleted_signal), onCommandCompleted);
     XObject_connect_2((XObject*)drive, XSignal(XVfdDevice_errorOccurred_signal), onErrorOccurred);
 
-    xvfdHarnessStart(&harness, 100);
+    /* 启动采集：起链路服务（Hub 映射/轮询节拍由 XModbusLink 自动接通）+
+     * 各组陈旧巡检；映射/轮询参数不再由脚手架配置。 */
+    xvfdHarnessStart(&harness);
     g_hub = harness.m_hub;
     g_link = harness.m_stations[0].m_link;   /* [2026-11-02 多站] 本站链路 */
+    g_devId = devId;
     g_devbase = base;
     XObject_connect_2((XObject*)g_emu.m_server,
                       XSignal(XModbusServer_dataRead_signal), onNetRead);
@@ -419,7 +436,6 @@ int XVfdAtv61Test_runEx(const char* ptyOverride)
     /* ---------- ⑥ 报警 ---------- */
     g_case = "fault";
     {
-        char path[256];
         xvfdEmuAtv61InjectFault(&g_emu, 9);   /* OCF 过流 */
     }
     CHECK(waitStatus(condFault, 8000), "轮询读到故障态");
@@ -479,7 +495,11 @@ cleanup:
      * 访问 XVfdDevice_point(g_devbase)，悬垂即 use-after-free
      * （2026-11-02 ASan 实锅）。 */
     g_devbase = NULL;
-    if (harness.m_group || harness.m_hub) xvfdHarnessDestroy(&harness);
+    if (harness.m_stationCount > 0 || harness.m_hub) xvfdHarnessDestroy(&harness);
+    /* 调试视图指针与被拆对象同刻失效：末尾 pump(50) 的诊断打印不再摸悬垂指针。 */
+    g_hub = NULL;
+    g_link = NULL;
+    g_devId = 0;
     if (mdev) XModbusDevice_disconnectDevice(mdev);
     if (client) XClassDelete((XClass*)client);
     xvfdSlaveEmuDestroy(&g_emu);

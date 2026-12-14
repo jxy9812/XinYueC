@@ -7,7 +7,7 @@
  *             <数据目录>/hsf_users.json 账户库），命令分发按角色门禁
  *             （控制类命令仅 XLinkAuthRole_Admin），周期推送变频器与
  *             模拟量遥测（BSON，见 XhsfLinkProto.h 消息面）。底层 IO
- *             由 HsfServerIo 提供（XIoChannelGroup + XModbusHub）。
+ *             由 HsfServerIo 提供（XIoDataGroup + XModbusHub）。
  *             单线程事件循环口径：start/stop 须在 XCoreApplication
  *             事件循环内调用。
  */

@@ -233,17 +233,22 @@
 #include "XObject.h"
 #include "XVector.h"
 #include "XGeometry.h"
-/* §E(d)：app 层设备站（服务端 485 侧的温湿度站） */
+/* §E(d)：app 层设备站（服务端 485 侧的温湿度站）。第 4 代装配编排归
+ * XModbusLink（站的 m_link），框架侧查站块虚拟落点走 XModbusLink_queryBlock。 */
 #include "HsfServerBus.h"
 #include "HsfServerIoTempHum.h"
+#include "XModbusLink.h"
 /* §K：ttyS4 路 B 三设备（浊度仪 ×2 + 流量计）——设备层字序旋钮 + 站模块 +
  * 虚拟模型走同一条真实解码路径（含 2026-11-09 实测的 CDAB/DCBA 双口径）。 */
 #if XINDUSTRY_ON && XTURBIDITY_ON
 #include "XTurbidityMeter.h"
 #include "XFlowMeter.h"
-#include "XIoChannelGroup.h"
+#include "XIoDataGroup.h"
 #include "XIoPoint.h"
-#include "XIoAnalogPoint.h"
+/* [XIoData 第 4 代] 旧的定点标度模拟量点已删除：32 位量的字节排布收进
+ * 声明表的数据描述，测试喂帧改走 XMemoryLink（进程内假链路）+ XIoTable。 */
+#include "XIoTable.h"
+#include "XMemoryLink.h"
 #include "HsfServerConfig.h"    /* §K2：站号/字序/寄存器数宏（K2 配置锁）。 */
 #include "HsfServerIoTurbidity.h"
 #include "HsfServerIoFlowMeter.h"
@@ -1998,6 +2003,9 @@ done:
  *          两者的换算关系由 app 层的 HsfServerIoTempHum_decodeTemp/
  *          decodeHum 定义 ⇒ 这里验"框架读到的字"经该换算后**正好等于**
  *          app 层读到的值（层间口径漂移即红）。
+ *          [XIoData 第 4 代] 站的映射段/虚拟地址由 XModbusLink 在登记块
+ *          时自动分配（旧的 createMapping/start 编排已删除）：框架侧要拿
+ *          「同一寄存器」须用 XModbusLink_queryBlock 查出站块的实际落点。
  */
 static void testE4_frameworkVsAppLineConsistency(void)
 {
@@ -2006,9 +2014,11 @@ static void testE4_frameworkVsAppLineConsistency(void)
     HsfServerIoTempHum station;
     struct XVirtualModelTempHum* model = NULL;
     XModbusVirtualClient* client = NULL;
-    XModbusMapping* map = NULL;
-    const uint16_t vbase = 0x0100;
+    const uint16_t vbase = 0x0100;   /* 兼容签名参数；实际落点经 queryBlock 查。 */
     const int unitId = 4;
+    int blockArea = -1;
+    uint16_t blockAddr = 0;
+    uint16_t blockCount = 0;
     uint16_t rawT = 0;
     uint16_t rawH = 0;
     int32_t t10 = 0;
@@ -2039,31 +2049,42 @@ static void testE4_frameworkVsAppLineConsistency(void)
           HsfServerBus_openWithClient(&bus, "回归总线",
                                       (XModbusClient*)client, 500, 1));
     client = NULL;   /* 所有权已移交 Hub */
-    map = HsfServerBus_createMapping(&bus);
-    CHECK("E4 映射表建成", map != NULL);
-    if (!map) goto e4_done;
-    CHECK("E4 温湿度站装配成功",
-          HsfServerIoTempHum_mount(&station, &bus, map, unitId, vbase, 3000));
-    CHECK("E4 总线启动（映射提交 + 轮询拉起）",
-          HsfServerBus_start(&bus, map, 30));
-    map = NULL;      /* 所有权已移交 Hub */
+    /* 生产装配路径（第 4 代）：open 之后先启用注入链路看门狗（编排层
+     * 同款），映射/轮询编排归各站的链路 —— mount 即完成装配并拉起采集。 */
+    CHECK("E4 注入链路看门狗已启用",
+          HsfServerBus_armWatchdog(&bus, 30,
+                                   (uint64_t)XDateTime_currentMSecsSinceEpoch()));
+    CHECK("E4 温湿度站装配成功（装配即启动采集）",
+          HsfServerIoTempHum_mount(&station, &bus, NULL, unitId, vbase, 3000));
+    /* 查站块被链路分到的虚拟落点（第 4 代里地址知识只在链路登记处）。 */
+    CHECK("E4 站块虚拟落点查询成功（XModbusLink_queryBlock）",
+          station.m_link &&
+          XModbusLink_queryBlock(station.m_link, 0, &blockArea, &blockAddr,
+                                 &blockCount) && blockCount >= 2);
+    CHECK("E4 站块落在输入寄存器区（温湿度是 FC04 采集）",
+          blockArea == (int)XModbusInputRegisters, "area=%d", blockArea);
+    CHECK("E4 总线轮询已随装配拉起",
+          XModbusHub_isPolling(HsfServerBus_hub(&bus)));
 
-    /* 等首帧回填。 */
+    /* 等首帧回填（框架侧按查得的虚拟地址读原始字）。 */
     for (waited = 0; waited < 2000; waited += 20) {
         uint16_t probe = 0;
-        if (XModbusHub_value(HsfServerBus_hub(&bus), XModbusInputRegisters,
-                             vbase, &probe) && probe == 10250) {
+        if (XModbusHub_value(HsfServerBus_hub(&bus),
+                             (XModbusRegisterType)blockArea,
+                             blockAddr, &probe) && probe == 10250) {
             break;
         }
         spinMs(20);
     }
     CHECK("E4 框架层已回填温度原始字（10250）",
-          XModbusHub_value(HsfServerBus_hub(&bus), XModbusInputRegisters,
-                           vbase, &rawT) && rawT == 10250,
+          XModbusHub_value(HsfServerBus_hub(&bus),
+                           (XModbusRegisterType)blockArea,
+                           blockAddr, &rawT) && rawT == 10250,
           "raw=%u", (unsigned)rawT);
     CHECK("E4 框架层已回填湿度原始字（648）",
-          XModbusHub_value(HsfServerBus_hub(&bus), XModbusInputRegisters,
-                           (uint16_t)(vbase + 1), &rawH) && rawH == 648,
+          XModbusHub_value(HsfServerBus_hub(&bus),
+                           (XModbusRegisterType)blockArea,
+                           (uint16_t)(blockAddr + 1), &rawH) && rawH == 648,
           "raw=%u", (unsigned)rawH);
 
     /* app 层：设备站读到的工程值。 */
@@ -2088,12 +2109,13 @@ static void testE4_frameworkVsAppLineConsistency(void)
     /* 同一时刻同一寄存器：框架读到的字与 app 解码用的是同一个虚拟地址。 */
     CHECK("E4 分线一致：app 有效性与框架新鲜度同步",
           XModbusHub_pointValid(HsfServerBus_hub(&bus),
-                                XModbusInputRegisters, vbase, 3000) == tv);
+                                (XModbusRegisterType)blockArea,
+                                blockAddr, 3000) == tv);
 
 e4_done:
-    if (map) XClassDelete((XClass*)map);
     /* 站是**栈上**对象：必须显式 deinit，否则 XObject 自身的资源（信号槽
-     * 管理器等）不释放（deinit 内部会再调一次 unmount，幂等）。 */
+     * 管理器等）不释放（deinit 内部会再调一次 unmount，幂等）。站持有
+     * 链路（订阅 Hub 信号），必须先于 HsfServerBus_stop 释放。 */
     XClassDeinit((XClass*)&station);
     HsfServerBus_stop(&bus);
     if (client) XClassDelete((XClass*)client);
@@ -3499,124 +3521,291 @@ static double kBitsToFloat(uint32_t bits)
 }
 
 /**
- * @brief 建一个恒等标度（1/1/0、无符号、保持寄存器）的原始字通道组。
- * @param outGroup 输出通道组（调用方 XClassDelete）。
- * @param pointCount 点数（role 0..pointCount-1）。
- * @return 全部点登记成功返回 true。
- * @note 与 HsfServerIoTurbidity 的 turbMakePoint 同款约束：这些字是 32 位量
- *       的原始位模式，任何非恒等标度都会破坏 IEEE754。
+ * @brief K1 夹具：通道组 + 内存链路 + 声明表 + 浊度仪（XIoData 第 4 代）。
+ * @details 旧的「恒等标度原始字通道组」（逐点建模拟量点 + 逐 role 喂原始字）
+ *          已随第 3 代删除。第 4 代等价做法：设备自己的声明表
+ *          （ioTableStation1/3）整表装配到「通道组 + XMemoryLink」上，
+ *          测试把**实测帧字节**整块推给链路（等价设备上报一帧），经
+ *          blockUpdated 信号走真实解码路径。这些字是 32 位量的原始位模式，
+ *          字节排布（字序）由声明表的数据描述负责——任何非恒等解释都会
+ *          破坏 IEEE754，由 K1 的实测帧断言钉住。
  */
-static bool kMakeRawGroup(XIoChannelGroup** outGroup, int pointCount)
-{
-    XIoChannelGroup* group;
-    int i;
+typedef struct K1Fixture {
+    XIoDataGroup* group;    /**< 通道组（自有）。 */
+    XMemoryLink* link;         /**< 进程内内存链路（自有）。 */
+    XTurbidityMeter* dev;      /**< 被测浊度仪（自有）。 */
+} K1Fixture;
 
-    *outGroup = NULL;
-    group = XIoChannelGroup_create();
-    if (!group) return false;
-    for (i = 0; i < pointCount; ++i) {
-        XIoAnalogPoint* apt =
-            XIoAnalogPoint_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
-        XIoPoint* pt;
-        bool ok;
-        if (!apt) break;
-        pt = &apt->m_base;
-        ok = XIoPoint_setRole(pt, (uint16_t)i);
-        XIoPoint_setType(pt, XIoPoint_AnalogInput);
-        XIoPoint_setTag(pt, "K-TURB");
-        XIoPoint_setUseHolding(pt, true);      /* 保持寄存器（FC03）。 */
-        XIoPoint_setSigned(pt, false);         /* 原始位模式按无符号处理。 */
-        XIoAnalogPoint_setScale(apt, 1, 1, 0, 0);  /* 恒等标度：不碰位模式。 */
-        if (ok) ok = XIoChannelGroup_addPoint(group, pt, true);
-        if (!ok) {
-            XClassDelete((XClass*)apt);
-            break;
-        }
-    }
-    if (i < pointCount) {
-        XClassDelete((XClass*)group);
-        return false;
-    }
-    *outGroup = group;
-    return true;
+/**
+ * @brief 按声明表建夹具（装配 → 挂设备 → 启动采集）。
+ * @param fx 目标夹具（调用方提供存储）。
+ * @param table 声明表（站 1 表 / 站 3 表 / 测试本地 DCBA 双胞胎表）。
+ * @return 全部成功返回 true。
+ */
+static bool k1FxMake(K1Fixture* fx, const XIoTable* table)
+{
+    if (!fx || !table) return false;
+    fx->group = NULL;
+    fx->link = NULL;
+    fx->dev = NULL;
+    fx->link = XMemoryLink_create();
+    fx->group = XIoDataGroup_create();
+    fx->dev = XTurbidityMeter_create();
+    if (!fx->link || !fx->group || !fx->dev) return false;
+    if (!XIoAssembly_mount(fx->group, (XIoLink*)fx->link, table)) return false;
+    if (!XTurbidityMeter_attach(fx->dev, fx->group)) return false;
+    return XIoDataGroup_start(fx->group);
 }
 
 /**
- * @brief K1：实测原始帧的逐字节断言（字序旋钮的三种口径 + 温度同刻）。
+ * @brief 拆夹具（设备解挂 → 组停 + 解挂链路 → 释放；链路是借用关系）。
+ */
+static void k1FxFree(K1Fixture* fx)
+{
+    if (!fx) return;
+    if (fx->dev) {
+        XTurbidityMeter_detach(fx->dev);
+        XClassDelete((XClass*)fx->dev);
+        fx->dev = NULL;
+    }
+    if (fx->group) {
+        XIoDataGroup_stop(fx->group);
+        XIoDataGroup_setLink(fx->group, NULL);
+        XClassDelete((XClass*)fx->group);
+        fx->group = NULL;
+    }
+    if (fx->link) {
+        XClassDelete((XClass*)fx->link);
+        fx->link = NULL;
+    }
+}
+
+/**
+ * @brief 换表重装（第 4 代「换字节序口径」的唯一途径）。
+ * @details 解挂设备 → 停组 → 拆表 → 装新表 → 重挂设备 → 重启组。
+ *          装配要求组处于未启动状态，故先停再拆。
+ */
+static bool k1SwapTable(K1Fixture* fx, const XIoTable* table)
+{
+    if (!fx || !fx->group || !fx->dev || !table) return false;
+    (void)XTurbidityMeter_detach(fx->dev);
+    XIoDataGroup_stop(fx->group);
+    XIoAssembly_unmount(fx->group);
+    if (!XIoAssembly_mount(fx->group, (XIoLink*)fx->link, table)) return false;
+    if (!XTurbidityMeter_attach(fx->dev, fx->group)) return false;
+    return XIoDataGroup_start(fx->group);
+}
+
+/**
+ * @brief 让设备上报一帧（等价第 3 代逐 role 喂原始字的「实测帧进设备层」）。
+ * @return 链路受理返回 true（帧字节须等于块声明字节数）。
+ */
+static bool k1PushFrame(K1Fixture* fx, const uint8_t* frame, uint32_t len)
+{
+    if (!fx || !fx->link) return false;
+    return XMemoryLink_pushBlock(fx->link, 0, frame, len);
+}
+
+/**
+ * @brief 循环泵事件直到浊度值有效或超时（完成永远晚于受理，须泵事件）。
+ * @return 有效返回 true 并写 outNtu。
+ */
+static bool k1WaitValue(const XTurbidityMeter* dev, double* outNtu)
+{
+    int waited;
+    for (waited = 0; waited < 2000; waited += 5) {
+        if (XTurbidityMeter_value(dev, outNtu)) return true;
+        spinMs(5);
+    }
+    return XTurbidityMeter_value(dev, outNtu);
+}
+
+/* [第 4 代时序口] detach 不清设备缓存 ⇒ 换表重装后 k1WaitValue 会在第一拍
+ * 就拿到**换装前的旧值**（它不是新帧解码结果）。换表断言必须"等值变成
+ * 目标"：旧值 != 新解出的值 才算解码真的换了口径。超时 2s 由断言兜住。 */
+static bool k1WaitValueDiffers(const XTurbidityMeter* dev, double oldValue,
+                               double* outNtu)
+{
+    int waited;
+    for (waited = 0; waited < 2000; waited += 5) {
+        if (XTurbidityMeter_value(dev, outNtu) && *outNtu != oldValue) return true;
+        spinMs(5);
+    }
+    return false;
+}
+
+static bool k1WaitValueEquals(const XTurbidityMeter* dev, double expected,
+                              double* outNtu)
+{
+    int waited;
+    for (waited = 0; waited < 2000; waited += 5) {
+        if (XTurbidityMeter_value(dev, outNtu) && *outNtu == expected) return true;
+        spinMs(5);
+    }
+    return false;
+}
+
+/*
+ * [测试本地「DCBA 双胞胎表」] 与站 1 表同块几何（块 0、4 字节、role 0 偏移
+ * 0），只换字节序口径（CDAB → DCBA）。第 4 代把字序收进声明表 ⇒ 钉「字序
+ * 口径影响解码、同一帧换表重装解码随之改变」不必依赖站 3 的 8 字节表——
+ * 帧字节可以逐字节不变。周期/陈旧基线取设备两站表的缺省口径（500/5000）。
+ */
+static const XTurbidityMeterBlockAddr k1DcbaAddr = {
+    XTURBIDITY_METER_AREA_DATA, 0x0000u, 2u
+};
+static const XIoBlockSpec k1DcbaBlocks[] = {
+    { 0, "k1-dcba-twin", 4, 500, 5000, &k1DcbaAddr }
+};
+static const XIoPointSpec k1DcbaPoints[] = {
+    { 0, 0, 0, XIoAccess_Read,
+      XIO_DESC_ORDER(XIoFormat_F32, XIoByteOrder_DCBA), "ntu" }
+};
+static const XIoTable k1DcbaTable = {
+    "K1-DCBA-twin", k1DcbaBlocks, 1, k1DcbaPoints, 1
+};
+
+/**
+ * @brief K1：实测原始帧的逐字节断言（声明表字序口径 + 温度同刻）。
+ * @details [XIoData 第 4 代] 字序口径收进声明表的数据描述；运行期字序旋钮
+ *          降级为口径记录（换口径=换表重装）。断言意图逐条保留：
+ *          实测帧解出实测值（站 1 CDAB / 站 3 DCBA）、同一帧换字序口径解码
+ *          随之改变且换回即恢复（改走「换表重装」）、非法字序仍被拒。
  */
 static void testK1_wordOrderDocumentedFrames(void)
 {
-    XIoChannelGroup* g2 = NULL;    /* 两字组（浊度）。 */
-    XIoChannelGroup* g4 = NULL;    /* 四字组（浊度+温度，站 2 口径）。 */
-    XTurbidityMeter* cdab = NULL;
-    XTurbidityMeter* dcba = NULL;
+    K1Fixture cdabFx;              /* 站 1 表（CDAB，4 字节浊度）。 */
+    K1Fixture dcbaFx;              /* 站 3 表（DCBA，8 字节浊度+温度）。 */
     double ntu = 0.0;
     double temp = 0.0;
     uint32_t bits = 0;
 
-    XPrintf("--- K1 实测帧逐字节（站 1 CDAB / 站 2 DCBA）---\n");
+    XPrintf("--- K1 实测帧逐字节（站 1 CDAB / 站 3 DCBA）---\n");
 
     /* ---- 站 1（WZT-701A，CDAB，缺省口径）：8F 5C 40 12 → 2.29f ----
      * 实测帧 `01 03 04 8F 5C 40 12 A1 38`：低字 0x8F5C 在 0x0000、
      * 高字 0x4012 在 0x0001 → 位模式 0x40128F5C = 2.29f。 */
-    if (kMakeRawGroup(&g2, 2)) cdab = XTurbidityMeter_create();
-    if (cdab && XTurbidityMeter_attach(cdab, g2)) {
-        XIoChannelGroup_feedRole(g2, 0, (int32_t)0x8F5C);
-        XIoChannelGroup_feedRole(g2, 1, (int32_t)0x4012);
+    memset(&cdabFx, 0, sizeof(cdabFx));
+    CHECK("K1 CDAB 夹具建成（组+内存链路+站1表+设备）",
+          k1FxMake(&cdabFx, XTurbidityMeter_ioTableStation1()));
+    /* [点链回归锁 2026-12-11] 组按块维护点链（块数据到达时只走链，不再扫
+     * 全点表）。链断/漏挂的后果是"块有数据但某个点永远不解码"——功能断言
+     * 很难发现。这里遍历全部块的点链，校验：① 每个点确实挂在它声明的
+     * 块链上；② 链上点数 == 已登记点数（无孤立点、无重复挂链）。 */
+    if (cdabFx.group) {
+        int total = 0;
+        int bi;
+        bool okChain = true;
+        for (bi = 0; bi < (int)XIO_BLOCK_CAP; ++bi) {
+            uint16_t role =
+                XIoDataGroup_firstPointOfBlock(cdabFx.group, (uint16_t)bi);
+            while (role != XIO_POINT_NONE) {
+                const XIoPoint* pt = XIoDataGroup_pointAt(cdabFx.group, role);
+                if (!pt || XIoPoint_blockId(pt) != (uint16_t)bi) {
+                    okChain = false;
+                    break;
+                }
+                ++total;
+                role = XIoPoint_nextInBlock(pt);
+            }
+        }
+        CHECK("K1 站1 块点链覆盖全部已登记点（无孤立点/无断链）",
+              okChain && total == XIoDataGroup_pointCount(cdabFx.group),
+              "chain=%d points=%d", total,
+              XIoDataGroup_pointCount(cdabFx.group));
+    }
+    if (cdabFx.dev) {
+        /* Modbus 寄存器每格 2 字节、高字节在前：帧数据段 8F 5C 40 12。 */
+        static const uint8_t kFrame1[4] = { 0x8Fu, 0x5Cu, 0x40u, 0x12u };
         CHECK("K1 站1 实测帧 8F5C/4012（CDAB）= 2.29 NTU",
-              XTurbidityMeter_value(cdab, &ntu) && ntu == kBitsToFloat(0x40128F5Cu),
+              k1PushFrame(&cdabFx, kFrame1, (uint32_t)sizeof(kFrame1)) &&
+              k1WaitValue(cdabFx.dev, &ntu) &&
+              ntu == kBitsToFloat(0x40128F5Cu),
               "ntu=%.7g 期望 %.7g", ntu, kBitsToFloat(0x40128F5Cu));
         CHECK("K1 站1 拼装位模式 = 0x40128F5C（站 1 解码语义未回退）",
-              XTurbidityMeter_rawWords(cdab, &bits) && bits == 0x40128F5Cu,
+              XTurbidityMeter_rawWords(cdabFx.dev, &bits) &&
+              bits == 0x40128F5Cu,
               "bits=0x%08X", (unsigned)bits);
-        /* 字序旋钮真的在起作用：同一帧切 DCBA 不再是 2.29，切回即恢复。 */
-        CHECK("K1 站1 切 DCBA 后同一帧不再是 2.29（字序旋钮有效）",
-              XTurbidityMeter_setWordOrder(cdab, XTurbidityMeterWordOrder_Dcba) &&
-              XTurbidityMeter_value(cdab, &ntu) && ntu != kBitsToFloat(0x40128F5Cu));
-        CHECK("K1 站1 切回 CDAB 恢复 2.29",
-              XTurbidityMeter_setWordOrder(cdab, XTurbidityMeterWordOrder_LowHigh) &&
-              XTurbidityMeter_value(cdab, &ntu) && ntu == kBitsToFloat(0x40128F5Cu));
+        /* [第 4 代] 字序旋钮降级为口径记录：受理合法值、拒绝非法值，
+         * 但不再改变解码结果——换口径的唯一途径是换表重装（下两条）。 */
+        CHECK("K1 字序旋钮只记口径：切 DCBA 受理且解码不变（仍 2.29）",
+              XTurbidityMeter_setWordOrder(cdabFx.dev,
+                                           XTurbidityMeterWordOrder_Dcba) &&
+              XTurbidityMeter_wordOrder(cdabFx.dev) ==
+                  XTurbidityMeterWordOrder_Dcba &&
+              XTurbidityMeter_value(cdabFx.dev, &ntu) &&
+              ntu == kBitsToFloat(0x40128F5Cu));
+        /* 同一帧字节换 DCBA 口径表重装：不再是 2.29（字序口径影响解码）。
+         * 等值"偏离旧值"而非"任意有值"——设备缓存在 detach 后不清零。 */
+        CHECK("K1 同一帧换 DCBA 表重装后不再是 2.29（字序口径有效）",
+              k1SwapTable(&cdabFx, &k1DcbaTable) &&
+              k1PushFrame(&cdabFx, kFrame1, (uint32_t)sizeof(kFrame1)) &&
+              k1WaitValueDiffers(cdabFx.dev, kBitsToFloat(0x40128F5Cu), &ntu),
+              "ntu=%.7g", ntu);
+        /* 换回站 1 表（CDAB）重装：同一帧恢复 2.29（等值变为目标）。 */
+        CHECK("K1 换回站 1 表（CDAB）重装恢复 2.29",
+              k1SwapTable(&cdabFx, XTurbidityMeter_ioTableStation1()) &&
+              k1PushFrame(&cdabFx, kFrame1, (uint32_t)sizeof(kFrame1)) &&
+              k1WaitValueEquals(cdabFx.dev, kBitsToFloat(0x40128F5Cu), &ntu),
+              "ntu=%.7g", ntu);
         CHECK("K1 非法字序被拒绝（枚举外值不受理）",
-              !XTurbidityMeter_setWordOrder(cdab, (XTurbidityMeterWordOrder)7));
-    } else {
-        CHECK("K1 CDAB 夹具建成", false);
+              !XTurbidityMeter_setWordOrder(cdabFx.dev,
+                                            (XTurbidityMeterWordOrder)7));
     }
+    k1FxFree(&cdabFx);
 
-    /* ---- 站 2（ZHEYI-5100ZDY，DCBA 整字节反序=小端）----
-     * 实测帧 `02 03 04 4F DD 37 3D 98 3C`：w0=0x4FDD、w1=0x373D →
+    /* ---- 站 3（ZHEYI-5100ZDY，DCBA 整字节反序=小端）----
+     * 实测帧 `02 03 04 4F DD 37 3D 98 3C`：数据段 4F DD 37 3D →
      * 位模式 0x3D37DD4F ≈ 0.04489f（按旧 CDAB 口径解出 1.1e-5 假数）。 */
-    if (kMakeRawGroup(&g4, 4)) dcba = XTurbidityMeter_create();
-    if (dcba && XTurbidityMeter_setWordOrder(dcba, XTurbidityMeterWordOrder_Dcba) &&
-        XTurbidityMeter_attach(dcba, g4)) {
-        /* 浊度帧（×2 口径的 4 字节）：4F DD 37 3D → 0.04489f。 */
-        XIoChannelGroup_feedRole(g4, 0, (int32_t)0x4FDD);
-        XIoChannelGroup_feedRole(g4, 1, (int32_t)0x373D);
+    memset(&dcbaFx, 0, sizeof(dcbaFx));
+    CHECK("K1 DCBA 夹具建成（组+内存链路+站3表+设备）",
+          k1FxMake(&dcbaFx, XTurbidityMeter_ioTableStation3()));
+    if (dcbaFx.dev) {
+        /* 站 3 表 8 字节一帧同刻（前 4 字节浊度、后 4 字节水温）。
+         * 温度先以 0x00000000（0.0℃）占位进首帧，随后实测温度字
+         * `00 00 99 41`（19.125℃）到——复刻旧口径「浊度先到、温度字后到，
+         * 重算不得弄脏浊度」；帧字节与实测一致（块级整帧回填天然同刻）。 */
+        static const uint8_t kFrame2a[8] = {
+            0x4Fu, 0xDDu, 0x37u, 0x3Du, 0x00u, 0x00u, 0x00u, 0x00u
+        };
+        static const uint8_t kFrame2b[8] = {
+            0x4Fu, 0xDDu, 0x37u, 0x3Du, 0x00u, 0x00u, 0x99u, 0x41u
+        };
         CHECK("K1 站2 实测帧 4FDD/373D（DCBA）≈ 0.0449 NTU",
-              XTurbidityMeter_value(dcba, &ntu) && ntu == kBitsToFloat(0x3D37DD4Fu),
+              k1PushFrame(&dcbaFx, kFrame2a, (uint32_t)sizeof(kFrame2a)) &&
+              k1WaitValue(dcbaFx.dev, &ntu) &&
+              ntu == kBitsToFloat(0x3D37DD4Fu),
               "ntu=%.7g 期望 %.7g", ntu, kBitsToFloat(0x3D37DD4Fu));
         CHECK("K1 站2 拼装位模式 = 0x3D37DD4F（小端整字节反序）",
-              XTurbidityMeter_rawWords(dcba, &bits) && bits == 0x3D37DD4Fu,
+              XTurbidityMeter_rawWords(dcbaFx.dev, &bits) &&
+              bits == 0x3D37DD4Fu,
               "bits=0x%08X", (unsigned)bits);
-        /* 温度同刻帧（0x0000×4 的后两字，实测 `00 00 99 41` → 19.125℃）。 */
-        XIoChannelGroup_feedRole(g4, 2, (int32_t)0x0000);
-        XIoChannelGroup_feedRole(g4, 3, (int32_t)0x9941);
-        CHECK("K1 站2 温度字 0000/9941（DCBA 同字序）= 19.125 ℃",
-              XTurbidityMeter_temperature(dcba, &temp) &&
-              temp == kBitsToFloat(0x41990000u),
-              "temp=%.7g 期望 %.7g", temp, kBitsToFloat(0x41990000u));
+        /* 温度同刻帧（后 4 字节，实测 `00 00 99 41` → 19.125℃）。
+         * [等待口径] 首帧已给 0.0℃ ⇒ temperature() 本就为 true，不能拿
+         * 「温度有效」当第二帧落地的判据；须循环泵事件直到温度等于实测值
+         * （blockUpdated 晚于 pushBlock 返回，不泵事件收不到）。 */
+        {
+            int got = 0;
+            int waited;
+            CHECK("K1 站2 温度帧推送受理",
+                  k1PushFrame(&dcbaFx, kFrame2b, (uint32_t)sizeof(kFrame2b)));
+            for (waited = 0; waited < 2000 && !got; waited += 5) {
+                spinMs(5);
+                got = XTurbidityMeter_temperature(dcbaFx.dev, &temp) &&
+                      temp == kBitsToFloat(0x41990000u);
+            }
+            CHECK("K1 站2 温度字 0000/9941（DCBA 同字序）= 19.125 ℃", got,
+                  "temp=%.7g 期望 %.7g", temp, kBitsToFloat(0x41990000u));
+        }
         CHECK("K1 站2 浊度在温度字到达后不变（同刻重算不出错）",
-              XTurbidityMeter_value(dcba, &ntu) && ntu == kBitsToFloat(0x3D37DD4Fu));
+              XTurbidityMeter_value(dcbaFx.dev, &ntu) &&
+              ntu == kBitsToFloat(0x3D37DD4Fu));
         CHECK("K1 站2 温度原始位模式 = 0x41990000",
-              XTurbidityMeter_rawTemperature(dcba, &bits) && bits == 0x41990000u,
+              XTurbidityMeter_rawTemperature(dcbaFx.dev, &bits) &&
+              bits == 0x41990000u,
               "bits=0x%08X", (unsigned)bits);
-    } else {
-        CHECK("K1 DCBA 夹具建成", false);
     }
-
-    if (cdab) XClassDelete((XClass*)cdab);
-    if (dcba) XClassDelete((XClass*)dcba);
-    if (g2) XClassDelete((XClass*)g2);
-    if (g4) XClassDelete((XClass*)g4);
+    k1FxFree(&dcbaFx);
     flushDeferred();
 }
 
@@ -3668,7 +3857,6 @@ static bool testK3_simRouteBFidelityOnce(void)
     struct XVirtualModelTurbidity* t2m = NULL;
     struct XVirtualModelFlow* fm = NULL;
     XModbusVirtualClient* client = NULL;
-    XModbusMapping* map = NULL;
     double ntu1 = 0.0;
     double ntu2 = 0.0;
     double temp2 = 0.0;
@@ -3720,27 +3908,34 @@ static bool testK3_simRouteBFidelityOnce(void)
           HsfServerBus_openWithClient(&bus, "K3-485B", (XModbusClient*)client,
                                       500, 1));
     client = NULL;   /* 所有权已移交 Hub。 */
-    map = HsfServerBus_createMapping(&bus);
-    CHECK("K3 映射表建成", map != NULL);
-    if (!map) goto k3_done;
+    /* [XIoData 第 4 代] 生产装配路径：open 之后启用注入链路看门狗（编排层
+     * 同款）；映射段/虚拟地址/轮询编排全部由各站链路在 mount 时自动完成
+     * （旧 createMapping/start 已删除），兼容签名参数传 NULL。 */
+    CHECK("K3 注入链路看门狗已启用",
+          HsfServerBus_armWatchdog(&bus, 20,
+                                   (uint64_t)XDateTime_currentMSecsSinceEpoch()));
     mounted =
-        HsfServerIoTurbidity_mount(&t1, &bus, map, HSF_TURBIDITY1_UNIT_ID, 0,
+        HsfServerIoTurbidity_mount(&t1, &bus, NULL, HSF_TURBIDITY1_UNIT_ID, 0,
                                    (uint16_t)HSF_TURBIDITY_VADDR, 3000,
                                    HSF_TURBIDITY1_REG_COUNT,
                                    HSF_TURBIDITY1_WORD_ORDER,
                                    HSF_TURBIDITY1_TX_QUIET_MS) &&
-        HsfServerIoTurbidity_mount(&t2, &bus, map, HSF_TURBIDITY2_UNIT_ID, 1,
+        HsfServerIoTurbidity_mount(&t2, &bus, NULL, HSF_TURBIDITY2_UNIT_ID, 1,
                                    (uint16_t)HSF_TURBIDITY2_VADDR, 3000,
                                    HSF_TURBIDITY2_REG_COUNT,
                                    HSF_TURBIDITY2_WORD_ORDER,
                                    HSF_TURBIDITY2_TX_QUIET_MS) &&
-        HsfServerIoFlowMeter_mount(&fs, &bus, map, HSF_FLOWMETER_UNIT_ID,
+        HsfServerIoFlowMeter_mount(&fs, &bus, NULL, HSF_FLOWMETER_UNIT_ID,
                                    (uint16_t)HSF_FLOWMETER_VADDR, 3000);
     CHECK("K3 三站装配成功（浊度1 CDAB×2+静默200 / 浊度2 DCBA×4 / 流量计 ABCD×22）",
           mounted);
     if (!mounted) goto k3_done;
-    CHECK("K3 总线启动（映射提交 + 轮询拉起）", HsfServerBus_start(&bus, map, 20));
-    map = NULL;
+    /* 装配即拉起：三站的映射段已由链路登记进总线、轮询总闸已在
+     * （等价旧「映射提交 + 轮询拉起」；第 4 代里这是 mount 的副作用）。 */
+    CHECK("K3 总线轮询已随装配拉起（读组已登记 + 轮询总闸在）",
+          XModbusHub_isPolling(HsfServerBus_hub(&bus)) &&
+          XModbusHub_readGroupCount(HsfServerBus_hub(&bus),
+                                    HsfServerBus_deviceId(&bus)) >= 3);
 
     /* 等三站都出有效值（进程内应答，首拍在几十毫秒内）。 */
     for (waited = 0; waited < 3000; waited += 20) {
@@ -3781,7 +3976,6 @@ k3_done:
     XClassDeinit((XClass*)&t2);
     XClassDeinit((XClass*)&fs);
     HsfServerBus_stop(&bus);
-    if (map) XClassDelete((XClass*)map);
     if (client) XClassDelete((XClass*)client);
     if (t1m) XFree_System(t1m);
     if (t2m) XFree_System(t2m);
@@ -4707,6 +4901,25 @@ static void testN5_collectPollKeysPerDevice(void)
  *          测试树的 INI 跨用例共享，残留键会打翻 N5 的"缺键回落宏"断言
  *          （写回缺省值只等值、不等于"键不存在"）。
  */
+/**
+ * @brief [第 4 代] 统计一个通道组里仍在周期采集（scheduled）的块数。
+ * @details 停采语义已从旧「从站最小发送间隔顶天文数字」（HSF_IO_UNIT_DISABLED_MS
+ *          hack）改为**按块停调度**（XIoDataGroup_setSchedule(enabled=false)
+ *          ⇒ XIoBlock_scheduled=false）。本函数给 N7 的逐设备停采用例提供
+ *          可观测判据。NULL 组返回 -1。
+ */
+static int n7ScheduledBlockCount(const XIoDataGroup* group)
+{
+    int i;
+    int n = 0;
+    if (!group) return -1;
+    for (i = 0; i < (int)XIO_BLOCK_CAP; ++i) {
+        const XIoBlock* b = XIoDataGroup_block(group, (uint16_t)i);
+        if (b && XIoBlock_scheduled(b)) ++n;
+    }
+    return n;
+}
+
 static void testN7_collectApplyRuntime(void)
 {
     /* 改过的 INI 键表（跑前快照+清残留、跑后按快照还原，见下方保护注记）。 */
@@ -4842,12 +5055,13 @@ static void testN7_collectApplyRuntime(void)
               XModbusHub_getUnitLimits(hubB, devB, HSF_FLOWMETER_UNIT_ID,
                                        &lim) &&
               lim.m_minPollIntervalMs == 1900u);
-        CHECK("N7 侧 B 设备节拍不被慢档放大（仍编译期扫描拍）",
-              XModbusHub_pollInterval(hubB, devB) ==
-                  (size_t)HSF_BUS_B_SCAN_MS,
-              "得到=%u 编译期=%d",
-              (unsigned)XModbusHub_pollInterval(hubB, devB),
-              (int)HSF_BUS_B_SCAN_MS);
+        /* [第 4 代口径] 设备节拍 = 本设备上**最快从站的 want**（块周期 ÷
+         * 该站块数）。B 侧三站 1300/1700/1900 ⇒ 设备拍 1300；慢站仍由自己的
+         * 从站约束限速（到期前被跳过），不被慢档放大这一意图保持不变。 */
+        CHECK("N7 侧 B 设备节拍 = 最快从站档 1300（未被 1700/1900 慢档放大）",
+              XModbusHub_pollInterval(hubB, devB) == 1300u,
+              "得到=%u",
+              (unsigned)XModbusHub_pollInterval(hubB, devB));
     } else {
         CHECK("N7 两侧 485 Hub 就绪", false);
     }
@@ -4855,38 +5069,42 @@ static void testN7_collectApplyRuntime(void)
           XModbusHub_pollInterval(HsfServerIo_hub(), 1) == 450u,
           "得到=%u",
           (unsigned)XModbusHub_pollInterval(HsfServerIo_hub(), 1));
-    CHECK("N7 数字量设备节拍 = 550",
+    /* [第 4 代口径] 数字量站 = 2 块（DI/DO）同周期 550 ⇒ want = 550 ÷ 2
+     * = 275（块周期 ÷ 块数；一圈两拍覆盖两块）。不是旧编译期固定拍。 */
+    CHECK("N7 数字量设备节拍 = 275（550 ÷ 2 块，第 4 代折算）",
           HsfServerIo_digitalHub() != NULL &&
-          XModbusHub_pollInterval(HsfServerIo_digitalHub(), 1) == 550u,
+          XModbusHub_pollInterval(HsfServerIo_digitalHub(), 1) == 275u,
           "得到=%u",
           HsfServerIo_digitalHub()
               ? (unsigned)XModbusHub_pollInterval(HsfServerIo_digitalHub(), 1)
               : 0u);
 
-    /* ---- ④ 逐设备停采 ⇒ 约束/节拍立即变，恢复 ⇒ 写回原值 ---- */
+    /* ---- ④ 逐设备停采 ⇒ 块调度立即停，恢复 ⇒ 写回原值 ---- */
     HsfServerSettings_setInt("collect/vfdEnabled", 0);
     CHECK("N7 应用停采（变频器）", HsfServerIo_applyCollectConfig(NULL));
     {
-        XModbusHubUnitLimits lim;
-        XMemset(&lim, 0, sizeof(lim));
-        CHECK("N7 变频器停采 ⇒ 从站约束顶天文数字（hubUnitDue 永不到期）",
-              XModbusHub_getUnitLimits(hubA, devA, HSF_VFD_UNIT_ID, &lim) &&
-              lim.m_minPollIntervalMs >= kDisabledMs,
-              "得到=%u", (unsigned)lim.m_minPollIntervalMs);
+        const XVfdDevice* vfd = HsfServerIo_vfdDevice(HsfSide_A);
+        const int n = n7ScheduledBlockCount(vfd ? XVfdDevice_channelGroup(vfd) : NULL);
+        CHECK("N7 变频器停采 ⇒ 全部块停调度（第 4 代：setSchedule(enabled=false)）",
+              n == 0, "仍调度块数=%d", n);
+
     }
     HsfServerSettings_setInt("collect/vfdEnabled", 1);
     CHECK("N7 恢复变频器采集", HsfServerIo_applyCollectConfig(NULL));
+    {
+        const XVfdDevice* vfd = HsfServerIo_vfdDevice(HsfSide_A);
+        const int n = n7ScheduledBlockCount(vfd ? XVfdDevice_channelGroup(vfd) : NULL);
+        CHECK("N7 变频器恢复采集 ⇒ 块调度回位", n > 0, "调度块数=%d", n);
+    }
 
     HsfServerSettings_setInt("collect/temphumEnabled", 0);
     CHECK("N7 应用停采（温湿度）", HsfServerIo_applyCollectConfig(NULL));
     {
-        XModbusHubUnitLimits lim;
-        XMemset(&lim, 0, sizeof(lim));
-        CHECK("N7 温湿度停采 ⇒ 从站约束顶天文数字",
-              XModbusHub_getUnitLimits(hubA, devA, HSF_TEMPHUM_UNIT_ID,
-                                       &lim) &&
-              lim.m_minPollIntervalMs >= kDisabledMs,
-              "得到=%u", (unsigned)lim.m_minPollIntervalMs);
+        const HsfServerIoTempHum* th = HsfServerIo_tempHum(HsfSide_A);
+        const int n = n7ScheduledBlockCount(th ? th->m_group : NULL);
+        CHECK("N7 温湿度停采 ⇒ 全部块停调度（第 4 代语义）",
+              n == 0, "仍调度块数=%d", n);
+
     }
     HsfServerSettings_setInt("collect/temphumEnabled", 1);
     CHECK("N7 恢复温湿度采集（约束回 1500）",
@@ -4904,29 +5122,30 @@ static void testN7_collectApplyRuntime(void)
     HsfServerSettings_setInt("collect/flowmeterEnabled", 0);
     CHECK("N7 应用停采（流量计）", HsfServerIo_applyCollectConfig(NULL));
     {
-        XModbusHubUnitLimits lim;
-        XMemset(&lim, 0, sizeof(lim));
-        CHECK("N7 流量计停采 ⇒ 从站约束顶天文数字",
-              XModbusHub_getUnitLimits(hubB, devB, HSF_FLOWMETER_UNIT_ID,
-                                       &lim) &&
-              lim.m_minPollIntervalMs >= kDisabledMs,
-              "得到=%u", (unsigned)lim.m_minPollIntervalMs);
+        const HsfServerIoFlowMeter* fm = HsfServerIo_flowMeter(HsfSide_B);
+        const int n = n7ScheduledBlockCount(fm ? fm->m_group : NULL);
+        CHECK("N7 流量计停采 ⇒ 全部块停调度（第 4 代语义）",
+              n == 0, "仍调度块数=%d", n);
+
     }
     HsfServerSettings_setInt("collect/flowmeterEnabled", 1);
     CHECK("N7 恢复流量计采集", HsfServerIo_applyCollectConfig(NULL));
+    {
+        const HsfServerIoFlowMeter* fm = HsfServerIo_flowMeter(HsfSide_B);
+        const int n = n7ScheduledBlockCount(fm ? fm->m_group : NULL);
+        CHECK("N7 流量计恢复采集 ⇒ 块调度回位", n > 0, "调度块数=%d", n);
+    }
 
     HsfServerSettings_setInt("collect/turbidity1Enabled", 0);
     CHECK("N7 应用停采（浊度1）", HsfServerIo_applyCollectConfig(NULL));
     {
-        XModbusHubUnitLimits lim1;
+        const HsfServerIoTurbidity* tb1 = HsfServerIo_turbidity(HsfSide_B, 0);
+        const int n = n7ScheduledBlockCount(tb1 ? tb1->m_group : NULL);
         XModbusHubUnitLimits lim2;
-        XMemset(&lim1, 0, sizeof(lim1));
         XMemset(&lim2, 0, sizeof(lim2));
-        CHECK("N7 浊度1 停采 ⇒ 约束顶天文数字",
-              XModbusHub_getUnitLimits(hubB, devB, HSF_TURBIDITY1_UNIT_ID,
-                                       &lim1) &&
-              lim1.m_minPollIntervalMs >= kDisabledMs,
-              "得到=%u", (unsigned)lim1.m_minPollIntervalMs);
+        CHECK("N7 浊度1 停采 ⇒ 全部块停调度（第 4 代语义）",
+              n == 0, "仍调度块数=%d", n);
+
         CHECK("N7 浊度1 停采期间浊度2 照常 ⇒ 约束仍 1700",
               XModbusHub_getUnitLimits(hubB, devB, HSF_TURBIDITY2_UNIT_ID,
                                        &lim2) &&
@@ -4973,8 +5192,8 @@ static void testN7_collectApplyRuntime(void)
     HsfServerSettings_setInt("collect/digitalEnabled", 1);
     CHECK("N7 恢复数字量采集（节拍回 550）",
           HsfServerIo_applyCollectConfig(NULL));
-    CHECK("N7 数字量恢复后节拍 = 550",
-          XModbusHub_pollInterval(HsfServerIo_digitalHub(), 1) == 550u,
+    CHECK("N7 数字量恢复后节拍 = 275（550 ÷ 2 块）",
+          XModbusHub_pollInterval(HsfServerIo_digitalHub(), 1) == 275u,
           "得到=%u",
           (unsigned)XModbusHub_pollInterval(HsfServerIo_digitalHub(), 1));
 
@@ -5125,19 +5344,40 @@ static void testN8_turbidityColdStartLiveness(void)
     /* ---- ② 活性锁：站 1 / 站 3 都须有界时间内首帧。
      *       pointValid 对「从未回填」恒 false（UINT64_MAX 哨兵）⇒
      *       变 true 即首帧已到。maxAge 给大值（60s）：只区分
-     *       「回填过/从未回填」，不掺新鲜度判定。 */
-    t0 = XDateTime_currentMSecsSinceEpoch();
-    while (XDateTime_currentMSecsSinceEpoch() - t0 < kDeadlineMs) {
-        spinMs(50);
-        if (firstTurb1Ms < 0 &&
-            XModbusHub_pointValid(hubB, XModbusHoldingRegisters,
-                                  (uint16_t)HSF_TURBIDITY_VADDR, 60000u))
-            firstTurb1Ms = XDateTime_currentMSecsSinceEpoch() - t0;
-        if (firstTurb2Ms < 0 &&
-            XModbusHub_pointValid(hubB, XModbusHoldingRegisters,
-                                  (uint16_t)HSF_TURBIDITY2_VADDR, 60000u))
-            firstTurb2Ms = XDateTime_currentMSecsSinceEpoch() - t0;
-        if (firstTurb1Ms >= 0 && firstTurb2Ms >= 0) break;
+     *       「回填过/从未回填」，不掺新鲜度判定。
+     * [第 4 代地址口径] 虚拟地址由 XModbusLink 登记块时**自动分配**
+     * （站 mount 的 vbase 形参已作兼容保留），编译期 HSF_TURBIDITY*_VADDR
+     * 不再是真实落点——照旧用它查 Hub 会查一个不存在的地址，恒 false ⇒
+     * 两条活性断言假红。改经站链路自己的 queryBlock 取真实虚拟起点
+     * （与 §E4 的 blockAddr 取法同源）；断言意图（首帧在有界时间内到达）
+     * 一字未改。 */
+    {
+        int area1 = 0, area2 = 0;
+        uint16_t va1 = 0, va2 = 0;
+        uint16_t cnt1 = 0, cnt2 = 0;
+        bool gotAddr =
+            tb1->m_link && tb2->m_link &&
+            XModbusLink_queryBlock(tb1->m_link, 0, &area1, &va1, &cnt1) &&
+            XModbusLink_queryBlock(tb2->m_link, 0, &area2, &va2, &cnt2);
+        CHECK("N8 两台浊度站的虚拟落点可查（第 4 代由链路分配）", gotAddr,
+              "t1=%u t2=%u", (unsigned)va1, (unsigned)va2);
+        if (!gotAddr) {
+            HsfServerIo_stop();
+            return;
+        }
+        t0 = XDateTime_currentMSecsSinceEpoch();
+        while (XDateTime_currentMSecsSinceEpoch() - t0 < kDeadlineMs) {
+            spinMs(50);
+            if (firstTurb1Ms < 0 &&
+                XModbusHub_pointValid(hubB, (XModbusRegisterType)area1,
+                                      va1, 60000u))
+                firstTurb1Ms = XDateTime_currentMSecsSinceEpoch() - t0;
+            if (firstTurb2Ms < 0 &&
+                XModbusHub_pointValid(hubB, (XModbusRegisterType)area2,
+                                      va2, 60000u))
+                firstTurb2Ms = XDateTime_currentMSecsSinceEpoch() - t0;
+            if (firstTurb1Ms >= 0 && firstTurb2Ms >= 0) break;
+        }
     }
     XPrintf("[INFO] N8 首次回填：站1=%lld ms 站3=%lld ms（时限 %lld ms）\n",
             (long long)firstTurb1Ms, (long long)firstTurb2Ms,
@@ -6867,11 +7107,20 @@ static bool sAutoFixtureBegin(void)
      * 旧值 ⇒ 误拒。 */
     {
         HsfSide side;
+        /* [第 4 代时序口] 切源闸 m512CheckSource 读的是 CommandSource 点的
+         * **当前值**：该点在 P0.01~04 参数组块（周期 200ms）里，装配后首拍
+         * 未到 ⇒ 点无值 ⇒ fail-closed 拒写（"夹具：切命令源"红）。先暖一拍
+         * （本侧 ~28 个读组 × 20ms ≈ 560ms 一圈，取 1200ms 留余量）再切源。 */
+        sAutoRunFor(1200, false);
         for (side = HsfSide_A; side < HsfSide_Count; ++side) {
             XVfdM512* m512 = (XVfdM512*)HsfServerIo_vfdDevice(side);
+            bool okSrc;
             if (!m512) continue;
-            CHECK("S 夹具：切命令源到通讯（P0.02=2）",
-                  XVfdM512_setCommandSourceComm(m512));
+            okSrc = XVfdM512_setCommandSourceComm(m512);
+            CHECK("S 夹具：切命令源到通讯（P0.02=2）", okSrc,
+                  "side=%d err=%d text=%s", (int)side,
+                  (int)XVfdDevice_lastError((XVfdDevice*)m512),
+                  XVfdDevice_lastErrorText((XVfdDevice*)m512));
             sAutoRunFor(700, false);  /* 写落定 + 回读刷新缓存（拍驱动）。 */
         }
     }
@@ -7084,8 +7333,13 @@ static void testS1_produceFullCycle(void)
         XVfdDevice* dev = HsfServerIo_vfdDevice(HsfSide_A);
         const XVfdStatus* st;
         if (!dev) dev = HsfServerIo_vfdDevice(HsfSide_B);
+        /* [状态块按需读 2026-12-11] 状态字块在轮转第 10 组（29 组×50ms 一圈
+         * ≈1.5s，慢相位下可更久）：显式读经 Hub 的「按需读优先」立即回填，
+         * 断言不再赌轮转相位（trace 版实测好、无 trace 版偶发等不到）。 */
+        if (dev && dev->m_group)
+            (void)XIoDataGroup_read(dev->m_group, 5u);   /* M512_BLK_STATE */
         CHECK("S1 搅拌泵启动反馈（运行位 + 反转，等待式）",
-              sAutoWaitUntil(5000, true, sCondVfdRunningReverse, NULL));
+              sAutoWaitUntil(8000, true, sCondVfdRunningReverse, NULL));
         st = dev ? XVfdDevice_status_const(dev) : NULL;
         CHECK("S1 搅拌泵已启动（变频器运行位）",
               st && st->m_valid && st->m_running);
@@ -7430,6 +7684,22 @@ static void testS7_alarmChain(void)
 
     XPrintf("--- S7 告警链（队列层）---\n");
     sAutoResetFresh();
+    /* [急停前置：等设备空闲 2026-12-11] S5 收尾的变频器"减速停"动作监督仍在
+     * 途 ⇒ 急停的全停对它下停止命令被设备级单飞闸拒（「设备忙」）⇒ 队列里
+     * 多出 kind=1「全停部分失败」一条 ⇒ 「恰好一条急停告警」假红。急停的
+     * 全停失败告警本身是**正确**行为（停不下设备必须报警），所以这里把
+     * 前置清干净（等动作收口）再压急停，而不是放宽断言。 */
+#if XVFD_ON
+    {
+        XVfdDevice* vfd = HsfServerIo_vfdDevice(HsfSide_A);
+        int waited = 0;
+        if (!vfd) vfd = HsfServerIo_vfdDevice(HsfSide_B);
+        while (vfd && XVfdDevice_isBusy(vfd) && waited < 4000) {
+            sAutoRunFor(100, false);
+            waited += 100;
+        }
+    }
+#endif
     ctl = HsfServerAutoMode_controller();
     if (!ctl) {
         CHECK("S7 控制器可用", false);
@@ -8922,6 +9192,31 @@ static void s17SetFlowAlarm(int idx, bool on)
     XVirtualModelFlow_setAlarm(sim->m_flowMeter, idx, on);
 }
 
+/**
+ * @brief §S17 助手：等流量计**空管位**被 Hub 采到（条件等待，不赌暖拍时长）。
+ * @details 报警位在流量计主块 0x1022~0x1025 里，模型注入后要等 B 路 Hub
+ *          采一拍（3 组轮转，通常 <100ms；忙机/首拍窗口下 400ms 定值暖拍
+ *          是竞态——实测同一份代码时绿时红：`alarms=0x0` 时保护三判据
+ *          缺「空管」一条 ⇒ S17 五连红）。
+ */
+static bool s17WaitFlowEmpty(int timeoutMs)
+{
+    const int64_t t0 = XDateTime_currentMSecsSinceEpoch();
+    while (XDateTime_currentMSecsSinceEpoch() - t0 < timeoutMs) {
+        double fl = 0.0, sp = 0.0, fw = 0.0, rv = 0.0;
+        int u = 0, tu = 0, al = 0;
+        bool v = false;
+        const HsfServerIoFlowMeter* fm = HsfServerIo_flowMeter(HsfSide_B);
+        if (!fm) fm = HsfServerIo_flowMeter(HsfSide_A);
+        if (fm && HsfServerIoFlowMeter_values(fm, &fl, &sp, &fw, &rv, &u, &tu,
+                                              &al, &v) && v &&
+            (al & 0x4) != 0)   /* XFlowMeterAlarm_EmptyPipe = 0x4 */
+            return true;
+        sAutoRunFor(50, false);
+    }
+    return false;
+}
+
 /** @brief §S17：进水泵开 + 空管 ⇒ 超时动作（告警 + 停设备 / 只报警）。 */
 static void testS17_protectInletNoFlow(void)
 {
@@ -8937,14 +9232,20 @@ static void testS17_protectInletNoFlow(void)
     HsfServerProtect_reset();
     (void)HsfServerIo_pumpSet(0, true, err, (int)sizeof(err));
     s17SetFlowAlarm(2, true);           /* 空管 */
-    sAutoRunFor(400, false);            /* 暖一拍：流量计被 Hub 采到 */
+    CHECK("S17 预备：流量计空管位已被 Hub 采到",
+          s17WaitFlowEmpty(3000));
     XMemset(&ev, 0, sizeof(ev));
+
     CHECK("S17 保护关闭：不产生事件",
           !HsfServerProtect_tick(now + 1000, &ev) && !ev.m_hasAlarm);
 
     /* ---- ② 保护开启：未到时限 ⇒ 不动作；到时限 ⇒ 事件 + 停设备 ---- */
     HsfServerSettings_setInt("protect/inletNoFlowTimeoutMs", 500);
     HsfServerProtect_reset();
+    /* [锁存卫生 2026-12-11] 保护判定第一闸是"报警锁存未解 ⇒ 不重复动作"；
+     * §S 前序用例（S2 阀超时 / S3 运行相）可能在控制器里留下锁存 ⇒ 这里
+     * 模拟"人已复位"（清锁存后再开机，否则本段恒不出事件——实测 6 条红）。 */
+    (void)HsfServerAutoMode_clearFault();
     /* [基线] 首帧只记基线（启动就挂着空管不算"新发生的报警"）⇒ 先跑一拍
      * 让它把当前位图记成基线。 */
     XMemset(&ev, 0, sizeof(ev));
@@ -8985,7 +9286,12 @@ static void testS17_protectInletNoFlow(void)
     HsfServerSettings_setInt("protect/inletNoFlowStop", 0);
     HsfServerProtect_reset();
     (void)HsfServerIo_pumpSet(0, true, err, (int)sizeof(err));
+    /* [泵回显暖拍 2026-12-11] ② 停过设备（泵 m_on=false）；重开泵要等 DO 写
+     * 落定 + 数字量站一拍回读把 m_on/m_valid 刷回来，否则空管判据第一闸
+     * 「进水泵在开」不成立 ⇒ ③ 恒不出事件（实测）。 */
+    sAutoRunFor(300, false);
     XMemset(&ev, 0, sizeof(ev));
+
     (void)HsfServerProtect_tick(now + 3000, &ev);   /* 基线 */
     XMemset(&ev, 0, sizeof(ev));
     (void)HsfServerProtect_tick(now + 3100, &ev);

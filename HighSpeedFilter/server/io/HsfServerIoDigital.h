@@ -1,9 +1,22 @@
 /**
  * @file       HsfServerIoDigital.h
  * @brief      服务端数字量站：MT3A-IO1632（16DI/16DO，Modbus-TCP 从站）。
- * @details    与 485 两路总线无关，本模块自带一个 XModbusHub（TCP 客户端），
- *             只负责 16 路离散输入（FC02）+ 16 路线圈输出（FC01/FC05）的
- *             装配、位图读取与单点写入。
+ * @details    [2026-12-06 XIoData 第 4 代] 与 485 两路总线无关，本模块自带一个
+ *             XModbusHub（TCP 客户端），负责 16 路离散输入（FC02）+ 16 路线圈
+ *             输出（FC01/FC05）的装配、位图读取与单点写入。
+ *
+ *             [第 4 代装配] 一台从站 = 一条链路（XModbusLink）= 一个通道组
+ *             （XIoDataGroup）：主模块落在 m_group/m_link；扩展模块（32 点
+ *             聚合时才有）落在 m_groupExt/m_linkExt。映射段、虚拟地址、轮询
+ *             节拍全部由链路在装配时自动完成，本站不再手工碰 XModbusMapping /
+ *             setPollAreas / setPollInterval / startPolling；Hub 上只做
+ *             addDevice（挂客户端）与连接建立。
+ *
+ *             [声明表] 点与块按 XIoTable 静态声明（块带 XModbusBlockAddr：
+ *             DI=FC02、DO=FC01；点用 XIO_BIT(i) 表达位区），存放于站结构体
+ *             （组借用声明，须覆盖组生命周期）。块声明里的陈旧基线
+ *             m_staleMs 取旧链路 XMODBUSLINK_STALE_MS(5000) 的本站缺省；
+ *             实际门限 = max(基线, 实际刷新周期 × 3)，由通道组统一判。
  *
  *             [点位口径·2026-11-05 真机实测]
  *               DI = FC02 @ 0x0000，16 点
@@ -14,11 +27,13 @@
  *             [为什么整组写必须 FC05 逐点] 该模块对 FC0F（写多线圈）会
  *             回**两次相同应答**，且事务号恒 0 —— 第二次应答会被当成下一
  *             次请求的应答，造成后续帧全错位。单点 FC05 没有这个问题。
+ *             第 4 代由 XModbusLink_setUnitLimits(m_singleWriteOnly) 在 Hub
+ *             层把该约束钉死（脏区间逐字下发，绝不并帧）。
  *             （Python 侧 modbus.py 头注释记录同一条实锅。）
  *
  *             [应答分片] qty=16 时模块可能把 2 字节数据拆成两个 TCP 段返回
  *             （实测先回 0202 再补 00）。读路径必须按"期望字节数"凑满整帧，
- *             不能收到一段就判完。
+ *             不能收到一段就判完（Hub 传输层职责，本站不管）。
  *
  *             线程模型：单线程事件循环；全部 API 须在 XCoreApplication
  *             事件循环内调用。
@@ -37,12 +52,31 @@ extern "C" {
 #include "XObject.h"
 #include "XhsfLinkProto.h"   /* HSF_DIGITAL_CHANNELS（点数上限）。 */
 #include "HsfServerBus.h"    /* HsfServerBusHeal：注入客户端自愈看门狗状态。 */
+#include "XIoTable.h"        /* 第 4 代声明表（块/点/装配）。 */
+#include "XModbusLink.h"     /* XModbusLink + XModbusBlockAddr。 */
 
 struct XModbusHub;
 struct XModbusClient;
-struct XModbusLink;
-struct XIoChannelGroup;
 struct XModbusVirtualModel;
+
+/** @brief 一个通道组容纳的块数（DI 块 + DO 块）。 */
+#define HSF_DIG_BLOCK_COUNT      2
+/** @brief 在途 DO 写登记条数（writeFinished 对回用；写是低频动作，16 足够）。 */
+#ifndef HSF_DIG_WRITE_PENDING
+#define HSF_DIG_WRITE_PENDING    16
+#endif
+
+/**
+ * @brief 在途 DO 写登记（writeFinished 按请求号对回用）。
+ * @details 内部状态：writeDo 受理时登记请求号，writeFinished 到达时销账；
+ *          落定失败时用记录的通道/目标电平打诊断日志。
+ */
+typedef struct HsfServerIoDigWriteWait {
+    uint32_t m_reqId;          /**< 通道组分配的请求号；0 = 空位。 */
+    uint16_t m_channel;        /**< DO 通道号（诊断日志用）。 */
+    uint8_t  m_ext;            /**< 1 = 扩展模块（组 1）。 */
+    uint8_t  m_on;             /**< 目标电平（诊断日志用）。 */
+} HsfServerIoDigWriteWait;
 
 /* ==================== 虚函数表定义（继承 XObject，不新增虚槽） ==================== */
 XCLASS_DEFINE_BEGING(HsfServerIoDigital)
@@ -56,14 +90,18 @@ XCLASS_DEFINE_EXTEND_END(HsfServerIoDigital, XObject)
  *          DI 通道 n → role = n              （0..31）
  *          DO 通道 n → role = 32 + n         （32..63）
  *        调用方只按"通道号 + 方向"操作，段基址由本模块翻译，外部不可见。
+ *        扩展模块在自己的通道组里沿用同一段基址（role 空间按组隔离），
+ *        逻辑通道号 = perDev + 组内 role。
  */
 typedef struct HsfServerIoDigital {
     XObject m_class;                    /**< 第一成员：基类 XObject。 */
     struct XModbusHub* m_hub;           /**< 本站独占 Hub（自有）。 */
     struct XModbusClient* m_client;     /**< 主模块客户端（所有权在 Hub；TCP 或虚拟）。当前现场 = .13。 */
     struct XModbusClient* m_clientExt;  /**< 扩展模块客户端（所有权在 Hub；NULL=未装）。当前现场未配。 */
-    struct XIoChannelGroup* m_group;    /**< 通道组（自有）。 */
-    struct XModbusLink* m_link;         /**< 链路（自有）。 */
+    struct XIoDataGroup* m_group;    /**< 主模块通道组（自有）。 */
+    struct XModbusLink* m_link;         /**< 主模块链路（自有）。 */
+    struct XIoDataGroup* m_groupExt; /**< 扩展模块通道组（自有；NULL=未装）。 */
+    struct XModbusLink* m_linkExt;      /**< 扩展模块链路（自有；NULL=未装）。 */
     int m_devId;                        /**< 主模块设备句柄；<0=未挂。 */
     int m_devIdExt;                     /**< 扩展模块设备句柄；<0=未挂（=降级 16 点）。 */
     int m_channelCount;                 /**< 对外实际点数（16 或 32）。 */
@@ -76,6 +114,17 @@ typedef struct HsfServerIoDigital {
     bool m_injected;
     HsfServerBusHeal m_heal;            /**< 主模块自愈看门狗（仅注入链路用）。 */
     HsfServerBusHeal m_healExt;         /**< 扩展模块自愈看门狗（同上）。 */
+    /* ---- 第 4 代声明表（组借用的 spec 存放处；unmount 前必须有效）---- */
+    XModbusBlockAddr m_blockAddr[2][HSF_DIG_BLOCK_COUNT];   /**< [组][块] 远端地址。 */
+    XIoBlockSpec m_blockSpecs[2][HSF_DIG_BLOCK_COUNT];      /**< [组][块] 块声明。 */
+    XIoPointSpec m_pointSpecs[2][2 * HSF_DIGITAL_CHANNELS]; /**< [组] 点声明（DI+DO 各 ≤16）。 */
+    XIoTable m_table[2];                                    /**< [组] 声明表。 */
+    /** @brief 组信号订阅（writeFinished 对回 + qualityChanged 诊断）。 */
+    XConnection* m_writeConn;           /**< 主模块 writeFinished 订阅。 */
+    XConnection* m_qualityConn;         /**< 主模块 qualityChanged 订阅。 */
+    XConnection* m_writeConnExt;        /**< 扩展模块 writeFinished 订阅。 */
+    XConnection* m_qualityConnExt;      /**< 扩展模块 qualityChanged 订阅。 */
+    HsfServerIoDigWriteWait m_writeWait[HSF_DIG_WRITE_PENDING]; /**< 在途 DO 写登记。 */
 } HsfServerIoDigital;
 
 /* ==================== 类初始化 / 构造与析构 ==================== */
@@ -194,8 +243,8 @@ bool HsfServerIoDigital_readDo(const HsfServerIoDigital* st, uint32_t* outMask,
  * @param channel DO 通道号（0..channels-1）。
  * @param on 目标值（true=线圈置位）。
  * @return 写意图已受理返回 true；通道越界/未装配/链路拒绝返回 false。
- * @note  受理 ≠ 落定；落定经链路 writeDone 冒泡（同一事件循环内很快到）。
- *        调用方需要确认时，稍后再 readDo 回读。
+ * @note  受理 ≠ 落定；第 4 代落定经组 writeFinished（按请求号）对回，
+ *        本站只做诊断记录。调用方需要确认时，稍后再 readDo 回读。
  */
 bool HsfServerIoDigital_writeDo(HsfServerIoDigital* st, int channel, bool on);
 
@@ -203,7 +252,7 @@ bool HsfServerIoDigital_writeDo(HsfServerIoDigital* st, int channel, bool on);
  * @brief 读单路 DI 的**新鲜度**（该点现在是否仍可信）。
  * @param st 目标站；NULL/未装配返回 false。
  * @param channel DI 通道号（0..channels-1）。
- * @return true=已读到值 且 链路判定未陈旧。
+ * @return true=已读到值 且 块质量为 Good（未过陈旧门限）。
  *
  * @details [为什么需要单点新鲜度而不是整站 bool] 32 点是**两台模块聚合**
  *          出来的（主模块提供 0..15、扩展模块提供 16..31）。两张各自的在线
@@ -233,13 +282,14 @@ struct XModbusHub* HsfServerIoDigital_hub(const HsfServerIoDigital* st);
 /**
  * @brief 运行期改本站轮询周期（采集配置应用入口；不必重启）。
  * @param st 目标站。
- * @param ms 轮询周期毫秒；<=0 = 停采（主 + 扩展两台设备的轮询间隔都设 0，
- *           XModbusHub 口径：0=该设备不轮询；写回正常周期即恢复）。
- * @return 至少一台设备的间隔已下发返回 true；未装配返回 false。
- * @details [为什么走站模块] 本站可能聚合两台设备（主 m_devId + 扩展
- *          m_devIdExt），设备句柄归本站所有——调用方只写 devId=1 的话
- *          扩展模块不跟随（两台节拍漂移）。周期 >0 时顺带更新 Hub 的
- *          缺省间隔（重挂设备时按新周期起步）。
+ * @param ms 轮询周期毫秒；<=0 = 停采（主 + 扩展两组全部块的采集调度都停，
+ *           XIoDataGroup_setSchedule(0,false) 口径；写回正常周期即恢复）。
+ * @return 全部块的调度已下发成功返回 true；未装配返回 false。
+ * @details [为什么走站模块] 本站可能聚合两台设备（主 m_group/m_link + 扩展
+ *          m_groupExt/m_linkExt），链路与块归本站所有——调用方只动一个
+ *          Hub 设备句柄的话扩展模块不跟随（两台节拍漂移）。第 4 代内部
+ *          换成 XIoDataGroup_setSchedule：设备节拍由链路按"块期望周期"
+ *          自动汇总，不再手工 setPollInterval。
  */
 bool HsfServerIoDigital_setPollMs(HsfServerIoDigital* st, int ms);
 

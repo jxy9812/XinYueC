@@ -1,13 +1,20 @@
 ﻿/**
  * @file       XSolenoidValve.c
  * @brief      电磁阀设备抽象实现。
- * @details    [2026-11-01 通道组重构] 只依赖通道组（XIoChannelGroup）+ 点
- *             id：动作出口=组内 DigitalOutput 点（写经组受理，落定经组
- *             writeDone(id, ok) 通知）；到位反馈=组内 DigitalInput 点（变化
- *             经组 inputChanged(id, v) 通知，重读经组 readDigitalInput）。
- *             阀位状态机 + 在途动作监督定时器 + 双限位矛盾检测全部在本文件。
- *             信号槽遵守框架红线：槽经 connect_1 订阅组信号，槽内按
- *             channelId 过滤本阀关注点。
+ * @details    [2026-12-06 XIoData 第 4 代] 只依赖通道组（XIoDataGroup）
+ *             与点 role：动作出口写经 XIoDataGroup_writeBool 受理（返回
+ *             请求号），落定经组 writeFinished(reqId, status, nativeError)
+ *             按请求号对回后走原完成路径（None 口径推断到位 / 在途失败判
+ *             故障）；到位反馈读点值（限位可信度经 XIoDataGroup_isGood
+ *             问询——陈旧判定本体在通道组，本类不再自带任何判陈旧定时器），
+ *             数据与质量变化经组 blockUpdated / qualityChanged 主动感知。
+ *             **完成永远晚于写调用返回**（全异步契约）：受理与完成分离，
+ *             没有「同步链路当场落定」的特判，进程内假链路与真实总线对
+ *             本类完全一个样。阀位状态机 + 在途动作监督定时器（动作超时
+ *             守护，非判陈旧用途，保留）+ 双限位矛盾检测全部在本文件。
+ *             信号槽遵守框架红线：槽经 connect 订阅组信号（Direct +
+ *             RawReceiver，同第 4 代各设备惯用法），槽内按块 id / 请求号
+ *             过滤本阀关注点。
  */
 #include "XSolenoidValve.h"
 
@@ -15,14 +22,16 @@
 
 #include <string.h>
 #include "XMemory.h"
+#include "XVarList.h"
 
 /* ==================== 内部辅助 ==================== */
 
 #define XSOLENOIDVALVE_DEFAULT_TIMEOUT_MS 5000u
 
 /* 订阅槽前向声明：内部解挂函数的断开坐标需要引用 */
-static void VXSolenoidValve_onWriteDone(XObject* receiver, XVarList* args);
-static void VXSolenoidValve_onLimitChanged(XObject* receiver, XVarList* args);
+static void VXSolenoidValve_onWriteFinished(XObject* receiver, XVarList* args);
+static void VXSolenoidValve_onBlockUpdated(XObject* receiver, XVarList* args);
+static void VXSolenoidValve_onQualityChanged(XObject* receiver, XVarList* args);
 
 static void valve_setState(XSolenoidValve* valve, XSolenoidValveState state)
 {
@@ -72,7 +81,27 @@ static void valve_fault(XSolenoidValve* valve, XSolenoidValveError error)
     valve_setState(valve, XSolenoidValveState_Fault);
 }
 
-/* 重读双限位并重定位阀位：反馈变化/挂接播种共用的唯一判定路径 */
+/**
+ * @brief 读一个限位点（质量门 + 点值）。
+ * @param valve 阀（提供通道组）。
+ * @param pt 限位点；可为 NULL。
+ * @param active 输出点值。
+ * @return 限位当前可信且值为真返回 true；不可信返回 false 不动 active。
+ * @note 陈旧/离线判定本体在通道组（质量按块判）：质量非 Good 的限位按
+ *       「取不到数据」处理——位置视为丢失/未到位，不拿过期快照驱动状态机。
+ */
+static bool valve_readLimit(const XSolenoidValve* valve, const XIoPoint* pt,
+                            bool* active)
+{
+    uint16_t role;
+
+    if (!valve->m_group || !pt) return false;
+    role = XIoPoint_role(pt);
+    if (!XIoDataGroup_isGood(valve->m_group, role)) return false;
+    return XIoDataGroup_valueBool(valve->m_group, role, active);
+}
+
+/* 重读双限位并重定位阀位：反馈变化/质量变化/挂接播种共用的唯一判定路径 */
 static void valve_reevaluate(XSolenoidValve* valve)
 {
     bool openActive = false;
@@ -83,14 +112,8 @@ static void valve_reevaluate(XSolenoidValve* valve)
     if (valve->m_feedbackMode != XSolenoidValveFeedbackMode_DualLimit)
         return;
     if (!valve->m_group) return;
-    if (valve->m_openLimitPt)
-        openOk = XIoChannelGroup_readDigitalInput(valve->m_group,
-                                                  XIoPoint_role(valve->m_openLimitPt),
-                                                  &openActive);
-    if (valve->m_closeLimitPt)
-        closeOk = XIoChannelGroup_readDigitalInput(valve->m_group,
-                                                   XIoPoint_role(valve->m_closeLimitPt),
-                                                   &closeActive);
+    openOk = valve_readLimit(valve, valve->m_openLimitPt, &openActive);
+    closeOk = valve_readLimit(valve, valve->m_closeLimitPt, &closeActive);
 
     if (openOk && closeOk && openActive && closeActive) {
         valve_fault(valve, XSolenoidValveError_LimitContradiction);
@@ -110,15 +133,26 @@ static void valve_reevaluate(XSolenoidValve* valve)
         valve_setState(valve, XSolenoidValveState_Unknown);
 }
 
+/* 反馈所在块是否为本阀关注块（限位数据/质量变化的过滤条件） */
+static bool valve_isFeedbackBlock(const XSolenoidValve* valve, uint16_t blockId)
+{
+    if (valve->m_openLimitPt &&
+        XIoPoint_blockId(valve->m_openLimitPt) == blockId) return true;
+    if (valve->m_closeLimitPt &&
+        XIoPoint_blockId(valve->m_closeLimitPt) == blockId) return true;
+    return false;
+}
+
 /* ==================== 内部解挂（deinit 与公开 detach 共用） ==================== */
 
 static void valve_detachOutputInternal(XSolenoidValve* valve)
 {
     if (!valve->m_group || !valve->m_outputPt) return;
     XObject_disconnect((XObject*)valve->m_group,
-                         XSignal(XIoChannelGroup_writeDone_signal),
-                         (XObject*)valve, VXSolenoidValve_onWriteDone);
+                         XSignal(XIoDataGroup_writeFinished_signal),
+                         (XObject*)valve, VXSolenoidValve_onWriteFinished);
     valve->m_outputPt = NULL;
+    valve->m_pendingReq = 0u;
     valve->m_group = NULL;
 }
 
@@ -128,8 +162,11 @@ static bool valve_detachFeedbackInternal(XSolenoidValve* valve)
     if (!valve->m_group) return false;
     if (valve->m_openLimitPt || valve->m_closeLimitPt) {
         XObject_disconnect((XObject*)valve->m_group,
-                             XSignal(XIoChannelGroup_inputChanged_signal),
-                             (XObject*)valve, VXSolenoidValve_onLimitChanged);
+                             XSignal(XIoDataGroup_blockUpdated_signal),
+                             (XObject*)valve, VXSolenoidValve_onBlockUpdated);
+        XObject_disconnect((XObject*)valve->m_group,
+                             XSignal(XIoDataGroup_qualityChanged_signal),
+                             (XObject*)valve, VXSolenoidValve_onQualityChanged);
         valve->m_openLimitPt = NULL;
         valve->m_closeLimitPt = NULL;
         detached = true;
@@ -138,26 +175,39 @@ static bool valve_detachFeedbackInternal(XSolenoidValve* valve)
     return detached;
 }
 
-/* ==================== 组信号槽（经 connect_1 连接，receiver=阀） ==================== */
+/* ==================== 组信号槽（经 connect 连接，receiver=阀） ==================== */
 
 /**
- * @brief 组写落定槽：按出口点 role 过滤本阀，None 口径下推进到位。
+ * @brief 组写落定槽：按请求号对回在途写，走原完成路径。
  * @param receiver 连接的接收者（即本阀）；**不是** 组，禁止直接强转。
- * @param args 信号参数（uint16_t role, bool ok）。
+ * @param args 信号参数（uint32_t reqId, int status, int32_t nativeError）。
  * @return 无。
+ * @note 请求号对不上（别的设备发的、或本阀已换新命令）的落定直接忽略。
+ *       在途动作已被超时收口（状态 Fault）时的迟到落定同样静默——None
+ *       口径只在 Opening/Closing 上推进到位。
  */
-static void VXSolenoidValve_onWriteDone(XObject* receiver, XVarList* args)
+static void VXSolenoidValve_onWriteFinished(XObject* receiver, XVarList* args)
 {
     XSolenoidValve* valve;
+    uint32_t reqId;
+    int status;
+    int32_t nativeError;
+    bool ok;
 
     if (!receiver || !args) return;
     valve = (XSolenoidValve*)receiver;
-    XVarList_args_2(args, uint16_t, role, bool, ok);
+    XVarList_args_3(args, uint32_t, reqIdArg, int, statusArg, int32_t, errArg);
+    reqId = reqIdArg;
+    status = statusArg;
+    nativeError = errArg;
+    (void)nativeError;
     if (!valve->m_outputPt) return;
-    if (role != XIoPoint_role(valve->m_outputPt)) return;
+    if (valve->m_pendingReq == 0u || reqId != valve->m_pendingReq) return;
+    valve->m_pendingReq = 0u;
 
+    ok = (status == (int)XIoStatus_Ok);
     if (!ok) {
-        /* 异步写入失败只在在途动作上判故障；稳态下仅上报不动状态 */
+        /* 写落定失败只在在途动作上判故障；稳态下仅上报不动状态 */
         if (valve->m_state == XSolenoidValveState_Opening ||
             valve->m_state == XSolenoidValveState_Closing)
             valve_fault(valve, XSolenoidValveError_WriteFailed);
@@ -165,7 +215,7 @@ static void VXSolenoidValve_onWriteDone(XObject* receiver, XVarList* args)
             XSolenoidValve_errorOccurred_signal(valve, XSolenoidValveError_WriteFailed);
         return;
     }
-    /* None 口径：出口确认即推断到位；DualLimit 口径等待限位 */
+    /* None 口径：出口落定成功即推断到位；DualLimit 口径等待限位数据 */
     if (valve->m_feedbackMode == XSolenoidValveFeedbackMode_None) {
         if (valve->m_state == XSolenoidValveState_Opening)
             valve_arrive(valve, XSolenoidValveState_Open);
@@ -175,23 +225,44 @@ static void VXSolenoidValve_onWriteDone(XObject* receiver, XVarList* args)
 }
 
 /**
- * @brief 组输入变化槽：按限位点 role 过滤本阀，统一重读双限位。
- * @param receiver 连接的接收者（即本阀）；**不是** 组，禁止直接强转。
- * @param args 信号参数（uint16_t role, int32_t value）。
+ * @brief 组块更新槽：限位所在块有新数据时重读双限位。
+ * @param receiver 连接的接收者（即本阀）；**不是**组，禁止直接强转。
+ * @param args 信号参数（uint16_t blockId）。
  * @return 无。
  */
-static void VXSolenoidValve_onLimitChanged(XObject* receiver, XVarList* args)
+static void VXSolenoidValve_onBlockUpdated(XObject* receiver, XVarList* args)
 {
     XSolenoidValve* valve;
+    uint16_t blockId;
 
-    if (!args) return;
+    if (!receiver || !args) return;
     valve = (XSolenoidValve*)receiver;
-    XVarList_args_2(args, uint16_t, role, int32_t, value);
-    (void)value;
-    if ((!valve->m_openLimitPt || role != XIoPoint_role(valve->m_openLimitPt)) &&
-        (!valve->m_closeLimitPt || role != XIoPoint_role(valve->m_closeLimitPt)))
-        return;
-    /* 统一重读双限位：播种、到位、矛盾、位置丢失一条判定路径 */
+    XVarList_args_1(args, uint16_t, blockIdArg);
+    blockId = blockIdArg;
+    if (!valve_isFeedbackBlock(valve, blockId)) return;
+    /* 统一重读双限位：到位、矛盾、位置丢失一条判定路径 */
+    valve_reevaluate(valve);
+}
+
+/**
+ * @brief 组质量变化槽：限位所在块掉线/恢复时重读双限位（安全侧收敛）。
+ * @param receiver 连接的接收者（即本阀）。
+ * @param args 信号参数（uint16_t blockId, int quality）。
+ * @return 无。质量值不直接用：统一经 isGood 查询评估。
+ */
+static void VXSolenoidValve_onQualityChanged(XObject* receiver, XVarList* args)
+{
+    XSolenoidValve* valve;
+    uint16_t blockId;
+    int quality;
+
+    if (!receiver || !args) return;
+    valve = (XSolenoidValve*)receiver;
+    XVarList_args_2(args, uint16_t, blockIdArg, int, qualityArg);
+    blockId = blockIdArg;
+    quality = qualityArg;
+    (void)quality;
+    if (!valve_isFeedbackBlock(valve, blockId)) return;
     valve_reevaluate(valve);
 }
 
@@ -202,13 +273,13 @@ static void VXSolenoidValve_timerEvent(XObject* obj, XTimerEvent* event)
 
     if (!valve || !event) return;
     id = XTimerEvent_timerId(event);
-    XEvent_accept(event);
+    XEvent_accept((XEvent*)event);   /* 首成员上行转换（XTimerEvent.m_base）。 */
     if (id == valve->m_guardTimer) {
         /* [触发即注销 2026-11-03] startTimer 注册的是重复型定时器：触发≠注销，
          * fd 槽与调度节点都存续到 killTimer 才释放。旧实现只把存储 id 置
          * INVALID ⇒ 后续 valve_stopGuard 因 id 失效杀不掉它 ⇒ **每次命令超时
-         * 泄漏一个 fd**（fd 表 128 槽）。与 XModbusRtuSerialServer /
-         * XVfdDevice 同源缺陷，此处一并收口。 */
+         * 泄漏一个 fd**（fd 表 128 槽）。与串口服务/变频器设备的同源缺陷
+         * 一并收口。 */
         XObject_killTimer((XObject*)valve, id);
         valve->m_guardTimer = XTIMER_INVALID_ID;
         XSolenoidValve_commandTimeout_signal(valve);
@@ -259,6 +330,7 @@ void XSolenoidValve_init(XSolenoidValve* obj)
     obj->m_state = XSolenoidValveState_Unknown;
     obj->m_timeoutMs = XSOLENOIDVALVE_DEFAULT_TIMEOUT_MS;
     obj->m_guardTimer = XTIMER_INVALID_ID;
+    obj->m_pendingReq = 0u;
 }
 
 XSolenoidValve* XSolenoidValve_create(void)
@@ -272,7 +344,7 @@ XSolenoidValve* XSolenoidValve_create(void)
 
 /* ==================== 装配 ==================== */
 
-bool XSolenoidValve_attachOutput(XSolenoidValve* valve, XIoChannelGroup* group,
+bool XSolenoidValve_attachOutput(XSolenoidValve* valve, XIoDataGroup* group,
                                  XIoPoint* outputPt)
 {
     XConnection* conn;
@@ -283,10 +355,11 @@ bool XSolenoidValve_attachOutput(XSolenoidValve* valve, XIoChannelGroup* group,
     valve_detachOutputInternal(valve);
     valve->m_group = group;
     valve->m_outputPt = outputPt;
+    valve->m_pendingReq = 0u;
     conn = XObject_connect((XObject*)group,
-                             XSignal(XIoChannelGroup_writeDone_signal),
-                             (XObject*)valve, VXSolenoidValve_onWriteDone,
-                             XConnectionType_Direct);
+                             XSignal(XIoDataGroup_writeFinished_signal),
+                             (XObject*)valve, VXSolenoidValve_onWriteFinished,
+                             XConnectionType_Direct | XConnectionType_RawReceiver);
     if (!conn) {
         valve->m_group = NULL;
         valve->m_outputPt = NULL;
@@ -296,35 +369,49 @@ bool XSolenoidValve_attachOutput(XSolenoidValve* valve, XIoChannelGroup* group,
     return true;
 }
 
-bool XSolenoidValve_attachFeedback_2(XSolenoidValve* valve, XIoChannelGroup* group,
+bool XSolenoidValve_attachFeedback_2(XSolenoidValve* valve, XIoDataGroup* group,
                                      XIoPoint* openLimitPt, XIoPoint* closeLimitPt)
 {
     bool attached = false;
+    XConnection* conn1;
+    XConnection* conn2;
 
     if (ISNULL(valve, "XSolenoidValve")) return false;
     if (!group || (!openLimitPt && !closeLimitPt)) return false;
     valve_detachFeedbackInternal(valve);
     valve->m_group = group;
+    conn1 = XObject_connect((XObject*)group,
+                              XSignal(XIoDataGroup_blockUpdated_signal),
+                              (XObject*)valve, VXSolenoidValve_onBlockUpdated,
+                              XConnectionType_Direct | XConnectionType_RawReceiver);
+    conn2 = NULL;
+    if (conn1) {
+        conn2 = XObject_connect((XObject*)group,
+                                  XSignal(XIoDataGroup_qualityChanged_signal),
+                                  (XObject*)valve, VXSolenoidValve_onQualityChanged,
+                                  XConnectionType_Direct | XConnectionType_RawReceiver);
+    }
+    if (!conn1 || !conn2) {
+        /* 任一订阅失败：整组退订，阀不保留半挂接状态 */
+        XObject_disconnect((XObject*)group,
+                             XSignal(XIoDataGroup_blockUpdated_signal),
+                             (XObject*)valve, VXSolenoidValve_onBlockUpdated);
+        XObject_disconnect((XObject*)group,
+                             XSignal(XIoDataGroup_qualityChanged_signal),
+                             (XObject*)valve, VXSolenoidValve_onQualityChanged);
+        if (!valve->m_outputPt) valve->m_group = NULL;
+        return false;
+    }
     if (openLimitPt) {
-        if (!XObject_connect((XObject*)group,
-                               XSignal(XIoChannelGroup_inputChanged_signal),
-                               (XObject*)valve, VXSolenoidValve_onLimitChanged,
-                               XConnectionType_Auto))
-            return false;
         valve->m_openLimitPt = openLimitPt;
         attached = true;
     }
     if (closeLimitPt) {
-        if (!XObject_connect((XObject*)group,
-                               XSignal(XIoChannelGroup_inputChanged_signal),
-                               (XObject*)valve, VXSolenoidValve_onLimitChanged,
-            XConnectionType_Auto))
-            return false;
         valve->m_closeLimitPt = closeLimitPt;
         attached = true;
     }
     if (attached)
-        valve_reevaluate(valve);   /* 播种：同步读限位落初始阀位 */
+        valve_reevaluate(valve);   /* 播种：按点快照落初始阀位（纯内存读） */
     return attached;
 }
 
@@ -376,6 +463,31 @@ uint32_t XSolenoidValve_timeoutMs(const XSolenoidValve* valve)
 
 /* ==================== 动作 ==================== */
 
+/**
+ * @brief 驱动动作出口（open/close 共用）：受理即返回请求号，落定经信号。
+ * @param valve 阀（出口已挂接、已落在途态、监督已挂）。
+ * @param on true=开阀，false=关阀。
+ * @return 受理 true（请求号已记，等 writeFinished 对回）；被当场拒绝 false
+ *         （已发 WriteRejected 并判 Fault）。
+ * @note 受理与完成分离（全异步契约）：写调用返回时落定**尚未**发生——
+ *       没有「同步链路当场落定」的特判，状态机只按信号推进。
+ */
+static bool valve_driveOutput(XSolenoidValve* valve, bool on)
+{
+    uint32_t req;
+
+    req = XIoDataGroup_writeBool(valve->m_group,
+                                    XIoPoint_role(valve->m_outputPt), on);
+    if (req == 0u) {
+        valve_stopGuard(valve);
+        XSolenoidValve_errorOccurred_signal(valve, XSolenoidValveError_WriteRejected);
+        valve_setState(valve, XSolenoidValveState_Fault);
+        return false;
+    }
+    valve->m_pendingReq = req;
+    return true;
+}
+
 bool XSolenoidValve_open(XSolenoidValve* valve)
 {
     if (ISNULL(valve, "XSolenoidValve")) return false;
@@ -384,21 +496,14 @@ bool XSolenoidValve_open(XSolenoidValve* valve)
         return false;
     }
     if (valve->m_state == XSolenoidValveState_Open) return true;
-    /* 先落在途态、先挂监督，再驱动出口：同步通道在 write 调用栈内即完成
-     * 到位确认（writeDone -> arrive），状态口径必须先于动作就绪 */
+    /* 先落在途态、先挂监督，再受理写请求；落定（无论多快）都在本调用栈
+     * 退出后经信号到达，状态口径天然先于完成就绪 */
     valve_stopGuard(valve);
     valve_setState(valve, XSolenoidValveState_Opening);
     valve_startGuard(valve);
     if (valve->m_state == XSolenoidValveState_Fault)
         return false;   /* startGuard 失败已判故障 */
-    if (!XIoChannelGroup_writeDigitalOutput(valve->m_group,
-                                            XIoPoint_role(valve->m_outputPt), true)) {
-        valve_stopGuard(valve);
-        XSolenoidValve_errorOccurred_signal(valve, XSolenoidValveError_WriteRejected);
-        valve_setState(valve, XSolenoidValveState_Fault);
-        return false;
-    }
-    return true;
+    return valve_driveOutput(valve, true);
 }
 
 bool XSolenoidValve_close(XSolenoidValve* valve)
@@ -414,14 +519,7 @@ bool XSolenoidValve_close(XSolenoidValve* valve)
     valve_startGuard(valve);
     if (valve->m_state == XSolenoidValveState_Fault)
         return false;
-    if (!XIoChannelGroup_writeDigitalOutput(valve->m_group,
-                                            XIoPoint_role(valve->m_outputPt), false)) {
-        valve_stopGuard(valve);
-        XSolenoidValve_errorOccurred_signal(valve, XSolenoidValveError_WriteRejected);
-        valve_setState(valve, XSolenoidValveState_Fault);
-        return false;
-    }
-    return true;
+    return valve_driveOutput(valve, false);
 }
 
 /* ==================== 查询 ==================== */

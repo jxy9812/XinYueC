@@ -30,6 +30,53 @@
 
 ## 其它工程约定
 
+- **XIoData 第 4 代：全异步 IO 抽象（2026-12-06~11 落地）**：契约、用法与已知坑
+  见 **`docs/XIoData.md`**（9 虚槽 `XIoLink` / `XIoDataGroup` / `XIoCodec` /
+  声明表 `XIoTable`+`XIoAssembly_mount` / 两条链路实现 / 实现新链路检查清单）。
+  三条铁律：**受理与完成分离；完成永远晚于受理（组把事件排到下一次事件循环）；
+  数据流入只有事件（blockUpdated）**。改/加链路最容易踩的三个实锅（细版见文档 §8）：
+  ① 注入式虚拟客户端会**同步应答** ⇒ 完成事件可能早于在途登记 ⇒ **先登记在途
+     再交底层，底层拒绝时撤销登记**（2026-12-10 服务端 sim 首个切源写把设备
+     `m_busy` 锁死、S 段 17 红的根因）；
+  ② 同一 Hub 多链路直连同一信号，解包前必须 `XVarList_start(args)` 复位游标
+     （否则第二站永远收不到数据，2026-12-08）；
+  ③ `XModbusHub_setPollInterval` 在已轮询时 kill+restart 定时器清相位 ⇒
+     **节拍与当前相同就不重设**（2026-12-06「轮询停滞 成功=0 失败=0」）。
+  显式读在组轮转很长的设备上要「按需读优先」（Hub 先服务 refreshRequested 的组），
+  否则设备层动作前置校验/参数读要干等一圈。陈旧阈值照既有口径按**轮转一圈**算。
+  改 Hub/链路/组后**必须**跑 `--test hsf-regression`（1138 条检查；常规门禁不含该套件）。
+  **结构体紧凑口径（2026-12-11）**：`XIoDataDesc` 用位域 + union 压到 ≤24 字节
+  （`XIoTypes.h` 负数组断言锁；再加字段会编译失败）；FactorOffset 与 NumDen 共享
+  一对 double ⇒ **NumDen 无偏移**（`XIO_DESC_NUMDEN` 第 4 参必须 0，偏移用
+  FactorOffset）；组的 dirty 标记是按块位图。改 XIoData 结构体后除 MSVC 全量重编
+  还必须用 gcc 验（wsl，`gcc -std=gnu99 -fsyntax-only` 编 `XIoDataGroup.c` 与
+  `XIoCodec.c`，全 `Src` 目录作 `-I`，应 exit 0）。
+- **XEtherCAT 主站 + 从站栈（2026-12-13 起战役，进行中）**：库在
+  `Src/Industry/XEtherCAT/`（**主站与从站栈同目录平铺**；从站栈文件名统一
+  `XEtherCATSlave*`，2026-12-14 用户定案，不设单独 XEtherCATSlave 目录）；
+  适配层在 `Src/Industry/XEtherCATAdapter/`（`XEtherCATLink`=XIoLink 的
+  EtherCAT 后端；`XEtherCATIoModule`=通用 IO 模块基类，读厂家 ESI 自动生成
+  `XEtherCATSlaveSetup` 与 `XIoTable`，`XEtherCATZsDioIo`=厂家子类；适配层依赖
+  XIoTable 所以**不能**进协议核心目录）；平台钩子 `Drive/{windows,posix}/Device/EtherCAT/`。
+  分层铁律：协议核心不 include 任何 XIo*/平台头（`gate.ps1 layering` 把关）。
+  **门禁**：`.zcode/ecat-gate/gate.ps1 snapshot|diff|build|layering|test|selfcheck`
+  （build=删 obj 全量重编；test=`--test xethercat`；EtherCAT 相关告警必须为 0）。
+  **进度**：第一批 S0~S3、第二批 S4~S8 完成（xethercat 回归 988/0；S9A 收口
+  「自动恢复 SYNC 重试死锁」）；第三批 S9B（通用 IO 基类）/S10（从站骨架：
+  ESC 抽象/软件 ESC/对象字典）/S11（邮箱/SDO 服务器/AL 状态机）已过门禁与评审，
+  S12 过程数据/DC/SII/EMCY 与 S13 闭环/S14 文档进行中（动态工作流跑批）。
+  `XEtherCATVirtualSlave` 是主站回归的**测试从站模型**，不是产品从站栈。
+  **2026-12-14 拉取合并实锅三件**：① 本机 SDK 10.0.26100 的
+  `UIAutomationCore.h` 对 `ProviderOptions/NavigateDirection/UiaRect` 只有
+  enum/struct 标签**没有 typedef**，且 `IRawElementProviderFragmentRootVtbl`
+  只声明 IUnknown+2 共 5 成员（运行时按完整 15 项扁平 ABI 调用）⇒
+  `XPlatformAccessibility_win32.c` 补 typedef + 私有 15 项 vtbl 类型 +
+  `case UIA_*PropertyId`（extern const 不能作 C 的 case 标签）改 if/else 链 +
+  `XStrlen` 显式 include；② 冲突切分脚本把注释横幅里的 `======` 误当分隔符
+  ⇒ buttonstation/valve 测试泄漏旧类体已清（切冲突块要找**行首** `=======`）；
+  ③ stash-pop 文本级 3-way 把新旧两份 `waitRunState` 都留下（语义冲突、文本
+  干净不报冲突）⇒ m512 测试删旧签名版。合并后**必须**全量重编 + `--test
+  xethercat` 复验（本批以 gate 实测为准）。
 - **Python 参考实现对齐**：HighSpeedFilter 的 C 服务端对齐
   `HighSpeedFilter/server_py`（现场模拟口径以
   `server_py/run_server_sim.bat` 即 `python -m hsfsrv --sim --port 6200`
@@ -66,7 +113,7 @@
   - 详见 `platforms/android/README.md` §一「一个安卓应用 = 一个应用目录」
     与 §六「高速过滤器客户端在安卓上」。
 - **HSF 客户端上安卓（2026-11-09）**：`HighSpeedFilter/client/**` 是**纯
-  TCP/XLink 客户端**——零串口、零 Modbus 主站、零本地 DB（唯一 `XIoChannelGroup`
+  TCP/XLink 客户端**——零串口、零 Modbus 主站、零本地 DB（唯一 `XIoDataGroup`
   是离线演示的进程内假从站）；485 采集/滤波/落盘全在服务端。客户端与桌面
   `HsfClient` **共用同一份源码**（安卓下 `main` 改名 `hsf_client_main`）。
   竖屏适配**在既有客户端 UI 文件上就地改造**（不新开页面文件）：全局 compact

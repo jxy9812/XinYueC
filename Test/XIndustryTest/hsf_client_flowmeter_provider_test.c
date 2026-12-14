@@ -79,7 +79,9 @@ static XByteArray* makeFrame(int side, double flow, double speed, double fwd,
     bytes = XBsonDocument_toBson(doc);
     XClassDelete((XClass*)doc);
     if (bytes && outSize)
-        *outSize = (uint32_t)XByteArray_size_base(bytes);
+        /* XByteArray 第一成员是 XVector（其基段即 XContainer），显式转基
+         * 避免 C4133（指针类型不匹配只是警告，但纪律要求自己文件里零警告）。 */
+        *outSize = (uint32_t)XByteArray_size_base((const XContainer*)bytes);
     return bytes;
 }
 

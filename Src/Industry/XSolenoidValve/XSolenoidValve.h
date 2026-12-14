@@ -2,16 +2,22 @@
  * @file       XSolenoidValve.h
  * @brief      电磁阀设备抽象公开 API。
  * @details    对齐 Qt 无直接对应类（语义对标工业现场电磁阀/气动阀设备）。
- *             XSolenoidValve 是纯业务层设备：只依赖通道接口族
- *             （通道组登记的输出点 + 输入点，全部 XIoPoint* 直传，信号
- *             经 XIoChannelGroup 分发按点指针过滤），
- *             **不关心动作发往何处、信号来自何处**——GPIO、Modbus 或未来
- *             任何传输都经 Industry/XChannel 的适配器在装配期注入
+ *             XSolenoidValve 是纯业务层设备：只依赖通道组（XIoDataGroup）
+ *             与点（XIoPoint），**不关心动作发往何处、信号来自何处**——GPIO、
+ *             总线或未来任何传输都经 Industry/XIoData 的链路在装配期注入
  *             （attach，借用不拥有）。类内实现阀位状态机、动作超时监督
  *             （XObject 自带定时器）与双限位矛盾检测，结果经信号对外
- *             发布。本类永不 include 任何具体传输头文件。
+ *             发布。本类永不 include 任何具体传输头文件，也不认识任何
+ *             链路/协议类型。
+ *             [2026-12-06 XIoData 第 4 代] 全异步口径：开/关阀经
+ *             XIoDataGroup_writeBool 发写请求（受理即返回请求号），
+ *             落定经组 writeFinished 按请求号对回后走完成路径——**完成
+ *             一定晚于写调用返回**，没有「同步链路当场落定」的特判。
+ *             到位反馈读点值（质量按块由通道组统一判，本类经
+ *             XIoDataGroup_quality/isGood 问询，不自带判陈旧定时器；
+ *             数据/质量变化经组 blockUpdated/qualityChanged 主动感知）。
  *             反馈两种口径：DualLimit（双限位开关真实到位）与 None（无
- *             限位开关的普通电磁阀，以动作出口 writeDone(true) 推断到位）。
+ *             限位开关的普通电磁阀，以动作出口写落定成功推断到位）。
  *             设备对象为句柄性质：禁止拷贝/移动语义；对象可能在自身信号
  *             调用栈上被删除时，调用方必须使用 XObject_deleteLater。
  */
@@ -26,7 +32,7 @@ extern "C" {
 #include "CXinYueConfig.h"
 #include "XIndustry_config.h"
 #include "XObject.h"
-#include "XChannel/XIoChannelGroup.h"
+#include "XIoData/XIoDataGroup.h"
 
 #if XINDUSTRY_ON && XSOLENOID_VALVE_ON
 
@@ -49,7 +55,7 @@ typedef enum XSolenoidValveState {
  * @brief 电磁阀到位反馈口径。
  */
 typedef enum XSolenoidValveFeedbackMode {
-    XSolenoidValveFeedbackMode_None = 0,     /**< 无限位开关：动作出口 writeDone(true) 即推断到位（普通电磁阀）。 */
+    XSolenoidValveFeedbackMode_None = 0,     /**< 无限位开关：动作出口写落定成功（writeFinished Ok）即推断到位（普通电磁阀）。 */
     XSolenoidValveFeedbackMode_DualLimit     /**< 双限位开关：开/关到位输入有效才认定到位。 */
 } XSolenoidValveFeedbackMode;
 
@@ -59,8 +65,8 @@ typedef enum XSolenoidValveFeedbackMode {
 typedef enum XSolenoidValveError {
     XSolenoidValveError_None = 0,             /**< 无错误。 */
     XSolenoidValveError_NotAttached,          /**< 动作出口未挂接，命令被拒绝。 */
-    XSolenoidValveError_WriteRejected,        /**< 动作出口同步拒绝写入（通道未实现/未挂接/忙碌）。 */
-    XSolenoidValveError_WriteFailed,          /**< 动作出口异步确认失败（writeDone(false)，仅在途状态判故障）。 */
+    XSolenoidValveError_WriteRejected,        /**< 动作出口写请求被当场拒绝（writeBool 返回 0：无链路/链路拒收/不可写）。 */
+    XSolenoidValveError_WriteFailed,          /**< 动作出口写落定失败（writeFinished 非 Ok，仅在途状态判故障）。 */
     XSolenoidValveError_Timeout,              /**< 在途动作超时未到位。 */
     XSolenoidValveError_LimitContradiction,   /**< 开/关到位同时有效，传感器矛盾。 */
     XSolenoidValveError_Internal              /**< 内部资源失败（如监督定时器启动失败）。 */
@@ -72,20 +78,21 @@ XCLASS_DEFINE_EXTEND_END(XSolenoidValve, XObject)
 
 /**
  * @brief XSolenoidValve 电磁阀设备。
- * @details 成员禁止直接访问，一律经 API 操作。三个通道指针均为借用，
- *          不拥有：调用方保证通道生命周期覆盖电磁阀，并在通道销毁前
+ * @details 成员禁止直接访问，一律经 API 操作。通道组与三个点均为借用，
+ *          不拥有：调用方保证其生命周期覆盖电磁阀，并在其销毁前
  *          detach 或先删阀。
  */
 typedef struct XSolenoidValve {
     XObject m_class;                              /**< 第一个成员，基类 XObject，由 XClass 管理，禁止手工修改。 */
-    XIoChannelGroup* m_group;                     /**< 通道组（借用，可为 NULL=未挂接）；写与信号经组分发。 */
-    XIoPoint* m_outputPt;                         /**< 动作出口点（组内 DigitalOutput 点）；true=开阀，false=关阀；NULL=未挂接。 */
-    XIoPoint* m_openLimitPt;                      /**< 开到位反馈点（组内 DigitalInput 点）；NULL=无该限位。 */
-    XIoPoint* m_closeLimitPt;                     /**< 关到位反馈点（组内 DigitalInput 点）；NULL=无该限位。 */
+    XIoDataGroup* m_group;                     /**< 通道组（借用，可为 NULL=未挂接）；写与信号经组分发。 */
+    XIoPoint* m_outputPt;                         /**< 动作出口点（组内可写点）；true=开阀，false=关阀；NULL=未挂接。 */
+    XIoPoint* m_openLimitPt;                      /**< 开到位反馈点（组内可读点）；NULL=无该限位。 */
+    XIoPoint* m_closeLimitPt;                     /**< 关到位反馈点（组内可读点）；NULL=无该限位。 */
     XSolenoidValveFeedbackMode m_feedbackMode;    /**< 到位反馈口径，默认 None。 */
     XSolenoidValveState m_state;                  /**< 当前阀位状态，默认 Unknown。 */
     uint32_t m_timeoutMs;                         /**< 在途动作监督超时（毫秒）；0=不监督。默认 5000。 */
     XTimerId m_guardTimer;                        /**< 监督定时器 id；无效时为 XTIMER_INVALID_ID。 */
+    uint32_t m_pendingReq;                        /**< 在途写请求号（writeFinished 按号对回）；0=无在途写。 */
 } XSolenoidValve;
 
 /* ==================== 虚函数表初始化 / 构造与析构 ==================== */
@@ -117,29 +124,30 @@ XSolenoidValve* XSolenoidValve_create(void);
  * @brief 挂接动作出口。
  * @param valve 目标电磁阀；不能为 NULL。
  * @param group 通道组；借用，不能为 NULL。
- * @param outputPt 动作出口点（组内已登记的 DigitalOutput 点）；借用，不
- *                 取得所有权，不能为 NULL（解挂用 XSolenoidValve_detachOutput）。
+ * @param outputPt 动作出口点（组内已登记的可写点）；借用，不取得所有权，
+ *                 不能为 NULL（解挂用 XSolenoidValve_detachOutput）。
  *                 true 写入=开阀，false=关阀。
  * @return 挂接并完成信号订阅返回 true；参数非法或信号订阅失败返回 false，
  *         阀保持未挂接状态。
  * @note 重复挂接先自动解挂旧出口。挂接后阀位状态复位为 Unknown。
  */
-bool XSolenoidValve_attachOutput(XSolenoidValve* valve, XIoChannelGroup* group,
+bool XSolenoidValve_attachOutput(XSolenoidValve* valve, XIoDataGroup* group,
                                  XIoPoint* outputPt);
 
 /**
  * @brief 挂接到位反馈（开/关到位两个输入，可任一为 NULL）。
  * @param valve 目标电磁阀；不能为 NULL。
  * @param group 通道组；借用，不能为 NULL。
- * @param openLimitPt 开到位输入点（组内已登记的 DigitalInput 点）；借用，
- *                    可为 NULL（无该限位）。
+ * @param openLimitPt 开到位输入点（组内已登记的可读点）；借用，可为 NULL
+ *                    （无该限位）。
  * @param closeLimitPt 关到位输入点；借用，可为 NULL（无该限位）。
  * @return 至少一个点非 NULL 且信号订阅全部成功返回 true；两点均为 NULL
  *         或任一订阅失败返回 false，订阅失败的点不生效。
- * @note 重复挂接先自动解挂旧反馈。挂接成功后立即同步读取各限位播种阀位
- *       状态（DualLimit 模式下可直接落 Open/Closed）。
+ * @note 重复挂接先自动解挂旧反馈。挂接成功后立即按当前点快照播种阀位
+ *       状态（DualLimit 模式下块数据已在时可落 Open/Closed；数据/质量
+ *       尚无则维持 Unknown，之后经 blockUpdated/qualityChanged 感知）。
  */
-bool XSolenoidValve_attachFeedback_2(XSolenoidValve* valve, XIoChannelGroup* group,
+bool XSolenoidValve_attachFeedback_2(XSolenoidValve* valve, XIoDataGroup* group,
                                      XIoPoint* openLimitPt, XIoPoint* closeLimitPt);
 
 /**
@@ -165,8 +173,8 @@ bool XSolenoidValve_detachFeedback(XSolenoidValve* valve);
  * @param valve 目标电磁阀；不能为 NULL。
  * @param mode 反馈口径；见 XSolenoidValveFeedbackMode。
  * @return 设置成功返回 true；参数非法返回 false，口径保持不变。
- * @note 默认 None。切回 DualLimit 前应先挂接反馈；DualLimit 模式下一次
- *       反馈变化会重读双限位并重定位阀位。
+ * @note 默认 None。切回 DualLimit 前应先挂接反馈；DualLimit 模式下限位
+ *       数据/质量变化会重读双限位并重定位阀位。
  */
 bool XSolenoidValve_setFeedbackMode(XSolenoidValve* valve,
                                     XSolenoidValveFeedbackMode mode);
@@ -199,16 +207,16 @@ uint32_t XSolenoidValve_timeoutMs(const XSolenoidValve* valve);
 /**
  * @brief 开阀（异步语义：返回只表示命令受理，到位经信号发布）。
  * @param valve 目标电磁阀；不能为 NULL。
- * @return 命令已被动作出口受理返回 true（随后经 opened/stateChanged 或
- *         commandTimeout 发布结果）。返回 false 的路径按副作用区分：参数
- *         非法——无任何副作用；出口未挂接——发 NotAttached 错误，阀位状态
- *         保持不变；监督定时器启动失败或写入被同步拒绝——分别发 Internal/
- *         WriteRejected 错误，阀进入 Fault。
+ * @return 命令已被动作出口受理（writeBool 请求号非 0）返回 true（随后经
+ *         opened/stateChanged 或 commandTimeout 发布结果）。返回 false 的
+ *         路径按副作用区分：参数非法——无任何副作用；出口未挂接——发
+ *         NotAttached 错误，阀位状态保持不变；监督定时器启动失败或写请求
+ *         被当场拒绝——分别发 Internal/WriteRejected 错误，阀进入 Fault。
  * @note 已在开位（Open）时幂等返回 true，不重复驱动出口；Fault 状态下
- *       发起本命令视为复位重试。None 口径下 writeDone(true) 即判开到位；
- *       DualLimit 口径下开到位输入有效才判开到位。先落在途态、先挂监督
- *       再驱动出口：同步通道在 write 调用栈内即完成到位确认（writeDone
- *       到达时状态口径已就绪）。
+ *       发起本命令视为复位重试。None 口径下写落定成功（writeFinished Ok）
+ *       即判开到位；DualLimit 口径下开到位输入有效才判开到位。受理落在
+ *       在途态、挂好监督之后驱动出口；写落定通知**永远晚于本调用返回**
+ *       （全异步契约），状态机只按信号推进。
  */
 bool XSolenoidValve_open(XSolenoidValve* valve);
 

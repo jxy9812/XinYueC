@@ -5,20 +5,30 @@
  *             编译、端到端手测才覆盖，Test/ 侧零单测。本文件把它拉进自动化。
  *
  *             [为什么用真 TCP 从站而不是"往 Hub 缓存塞值"]
- *             站模块读的是 **InputRegisters**（LD 的变量区就是 FC04），而
+ *             站的变量区走 **InputRegisters**（LD 的变量区就是 FC04），而
  *             XModbusHub_writeValue 明确只接受 Coils/HoldingRegisters
  *             （"if (type != XModbusCoils && type != XModbusHoldingRegisters)
  *             return false;"）——读区只读，塞不进去。首版测试踩的就是这个坑
  *             （write-hit=1 但读回恒 0，所有拼装断言全红）。
  *             所以这里起一个进程内 TCP 从站，让 Hub 真轮询 FC04 回填。
  *
+ *             [XIoData 第 4 代装配口径 2026-12-06] 站内自建 XModbusLink +
+ *             声明表 + XIoAssembly_mount + XIoDataGroup_start：映射段、
+ *             虚拟地址、轮询节拍（声明周期 1000ms 一块一帧）全部由链路在
+ *             登记块与设调度时自动完成。本测试不再手工配总线映射与轮询、
+ *             也不再直问 Hub 缓存——「首帧回填」改用站层 values() 判（数据
+ *             已经走完 链路 -> 通道组 -> 设备层 全链）。mount 的 map / vbase
+ *             两个参数是兼容签名保留（映射段由链路自动登记），传 NULL /
+ *             旧宏值即可。
+ *
  *             [环回停滞不影响本测试] 本机 Windows 环回在突发后会有秒级完成
  *             停滞（verify/windows_loopback_stall_repro.c 可复现），但本用例
- *             全程只几十毫秒、帧量极小，实测稳定通过。
+ *             帧量极小；等待窗口按第 4 代轮询节拍（1s 一拍）放大到 5s/4s，
+ *             实测稳定通过。
  *
  *             [可测/不可测边界]
  *               - 装配契约（mount/幂等/空指针/总线未就绪）→ 可测；
- *               - 采集链路（FC04 回填 → 22 role → 设备层拼装）→ 可测；
+ *               - 采集链路（FC04 回填 -> 块解码 -> 设备层拼装）→ 可测；
  *               - 长稳/断线重连/多客户端并发 → 不在本文件（属端到端，
  *                 见 verify/verify_hsf_flowmeter.py）。
  */
@@ -28,7 +38,6 @@
 #include "HsfServerConfig.h"
 
 #include "XModbusHub.h"
-#include "XModbusMapping.h"
 #include "XModbusTcpClient.h"
 #include "XModbusTcpServer.h"
 #include "XModbusServer.h"
@@ -36,8 +45,6 @@
 #include "XModbusDevice_Protected.h"
 #include "XModbusDataUnit.h"
 #include "XTcpServer.h"
-#include "XIoChannelGroup.h"
-#include "XIoPoint.h"
 #include "XFlowMeter.h"
 #include "XObject.h"
 #include "XVariant.h"
@@ -60,7 +67,7 @@ static int g_fail = 0;
         else      { g_fail++; XPrintf("[FAIL] %s\n", desc); } \
     } while (0)
 
-/** @brief 事件泵小睡（Hub 轮询/信号派发驱动）。 */
+/** @brief 事件泵小睡（Hub 轮询/链路事件/通道组信号驱动）。 */
 static void spinMs(int64_t ms)
 {
     int64_t t0 = XDateTime_currentMSecsSinceEpoch();
@@ -72,6 +79,10 @@ static void spinMs(int64_t ms)
 
 /**
  * @brief 测试夹具：进程内 TCP 从站（IR 区）+ Hub + 站模块。
+ * @details 第 4 代装配里映射/节拍由站内链路自动完成，夹具只做**总线层**
+ *          的事（对齐 HsfServerBus 的建路职责）：起从站、建 Hub、注入
+ *          客户端、addDevice；连接（connectAll）由用例在 mount 之后做
+ *          （生产顺序 = 站 mount 先于 HsfServerBus_start 的 connectAll）。
  */
 typedef struct FmFixture {
     XModbusTcpServer* m_slave;
@@ -87,7 +98,7 @@ typedef struct FmFixture {
 } FmFixture;
 
 /**
- * @brief 建夹具：起从站（IR 0..31 共 32 字）、连 Hub。
+ * @brief 建夹具：起从站（IR 0x1010 起 22 字）、连 Hub、登记设备。
  * @return 全部建成返回 true。
  */
 static bool fxInit(FmFixture* fx)
@@ -113,8 +124,9 @@ static bool fxInit(FmFixture* fx)
     XClassDelete((XClass*)p);
 
     smap = XModbusDataUnitMap_create();
-    /* IR 区起点必须与站模块映射的**远端起点**一致（0x1010）；
-     * 从 0 起只开 32 字会让 Hub 读 0x1010 越界→从站回异常码→永不回填
+    /* IR 区起点必须与站声明表的**远端起点**一致（0x1010——站侧块的
+     * Modbus 原生地址，见 HsfServerIoFlowMeter.c 的 kFlowModbusAddr）；
+     * 从 0 起只开 22 字会让 Hub 读 0x1010 越界 -> 从站回异常码 -> 永不回填
      * （首版实锅：装配全绿但采集全红）。 */
     unit = XModbusDataUnit_create_ex(XCLASS_DEFAULT_MEMORY_TYPE, keyIR,
                                      0x1010, 22);
@@ -160,6 +172,8 @@ static bool fxInit(FmFixture* fx)
  * @brief 拆夹具（顺序：站 → Hub → 从站）。
  * @note 客户端所有权在 Hub（addDevice 转移），只清指针不再释放
  *       —— 首版显式再删 client 会双重释放（实测在 fxDeinit 里崩）。
+ *       站先拆：站内链路订阅了 Hub 信号并往映射里登记了段，Hub 先死
+ *       则链路析构的退订/摘段会碰悬垂指针（第 4 代 unmount 契约）。
  */
 static void fxDeinit(FmFixture* fx)
 {
@@ -204,34 +218,35 @@ static void fxSetRegs(FmFixture* fx, uint16_t remoteStart,
 
 /**
  * @brief 装配契约：mount/幂等/查询/空指针/总线未就绪。
+ * @details 第 4 代：mount 的 map/vbase 是兼容签名保留参数（映射段由站内
+ *          链路自动登记进总线虚拟地址空间），传 NULL 不构成装配失败；
+ *          本用例传 NULL 顺带锁住「兼容参数可缺省」这条口径。
  */
 static void test_mount(void)
 {
     FmFixture fx;
-    XModbusMapping* map;
-    const int vbase = HSF_FLOWMETER_VADDR;
 
     XPrintf("---- 装配契约 ----\n");
     if (!fxInit(&fx)) { CHECK("夹具创建", false); return; }
 
-    map = XModbusMapping_create();
     CHECK("未挂接时 isMounted=false", !HsfServerIoFlowMeter_isMounted(&fx.m_station));
-    CHECK("mount 成功",
-          HsfServerIoFlowMeter_mount(&fx.m_station, &fx.m_bus, map,
-                                     HSF_FLOWMETER_UNIT_ID, (uint16_t)vbase,
+    CHECK("mount 成功（map/vbase 兼容参数传缺省）",
+          HsfServerIoFlowMeter_mount(&fx.m_station, &fx.m_bus, NULL,
+                                     HSF_FLOWMETER_UNIT_ID,
+                                     (uint16_t)HSF_FLOWMETER_VADDR,
                                      HSF_FLOWMETER_STALE_MS));
     CHECK("mount 后 isMounted=true", HsfServerIoFlowMeter_isMounted(&fx.m_station));
     CHECK("设备对象可查", HsfServerIoFlowMeter_device(&fx.m_station) != NULL);
     CHECK("重复 mount 被拒",
-          !HsfServerIoFlowMeter_mount(&fx.m_station, &fx.m_bus, map,
-                                      HSF_FLOWMETER_UNIT_ID, (uint16_t)vbase,
+          !HsfServerIoFlowMeter_mount(&fx.m_station, &fx.m_bus, NULL,
+                                      HSF_FLOWMETER_UNIT_ID,
+                                      (uint16_t)HSF_FLOWMETER_VADDR,
                                       HSF_FLOWMETER_STALE_MS));
     HsfServerIoFlowMeter_unmount(&fx.m_station);   /* void：幂等 */
     CHECK("unmount 后 isMounted=false", !HsfServerIoFlowMeter_isMounted(&fx.m_station));
     HsfServerIoFlowMeter_unmount(&fx.m_station);   /* 二次调用不崩即幂等 */
     CHECK("unmount 幂等（二次调用不崩）", !HsfServerIoFlowMeter_isMounted(&fx.m_station));
 
-    XClassDelete((XClass*)map);
     fxDeinit(&fx);
 }
 
@@ -267,19 +282,19 @@ static void test_nullSafety(void)
 }
 
 /**
- * @brief 采集链路：FC04 轮询回填 → 22 role → 设备层 32 位拼装。
+ * @brief 采集链路：FC04 轮询回填 -> 块解码 -> 设备层 32 位拼装。
  * @details 用协议文档的真实示例帧做输入，验证整条链没把字或顺序搞错。
+ *          第 4 代等待口径：轮询节拍由站内链路按声明周期（1000ms）自动
+ *          设置，等待一律「循环泵事件直到站层/设备层数据到位或超时」。
  */
 static void test_collectAndAssemble(void)
 {
     FmFixture fx;
-    XModbusMapping* map;
     XFlowMeter* dev;
-    const int vbase = HSF_FLOWMETER_VADDR;
     int waited;
     double v = 0.0;
 
-    XPrintf("---- 采集链路（FC04 -> 22 role -> 拼装）----\n");
+    XPrintf("---- 采集链路（FC04 -> 块解码 -> 拼装）----\n");
     if (!fxInit(&fx)) { CHECK("夹具创建", false); return; }
 
     /* 从站侧写入 22 个寄存器（远端 0x1010 起）。 */
@@ -301,31 +316,32 @@ static void test_collectAndAssemble(void)
         fxSetRegs(&fx, 0x1010, regs, 22);
     }
 
-    map = XModbusMapping_create();
-    CHECK("挂接成功",
-          HsfServerIoFlowMeter_mount(&fx.m_station, &fx.m_bus, map,
-                                     HSF_FLOWMETER_UNIT_ID, (uint16_t)vbase,
+    /* 装配（映射段/虚拟地址/轮询节拍由站内链路自动完成）。 */
+    CHECK("挂接成功（map/vbase 兼容参数传缺省）",
+          HsfServerIoFlowMeter_mount(&fx.m_station, &fx.m_bus, NULL,
+                                     HSF_FLOWMETER_UNIT_ID,
+                                     (uint16_t)HSF_FLOWMETER_VADDR,
                                      HSF_FLOWMETER_STALE_MS));
-    XModbusHub_setMapping(fx.m_hub, map);   /* void：所有权移交 Hub */
-    CHECK("轮询周期设置", XModbusHub_setPollInterval(fx.m_hub, fx.m_devId, 30));
-    XModbusHub_setPollAreas(fx.m_hub, 1u << 3);   /* 只轮询 IR 区 */
-    /* [关键] 必须先 connectAll 再 startPolling —— 服务端是在
-     * HsfServerBus_start 里做这两步的（connectAll → startPolling）。
-     * 漏掉 connectAll 时设备停在 UnconnectedState，轮询不发帧，
-     * 缓存永远是映射默认值 0（首版实锅：devState=0 且 reg0 恒 0）。 */
+    /* 总线层连接（生产顺序：站 mount 先于 HsfServerBus_start 的
+     * connectAll；Hub 轮询已由链路自动拉起，连接前发帧被设备态挡住，
+     * 连上后自然继续）。 */
     CHECK("connectAll 成功", XModbusHub_connectAll(fx.m_hub));
-    XModbusHub_startPolling(fx.m_hub);
 
-    /* 等首帧回填。 */
-    for (waited = 0; waited < 3000; waited += 20) {
-        uint16_t raw = 0;
-        if (XModbusHub_value(fx.m_hub, XModbusInputRegisters,
-                             (uint16_t)vbase, &raw) && raw == 0xC41C)
+    /* 等首帧走完全链：Hub 回填 -> 链路拼块 -> 通道组解码 -> 设备层拼装
+     * -> 站层质量 Good。轮询节拍 1000ms（声明周期），给 5s 窗口。 */
+    for (waited = 0; waited < 5000; waited += 20) {
+        double flow = 0.0;
+        bool valid = false;
+        if (HsfServerIoFlowMeter_values(&fx.m_station, &flow, NULL, NULL,
+                                        NULL, NULL, NULL, NULL, &valid) &&
+            valid && flow < -625.49 && flow > -625.51)
             break;
         spinMs(20);
     }
-    CHECK("Hub 已回填首帧（reg0 == 0xC41C）", waited < 3000);
-    CHECK("sampleNow 成功", HsfServerIoFlowMeter_sampleNow(&fx.m_station));
+    CHECK("采集链路首帧到位（站层流量 = -625.5）", waited < 5000);
+    /* 显式采一拍：第 4 代受理与完成分离——返回受理成功即可（数据由
+     * 周期采集/显式读经 blockUpdated 异步送达，前面的等待已证实在流）。 */
+    CHECK("sampleNow 受理成功", HsfServerIoFlowMeter_sampleNow(&fx.m_station));
     dev = HsfServerIoFlowMeter_device(&fx.m_station);
     CHECK("设备对象非空", dev != NULL);
     if (!dev) {
@@ -368,20 +384,21 @@ static void test_collectAndAssemble(void)
         (void)has;
     }
 
-    /* 改一帧：验证能更新而非粘死。 */
+    /* 改一帧：验证能更新而非粘死（等下一拍整帧回填，同样只泵事件）。 */
     {
         uint16_t zero[2] = { 0x0000, 0x0000 };
         fxSetRegs(&fx, 0x1010, zero, 2);
-        for (waited = 0; waited < 2000; waited += 20) {
-            uint16_t raw = 0;
-            if (XModbusHub_value(fx.m_hub, XModbusInputRegisters,
-                                 (uint16_t)vbase, &raw) && raw == 0x0000)
+        (void)HsfServerIoFlowMeter_sampleNow(&fx.m_station);
+        for (waited = 0; waited < 4000; waited += 20) {
+            if (XFlowMeter_value(dev, XFlowMeterQuantity_InstantFlow, &v) &&
+                v == 0.0)
                 break;
             spinMs(20);
         }
-        HsfServerIoFlowMeter_sampleNow(&fx.m_station);
         CHECK("改一帧后瞬时流量 = 0",
-              XFlowMeter_value(dev, XFlowMeterQuantity_InstantFlow, &v) && v == 0.0);
+              waited < 4000 &&
+              XFlowMeter_value(dev, XFlowMeterQuantity_InstantFlow, &v) &&
+              v == 0.0);
     }
 
     XModbusHub_stopPolling(fx.m_hub);

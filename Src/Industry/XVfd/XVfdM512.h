@@ -173,12 +173,20 @@ void XVfdM512_init(XVfdM512* dev);
 const XVfdPointSpec* XVfdM512_pointSpecs(int* count);
 
 /**
- * @brief 取 M512 的 Modbus 绑定表（地址知识，定义在 XVfdM512_Modbus.c）。
- * @return 静态常量绑定表指针；不可释放。
- * @details 含点绑定（role → 寄存器）、参数绑定（paramId → 寄存器）、
- *          通信组（功能码组边界）、从站约束。品牌主文件不含任何地址。
+ * @brief 取 M512 走 Modbus 的声明表（地址知识，定义在 XVfdM512_Modbus.c）。
+ * @return 静态常量声明表指针；不可释放。
+ * @details [2026-12-06 XIoData 第 4 代] 取代旧的 XVfdBindTable：块 = 一帧能读的
+ *          连续寄存器段（含原生地址与采集周期），点 = role → 块内偏移 + 数据
+ *          描述。参数点全部预声明、落在周期为 0 的按需块里（role =
+ *          XVFD_PARAM_ROLE_BASE + paramId）。品牌主文件不含任何地址。
  */
-const XVfdBindTable* XVfdM512_modbusBinding(void);
+const XIoTable* XVfdM512_ioTable(void);
+
+/**
+ * @brief 取 M512 从站约束（单帧读上限、是否只支持单寄存器写）。
+ * @return 静态常量；不可释放。
+ */
+const XVfdUnitProtocol* XVfdM512_unitProtocol(void);
 
 
 /**

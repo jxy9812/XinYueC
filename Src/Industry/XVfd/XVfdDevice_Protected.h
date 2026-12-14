@@ -115,8 +115,24 @@ bool XVfdDevice_readRole(XVfdDevice* dev, XVfdPointRole role, int32_t* outValue)
  * @param role 语义角色。
  * @param nativeValue 原生值（点单位；工程值须先按规格除率换算）。
  * @return 通道受理返回 true；槽未绑定/类型不符/点拒绝返回 false。
+ * @note  [第 4 代] 值按**点的工程值**语义下发：组按声明表的数据描述反向
+ *        编码成原生字节。数据描述无标度（den=1）的品牌工程值=原生码，
+ *        传原码即可；带标度的点（如 M512 频率给定 den=100）用本入口传
+ *        原生码会被再放大 den 倍——那种点请改用 writeRoleDouble。
  */
 bool XVfdDevice_writeRole(XVfdDevice* dev, XVfdPointRole role, int32_t nativeValue);
+
+/**
+ * @brief 写某语义槽（double 全程保精度版，语义同 writeRole）。
+ * @param dev 设备实例；不能为 NULL。
+ * @param role 语义角色。
+ * @param value 点的工程值（组按数据描述反向编码，四舍五入到原生码）。
+ * @return 通道受理返回 true；槽未绑定/类型不符/点拒绝返回 false。
+ * @note  带标度点的写入值是小数工程值（如 M512 频率给定的百分比、
+ *        加减速的秒数）：int32 先截断再编码会丢码距；double 把取整交给
+ *        XIoCodec（四舍五入，与旧 engineeringToRaw 同口径）。
+ */
+bool XVfdDevice_writeRoleDouble(XVfdDevice* dev, XVfdPointRole role, double value);
 
 /* ========================================================================== */
 /*                      动作单飞与监督                                        */
@@ -180,6 +196,17 @@ void XVfdDevice_stopActionTimer(XVfdDevice* dev);
  */
 bool XVfdDevice_actionWrite(XVfdDevice* dev, XVfdOperation op,
                             XVfdPointRole role, int32_t nativeValue);
+
+/**
+ * @brief 单写动作（double 保精度版，语义同 actionWrite）。
+ * @param dev 设备实例；不能为 NULL。
+ * @param op 动作类型（会记录在 commandCompleted 中）。
+ * @param role 目标语义槽。
+ * @param value 点的工程值（按点的数据描述反向编码，四舍五入到原生码）。
+ * @return 受理返回 true；未挂接/在途/写被拒返回 false（已按需收口并置错误）。
+ */
+bool XVfdDevice_actionWriteDouble(XVfdDevice* dev, XVfdOperation op,
+                                  XVfdPointRole role, double value);
 
 /* ========================================================================== */
 /*                      标度换算与故障表                                      */

@@ -1,8 +1,8 @@
 /**
  * @file       xfdv_hub_limits_test.c
  * @brief      XVfd 从站级通讯约束单测（Hub 侧三条约束 + M512 从站侧硬约束/遥测语义）。
- * @details    [2026-11-02] 校验 XModbusHub_setUnitLimits 登记的三条**从站级**约束
- *             确实生效（实现见 Src/Industry/XModbus/XModbusHub.c）：
+ * @details    [2026-11-02] 校验登记的三条**从站级**约束确实生效
+ *             （实现见 Src/Industry/XModbus/XModbusHub.c / XModbusLink.c）：
  *               ① m_maxReadRegisters：单帧读寄存器数上限——超限的连续区被拆成多帧；
  *               ② m_rangeBarrier：映射段边界是读帧硬边界——段两侧不并进同一读帧；
  *               ③ m_singleWriteOnly：只允许单寄存器写——相邻写不并成一帧 FC16，
@@ -10,6 +10,14 @@
  *             每条约束都配「无约束对照组」：只有对照组的读组数 / 从站收到的帧
  *             形态与实验组**不同**，才算这条约束真的在起作用（否则「两组一样」
  *             既可能是约束生效也可能是约束没接上）。
+ *             [2026-12-06 XIoData 第 4 代] 装配路径随通道层重构更新：不再手工
+ *             编映射（XModbusMapping_addRange）/轮询区/轮询周期/startPolling，
+ *             改为「块声明表（XIoTable + XModbusBlockAddr）→ XIoAssembly_mount →
+ *             XModbusLink 自动登记 Hub 映射段并重排读组」+「从站约束经
+ *             XModbusLink_setUnitLimits 下发」+「XIoDataGroup_start 起采集
+ *             （链路自动接通 Hub 轮询）」；写经 XIoDataGroup_writeInt32 下发
+ *             （点 → 编码 → 链路 → Hub，第 4 代的正常写路径）。断言的**观测面**
+ *             不变：Hub 读组数 + 从站侧收到的帧形态。
  *
  *             另含 M512 **从站侧**两组用例（手册附录 1 三条硬约束 + 遥测/命令语义）：
  *               ④ 功能码白名单 / 单次读 n ≤ 12 / 不跨功能码组 → 异常帧
@@ -38,9 +46,11 @@
 #include <string.h>
 
 #include "CXinYueConfig.h"
+#include "XIndustry_config.h"
 #include "XModbus_config.h"
 
-#if XMODBUS_ON && XMODBUS_CLIENT_ON && XMODBUS_HUB_ON
+#if XMODBUS_ON && XMODBUS_CLIENT_ON && XMODBUS_HUB_ON && \
+    XINDUSTRY_ON && XINDUSTRY_CHANNEL_ON && XINDUSTRY_MODBUS_ON
 
 #include "XClass.h"
 #include "XMemory.h"
@@ -50,7 +60,6 @@
 #include "XEventLoop.h"
 #include "XDateTime.h"
 #include "XModbusHub.h"
-#include "XModbusMapping.h"
 #include "XModbusClient.h"
 #include "XModbusClient_Protected.h"
 #include "XModbusDevice.h"
@@ -59,6 +68,12 @@
 #include "XModbusReply_Protected.h"
 #include "XModbusPdu.h"
 #include "XModbusDataUnit.h"
+/* [2026-12-06 第 4 代] Hub 侧三条约束改由链路装配路径验证：
+ * 块声明表（XIoTable + XModbusBlockAddr）→ XIoAssembly_mount → XModbusLink
+ * 自动登记映射/节拍/轮询区；从站约束走 XModbusLink_setUnitLimits。 */
+#include "XIoData/XIoDataGroup.h"
+#include "XIoData/XIoTable.h"
+#include "XModbus/XModbusLink.h"
 /* M512 品牌层（仅取其配置宏与通信组表；见文件末尾「M512 从站侧硬约束」段）。 */
 #include "XVfd/XVfd_config.h"
 #if XVFD_ON && XVFD_M512_ON
@@ -159,7 +174,9 @@ static XModbusReply* VXvfdLimitSlave_sendRawRequest(XModbusClient* baseClient,
     if (!c || !request) return NULL;
     fc = XModbusPdu_functionCode((const XModbusPdu*)request);
     d = (const uint8_t*)XContainerDataAddr((const XContainer*)((const XModbusPdu*)request)->m_data);
-    n = XByteArray_size_base(((const XModbusPdu*)request)->m_data);
+    /* XByteArray → XContainer 基类转换显式写（MSVC 对隐式基类指针转换报
+     * C4133——本项目口径：编译过、运行时靠首成员布局才不崩，一律显式）。 */
+    n = XByteArray_size_base((const XContainer*)((const XModbusPdu*)request)->m_data);
     /* 记录（从站视角）：地址在 data[0..1]，数量/值在 data[2..3]。 */
     if (c->m_reqCount < XVFD_LIMIT_MAXREQ) {
         XVfdLimitSlaveReq* r = &c->m_reqs[c->m_reqCount++];
@@ -287,38 +304,35 @@ static void XVfdLimitSlave_tick(XVfdLimitSlaveClient* c)
 /* ==================== 测试台架 ==================== */
 
 /**
- * @brief 一段映射（虚拟区间 → 远端区间）。
- */
-typedef struct XVfdLimitRange {
-    uint16_t m_vstart;    /**< 虚拟起始地址。 */
-    uint16_t m_count;     /**< 段长。 */
-    uint16_t m_remote;    /**< 远端起始地址。 */
-} XVfdLimitRange;
-
-/**
- * @brief 测试台架（Hub + 假从站）。
+ * @brief 测试台架（Hub + 假从站 + 链路 + 通道组）。
+ * @details [2026-12-06 第 4 代] 映射与轮询不再手工配置：块声明表 →
+ *          XIoAssembly_mount → XModbusLink 登记 Hub 映射段并重排读组；
+ *          XIoDataGroup_start 起链路服务（自动接通 Hub 轮询）。
  */
 typedef struct XVfdLimitRig {
     XModbusHub* m_hub;               /**< Hub。 */
     XVfdLimitSlaveClient* m_slave;   /**< 假从站（所有权已归 Hub）。 */
     int m_devId;                     /**< 设备句柄。 */
+    XModbusLink* m_link;             /**< 从站链路（一台从站一个；约束经它下发）。 */
+    XIoDataGroup* m_group;        /**< 通道组（块登记与采集调度）。 */
 } XVfdLimitRig;
 
 /**
- * @brief 装配台架：建 Hub + 假从站 + 映射 + 从站约束。
+ * @brief 装配台架：建 Hub + 假从站 + 链路 + 通道组，按声明表装配并启动。
  * @param rig 台架（出参）。
- * @param ranges 映射段。
- * @param n 段数。
+ * @param table 块声明表（地址 = 用例的远端布局；文件顶部静态 const）。
  * @param limits 从站约束；NULL=不登记（对照组）。
  * @param unitId 从站地址。
  * @return 成功返回 true。
+ * @note 虚拟地址由 XModbusLink 分配（本 Hub 统一空间）；需要知道某块落在
+ *       哪个虚拟区间用 XModbusLink_queryBlock。约束必须在登记块之前下发
+ *       （块表规划按约束执行，装配脚手架同款顺序）。
  */
-static bool XVfdLimitRig_build(XVfdLimitRig* rig, const XVfdLimitRange* ranges, int n,
+static bool XVfdLimitRig_build(XVfdLimitRig* rig, const XIoTable* table,
                                const XModbusHubUnitLimits* limits, int unitId)
 {
-    XModbusMapping* map;
-    int i;
     XMemset(rig, 0, sizeof(*rig));
+
     rig->m_devId = -1;
     rig->m_slave = XVfdLimitSlave_create();
     if (!rig->m_slave) return false;
@@ -328,36 +342,44 @@ static bool XVfdLimitRig_build(XVfdLimitRig* rig, const XVfdLimitRange* ranges, 
     rig->m_devId = XModbusHub_addDevice_2(rig->m_hub,
                                           (XModbusClient*)rig->m_slave, "limit-slave");
     if (rig->m_devId <= 0) return false;
-    map = XModbusMapping_create();
-    if (!map) return false;
-    for (i = 0; i < n; ++i) {
-        if (!XModbusMapping_addRange(map, XModbusHoldingRegisters, ranges[i].m_vstart,
-                                     ranges[i].m_count, rig->m_devId, unitId,
-                                     ranges[i].m_remote, 0)) {
-            XClassDelete((XClass*)map);
-            return false;
-        }
-    }
-    XModbusHub_setMapping(rig->m_hub, map);   /* 所有权移交 Hub */
+    rig->m_link = XModbusLink_create(rig->m_hub, rig->m_devId, (uint8_t)unitId);
+    rig->m_group = XIoDataGroup_create();
+    if (!rig->m_link || !rig->m_group) return false;
     if (limits) {
-        XModbusHub_setUnitLimits(rig->m_hub, rig->m_devId, unitId, limits);
+        XModbusLink_setUnitLimits(rig->m_link, limits);
     }
-    /* 只轮询 HR（VFD 全部用址在 HR）。 */
-    XModbusHub_setPollAreas(rig->m_hub, (1u << XModbusHoldingRegisters));
-    XModbusHub_setPollInterval(rig->m_hub, rig->m_devId, 20);
-    /* 合并窗口拉长：两次相邻写落进同一条脏区间（FC16 与逐字 FC06 的分水岭）。 */
+    /* 合并窗口拉长：两次相邻写落进同一条脏区间（FC16 与逐字 FC06 的分水岭）。
+     * 总线级行为开关（装配脚手架同款先例），不属于映射/轮询配置。 */
     XModbusHub_setWriteCoalesceMs(rig->m_hub, 5000);
+    /* 装配：块 → 链路登记映射与虚拟区间；点 → 组；块按声明周期设调度。 */
+    if (!XIoAssembly_mount(rig->m_group, (XIoLink*)rig->m_link, table)) return false;
+    /* 启动：链路 Start（订阅 Hub 信号 + 自动接通轮询）+ 陈旧巡检
+     * （取代旧 setPollAreas / setPollInterval / startPolling 三件套）。 */
+    if (!XIoDataGroup_start(rig->m_group)) return false;
     return true;
 }
 
 /**
- * @brief 拆台架（Hub 析构连带释放假从站）。
+ * @brief 拆台架（先停组 → 删组与链路 → 收 Hub；Hub 析构连带释放假从站）。
  * @param rig 台架。
  * @return 无。
  */
 static void XVfdLimitRig_destroy(XVfdLimitRig* rig)
 {
     if (!rig) return;
+    if (rig->m_group) {
+        /* 组持有链路借用指针：先停组再摘链路再删组（装配脚手架同款顺序）。 */
+        if (XIoDataGroup_isStarted(rig->m_group)) {
+            XIoDataGroup_stop(rig->m_group);
+        }
+        XIoDataGroup_setLink(rig->m_group, NULL);
+        XClassDelete((XClass*)rig->m_group);
+        rig->m_group = NULL;
+    }
+    if (rig->m_link) {
+        XClassDelete((XClass*)rig->m_link);   /* 析构摘映射段，须在 Hub 活着时做。 */
+        rig->m_link = NULL;
+    }
     if (rig->m_hub) {
         XModbusHub_stopPolling(rig->m_hub);
         XObject_deleteLater((XObject*)rig->m_hub);
@@ -480,6 +502,48 @@ static bool XVfdLimitSlave_writeAt(const XVfdLimitSlaveClient* c, int idx,
 
 /* ==================== 用例 ==================== */
 
+/* ==================== 用例声明表（块地址 = 用例的远端布局） ====================
+ * [2026-12-06 第 4 代] 旧版用 XModbusMapping_addRange 手工登记映射段；现在
+ * 地址只出现在声明表（XModbusBlockAddr），由 XModbusLink 在登记块时自动
+ * 分配虚拟区间并重排读组。 */
+
+/* 用例①：一段 30 字连续寄存器 @0x1000（单块；读上限 12 → 12/12/6 三帧）。 */
+static const XModbusBlockAddr kXvfdLimitAddrSeg30 =
+    { (uint8_t)XModbusHoldingRegisters, 0x1000, 30 };
+static const XIoBlockSpec kXvfdLimitBlocksSeg30[] = {
+    { 0, "seg30", 60, 20, 0, &kXvfdLimitAddrSeg30 },
+};
+static const XIoTable kXvfdLimitTableSeg30 = {
+    "limit-seg30", kXvfdLimitBlocksSeg30, 1, NULL, 0
+};
+
+/* 用例②：远端相邻两段 0x1000×8 / 0x1008×8（两块；组边界约束验边界不并帧）。 */
+static const XModbusBlockAddr kXvfdLimitAddrSegA =
+    { (uint8_t)XModbusHoldingRegisters, 0x1000, 8 };
+static const XModbusBlockAddr kXvfdLimitAddrSegB =
+    { (uint8_t)XModbusHoldingRegisters, 0x1008, 8 };
+static const XIoBlockSpec kXvfdLimitBlocksTwo[] = {
+    { 0, "segA", 16, 20, 0, &kXvfdLimitAddrSegA },
+    { 1, "segB", 16, 20, 0, &kXvfdLimitAddrSegB },
+};
+static const XIoTable kXvfdLimitTableTwo = {
+    "limit-two", kXvfdLimitBlocksTwo, 2, NULL, 0
+};
+
+/* 用例③：一段 2 字 @0x2000 + 两个只写点（写合并窗口 / 单寄存器写约束）。 */
+static const XModbusBlockAddr kXvfdLimitAddrWr =
+    { (uint8_t)XModbusHoldingRegisters, 0x2000, 2 };
+static const XIoBlockSpec kXvfdLimitBlocksWr[] = {
+    { 0, "wr", 4, 20, 0, &kXvfdLimitAddrWr },
+};
+static const XIoPointSpec kXvfdLimitPointsWr[] = {
+    { 0, 0, 0, XIoAccess_Write, XIO_DESC(XIoFormat_U16), "w0" },
+    { 1, 0, 2, XIoAccess_Write, XIO_DESC(XIoFormat_U16), "w1" },
+};
+static const XIoTable kXvfdLimitTableWr = {
+    "limit-wr", kXvfdLimitBlocksWr, 1, kXvfdLimitPointsWr, 2
+};
+
 /**
  * @brief 用例①：单帧读上限（m_maxReadRegisters）。
  * @details 30 个连续寄存器、上限 12 → 读组数应为 3（12+12+6），
@@ -490,7 +554,6 @@ static bool XVfdLimitSlave_writeAt(const XVfdLimitSlaveClient* c, int idx,
 static int caseMaxReadRegisters(void)
 {
     XVfdLimitRig rig;
-    XVfdLimitRange ranges[1];
     XModbusHubUnitLimits lim;
     uint16_t maxCount = 0;
     uint16_t span = 0;
@@ -499,18 +562,15 @@ static int caseMaxReadRegisters(void)
     int failBefore = g_fail;
 
     g_case = "maxReadRegisters";
-    XMemset(ranges, 0, sizeof(ranges));
-    ranges[0].m_vstart = 0;
-    ranges[0].m_count = 30;
-    ranges[0].m_remote = 0x1000;
+
 
     /* 实验组：上限 12。 */
     XMemset(&lim, 0, sizeof(lim));
     lim.m_maxReadRegisters = 12;
-    CHECK(XVfdLimitRig_build(&rig, ranges, 1, &lim, 1), "台架装配（读上限 12）");
-    if (!rig.m_hub) return g_fail - failBefore;
-    XModbusHub_startPolling(rig.m_hub);
-    XVfdLimitRig_pump(&rig, 400);
+    CHECK(XVfdLimitRig_build(&rig, &kXvfdLimitTableSeg30, &lim, 1),
+          "台架装配（读上限 12）");
+    if (!rig.m_hub || !rig.m_group) return g_fail - failBefore;
+    XVfdLimitRig_pump(&rig, 400);   /* 轮询已由 XIoDataGroup_start 自动接通 */
     groups = XModbusHub_readGroupCount(rig.m_hub, rig.m_devId);
     XVfdLimitSlave_readStats(rig.m_slave, &maxCount, &frames, &span);
     CHECK(groups > 1, "超上限的连续区被拆成多个读组（读组数 > 1）");
@@ -521,9 +581,9 @@ static int caseMaxReadRegisters(void)
     XVfdLimitRig_destroy(&rig);
 
     /* 对照组：不登记约束 → 一帧读完。 */
-    CHECK(XVfdLimitRig_build(&rig, ranges, 1, NULL, 1), "台架装配（对照组：无约束）");
-    if (!rig.m_hub) return g_fail - failBefore;
-    XModbusHub_startPolling(rig.m_hub);
+    CHECK(XVfdLimitRig_build(&rig, &kXvfdLimitTableSeg30, NULL, 1),
+          "台架装配（对照组：无约束）");
+    if (!rig.m_hub || !rig.m_group) return g_fail - failBefore;
     XVfdLimitRig_pump(&rig, 400);
     groups = XModbusHub_readGroupCount(rig.m_hub, rig.m_devId);
     XVfdLimitSlave_readStats(rig.m_slave, &maxCount, &frames, &span);
@@ -543,7 +603,6 @@ static int caseMaxReadRegisters(void)
 static int caseRangeBarrier(void)
 {
     XVfdLimitRig rig;
-    XVfdLimitRange ranges[2];
     XModbusHubUnitLimits lim;
     uint16_t maxCount = 0;
     uint16_t span = 0;
@@ -552,20 +611,14 @@ static int caseRangeBarrier(void)
     int failBefore = g_fail;
 
     g_case = "rangeBarrier";
-    XMemset(ranges, 0, sizeof(ranges));
-    ranges[0].m_vstart = 0;
-    ranges[0].m_count = 8;
-    ranges[0].m_remote = 0x1000;
-    ranges[1].m_vstart = 8;
-    ranges[1].m_count = 8;
-    ranges[1].m_remote = 0x1008;
+
 
     /* 实验组：组边界为硬边界。 */
     XMemset(&lim, 0, sizeof(lim));
     lim.m_rangeBarrier = true;
-    CHECK(XVfdLimitRig_build(&rig, ranges, 2, &lim, 1), "台架装配（组边界约束）");
-    if (!rig.m_hub) return g_fail - failBefore;
-    XModbusHub_startPolling(rig.m_hub);
+    CHECK(XVfdLimitRig_build(&rig, &kXvfdLimitTableTwo, &lim, 1),
+          "台架装配（组边界约束）");
+    if (!rig.m_hub || !rig.m_group) return g_fail - failBefore;
     XVfdLimitRig_pump(&rig, 400);
     groups = XModbusHub_readGroupCount(rig.m_hub, rig.m_devId);
     XVfdLimitSlave_readStats(rig.m_slave, &maxCount, &frames, &span);
@@ -575,9 +628,9 @@ static int caseRangeBarrier(void)
     XVfdLimitRig_destroy(&rig);
 
     /* 对照组：远端连续 → 并成一帧。 */
-    CHECK(XVfdLimitRig_build(&rig, ranges, 2, NULL, 1), "台架装配（对照组：无约束）");
-    if (!rig.m_hub) return g_fail - failBefore;
-    XModbusHub_startPolling(rig.m_hub);
+    CHECK(XVfdLimitRig_build(&rig, &kXvfdLimitTableTwo, NULL, 1),
+          "台架装配（对照组：无约束）");
+    if (!rig.m_hub || !rig.m_group) return g_fail - failBefore;
     XVfdLimitRig_pump(&rig, 400);
     groups = XModbusHub_readGroupCount(rig.m_hub, rig.m_devId);
     XVfdLimitSlave_readStats(rig.m_slave, &maxCount, &frames, &span);
@@ -597,7 +650,6 @@ static int caseRangeBarrier(void)
 static int caseSingleWriteOnly(void)
 {
     XVfdLimitRig rig;
-    XVfdLimitRange ranges[1];
     XModbusHubUnitLimits lim;
     int fc6 = 0;
     int fc16 = 0;
@@ -610,18 +662,18 @@ static int caseSingleWriteOnly(void)
     int failBefore = g_fail;
 
     g_case = "singleWriteOnly";
-    XMemset(ranges, 0, sizeof(ranges));
-    ranges[0].m_vstart = 0;
-    ranges[0].m_count = 2;
-    ranges[0].m_remote = 0x2000;
+
 
     /* 实验组：只 FC06。 */
     XMemset(&lim, 0, sizeof(lim));
     lim.m_singleWriteOnly = true;
-    CHECK(XVfdLimitRig_build(&rig, ranges, 1, &lim, 1), "台架装配（只 FC06 约束）");
-    if (!rig.m_hub) return g_fail - failBefore;
-    XModbusHub_writeValue(rig.m_hub, XModbusHoldingRegisters, 0, 0x1111);
-    XModbusHub_writeValue(rig.m_hub, XModbusHoldingRegisters, 1, 0x2222);
+    CHECK(XVfdLimitRig_build(&rig, &kXvfdLimitTableWr, &lim, 1),
+          "台架装配（只 FC06 约束）");
+    if (!rig.m_hub || !rig.m_group) return g_fail - failBefore;
+    /* 写走通道组（第 4 代的正常写路径）：点按数据描述编码成整段写 →
+     * 链路逐字交给 Hub → 脏区间按约束拆帧。 */
+    CHECK(XIoDataGroup_writeInt32(rig.m_group, 0, 0x1111) != 0, "写点 w0 受理");
+    CHECK(XIoDataGroup_writeInt32(rig.m_group, 1, 0x2222) != 0, "写点 w1 受理");
     XModbusHub_flush(rig.m_hub);
     XVfdLimitRig_pump(&rig, 200);
     XVfdLimitSlave_writeStats(rig.m_slave, &fc6, &fc16, &maxCount);
@@ -636,10 +688,13 @@ static int caseSingleWriteOnly(void)
     XVfdLimitRig_destroy(&rig);
 
     /* 对照组：无约束 → 相邻写并成一帧 FC16。 */
-    CHECK(XVfdLimitRig_build(&rig, ranges, 1, NULL, 1), "台架装配（对照组：无约束）");
-    if (!rig.m_hub) return g_fail - failBefore;
-    XModbusHub_writeValue(rig.m_hub, XModbusHoldingRegisters, 0, 0x1111);
-    XModbusHub_writeValue(rig.m_hub, XModbusHoldingRegisters, 1, 0x2222);
+    CHECK(XVfdLimitRig_build(&rig, &kXvfdLimitTableWr, NULL, 1),
+          "台架装配（对照组：无约束）");
+    if (!rig.m_hub || !rig.m_group) return g_fail - failBefore;
+    CHECK(XIoDataGroup_writeInt32(rig.m_group, 0, 0x1111) != 0,
+          "对照组写点 w0 受理");
+    CHECK(XIoDataGroup_writeInt32(rig.m_group, 1, 0x2222) != 0,
+          "对照组写点 w1 受理");
     XModbusHub_flush(rig.m_hub);
     XVfdLimitRig_pump(&rig, 200);
     XVfdLimitSlave_writeStats(rig.m_slave, &fc6, &fc16, &maxCount);
@@ -848,6 +903,10 @@ static int caseM512SlaveSemantics(void)
     CHECK(xvfdEmuGet(&em, 0x1001) == 0, "停机态 1001H 运行频率 = 0（真机：停了没有输出）");
     xvfdEmuPut(&em, 0x2000, 1);                  /* 起来（命令源已是通讯） */
     xvfdSlaveEmuTick(&em);
+    /* [2026-12-06 标度对齐] 0x1001 真机口径是 0.01Hz 定点（2026-11-10 板端
+     * 复测，见 XVfdM512.c 单位口径注）；模拟器已同口径订正（与
+     * XModbusVirtualModels.c 一致）：25.0Hz ⇒ raw 2500。 */
+
     CHECK(xvfdEmuGet(&em, 0x1001) == 2500, "运行态 1001H 运行频率跟随给定（2500=25.0Hz，0.01Hz 口径）");
     xvfdEmuPut(&em, 0x2000, 6);                  /* 减速停机 → 状态停、输出归零 */
     xvfdSlaveEmuTick(&em);
@@ -915,4 +974,5 @@ void XVfdHubLimitsTest(XVariant* data)
     fflush(stdout);
 }
 
-#endif /* XMODBUS_ON && XMODBUS_CLIENT_ON && XMODBUS_HUB_ON */
+#endif /* XMODBUS_ON && XMODBUS_CLIENT_ON && XMODBUS_HUB_ON &&
+        * XINDUSTRY_ON && XINDUSTRY_CHANNEL_ON && XINDUSTRY_MODBUS_ON */

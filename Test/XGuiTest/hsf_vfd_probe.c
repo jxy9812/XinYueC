@@ -416,7 +416,8 @@ static HsfHomeCard* homeCardByTitle(const char* titleUtf8)
  * 分区的控件核对用；只认 XCheckBox 虚表，避免误抓标签）。 ---- */
 static XCheckBox* findCheckByText(XWidget* root, const char* textUtf8)
 {
-    XVector* kids;
+    const XVector* kids;    /* XObject_children 返回 const 视图（与
+                             * homeCardByTitle 同款），声明成 const 免 C4090。 */
     size_t n;
     size_t i;
     if (!root || !textUtf8) return NULL;
@@ -513,7 +514,7 @@ int main(void)
         expect_true(!hasOverlay, "导航树已无「悬浮窗设置」（并入本地设置）");
         expect_true(!hasWindow, "导航树已无「窗口设置」（并入本地设置）");
     }
-    expect_true(!XWidget_isHidden(&g_nav->m_items[0].m_btn),
+    expect_true(!XWidget_isHidden((const XWidget*)&g_nav->m_items[0].m_btn),
                 "导航首条目可见");
     expect_true(strcmp(btnText(&g_nav->m_items[0].m_btn),
                        "\xE4\xB8\xBB\xE7\x95\x8C\xE9\x9D\xA2") == 0,
@@ -763,14 +764,15 @@ int main(void)
     expect_true(g_nav->m_expanded == -1, "初始导航树全收起");
     navClickNode(1);   /* 监视（分组，纯展开不导航）。 */
     expect_true(g_nav->m_expanded == 1, "点「监视」就地展开子菜单（手风琴）");
-    expect_true(!XWidget_isHidden(&g_nav->m_items[4].m_btn),
+    expect_true(!XWidget_isHidden((const XWidget*)&g_nav->m_items[4].m_btn),
                 "展开后「搅拌泵」条目可见");
     navClickNode(4);   /* 搅拌泵（页名 2026-11-12 用户口径；类别仍变频器）。 */
     expect_true(HsfStack_current(&g_win->m_stack) == HSF_PAGE_MONITOR_VFD,
                 "点「搅拌泵」堆栈切到搅拌泵页");
     expect_true(XWidget_isVisible(g_win->m_pageRoot[HSF_PAGE_MONITOR_VFD]),
                 "搅拌泵页根可见");
-    expect_true(XAbstractButton_isChecked(&g_nav->m_items[4].m_btn),
+    expect_true(XAbstractButton_isChecked(
+                    (const XAbstractButton*)&g_nav->m_items[4].m_btn),
                 "导航高亮：搅拌泵条目勾选");
     {
         const char* st = winStatusText();
@@ -781,7 +783,7 @@ int main(void)
     }
     navClickNode(7);   /* 数据（分组）。 */
     expect_true(g_nav->m_expanded == 7, "点「数据」展开数据组");
-    expect_true(XWidget_isHidden(&g_nav->m_items[4].m_btn),
+    expect_true(XWidget_isHidden((const XWidget*)&g_nav->m_items[4].m_btn),
                 "单展开手风琴：监视组子项收起（搅拌泵条目隐藏）");
     navClickNode(8);   /* 历史数据。 */
     expect_true(HsfStack_current(&g_win->m_stack) == HSF_PAGE_DATA_HISTORY,

@@ -1,18 +1,25 @@
-﻿
-/**
+﻿/*
  * @file       HsfServerIoVfd.c
- * @brief      服务端变频器站实现（品牌装配逻辑自 HsfServerIo.c 平移）。
- * @details    装配顺序（对齐 Test/XProtocolTest/xfdv_m512_rtu_test.c 真机范本）：
- *               1) 通信组惰性建段（映射表由编排层传入，本模块只 addRange）；
- *               2) 按点规格建通道点并登记进组；
- *               3) 品牌绑定表把 role → (区, 虚拟地址) 绑到链路；
- *               4) XVfdDevice_bindPoint 把语义规格与点配对；
- *               5) 品牌从站约束（单帧读上限/组边界/只 FC06）翻译成
- *                  XModbusHubUnitLimits 交给 Hub。
- *             [虚拟地址] 恒等映射：虚拟地址 = 远端地址。每路总线各有一个
- *             Hub，本路变频器独占该 Hub 的品牌地址段（0x1000/0x2xxx/0x3xxx/
- *             0x7xxx/0x8xxx/0xA0xx/0xF0xx~0xFFxx），同总线的其它从站用
- *             独立 vbase 避开。
+ * @brief      服务端变频器站实现（XIoData 第 4 代契约装配）。
+ * @details    装配顺序（对齐 GUIDE 3.1 调用方装配范本）：
+ *               1) 站通道组 + 站链路：XModbusLink_create(Hub, 设备号, 站号)，
+ *                  一台从站一个链路；
+ *               2) 从站协议约束（XVfdM512_unitProtocol）翻译成
+ *                  XModbusHubUnitLimits 经 XModbusLink_setUnitLimits 交给
+ *                  链路（约束挂在链路上，不再直调 Hub）；
+ *               3) XVfdDevice_mount(dev, group, link, XVfdM512_ioTable())
+ *                  一次装完：挂链路 + 登记块与点 + 设调度（映射段、虚拟
+ *                  地址、轮询节拍由链路在登记块时自动完成，本模块不再
+ *                  手工建段/建点/绑点）+ 绑语义槽 + 订阅组信号；
+ *               4) XIoDataGroup_start 启动采集与质量巡检。
+ *             [质量口径] 陈旧/离线由通道组统一判（门限 = max(块声明基线,
+ *             实际刷新周期 × 3)）；站层与设备层不再各自写陈旧定时器。
+ *             [旧装配口径的订正随删随改] 旧实现按点类型把 DI 换算成离散
+ *             输入区、DO 换算成线圈区（2026-11-04 实锅及其修补），且语义
+ *             点标度恒 div=1——M512 的 DI/DO 实际是 1007H/1008H 的 16 位
+ *             位图寄存器、各遥测点各有自己的除率，第 4 代这些都由品牌
+ *             声明表（XVfdM512_Modbus.c 的数据描述）表达，本文件不再有
+ *             建点代码，问题随之收口。
  */
 #include "HsfServerIoVfd.h"
 #include "XMemory.h"
@@ -21,79 +28,58 @@
 #include "HsfServerConfig.h"
 
 #include "XModbusHub.h"
-#include "XModbusMapping.h"
 #include "XModbusLink.h"
 #include "XIoLink.h"
-#include "XIoChannelGroup.h"
-#include "XIoPoint.h"
-#include "XIoAnalogPoint.h"
+#include "XIoDataGroup.h"
+#include "XIoTable.h"
 #include "XVfdDevice.h"
 #include "XVfdBind.h"
 #include "XVfdM512.h"
 #include "XPrintf.h"
 #include <string.h>
 
-/** @brief 通信组表容量上限（与 XVfdM512 的组数对齐并留余量）。 */
-#define HSF_VFD_GROUP_CAP   48
-
 /* ==================== 内部辅助 ==================== */
 
 /**
- * @brief 在通信组表里找覆盖某远端地址的组。
- * @return 组下标；未覆盖返回 -1。
+ * @brief 品牌从站约束 → 链路的 XModbusHubUnitLimits。
+ * @details 第 4 代约束的作用域仍是「从站」，但落点从 Hub 改为**链路**
+ *          （一台从站一个链路，约束随链路登记的块生效）；分级节拍口径
+ *          照旧（HSF_VFD_MIN_POLL_MS=0 = 占满轮转）。
+ * @note  [必须 memset 2026-11-10 实锅] 结构体里本函数没显式填的字段
+ *        （m_preTxQuietMs）若留栈垃圾（Debug 构建 = 0xCCCCCCCC ≈ 34 亿
+ *        毫秒）⇒ 发帧前静默闸要求 34 亿毫秒总线静默 ⇒ 变频器站的读组
+ *        **永远**轮不到。凡是"栈上局部结构体交给框架"的调用点，一律先
+ *        memset——本处是当年唯一漏掉的一处，第 4 代落点变了，纪律不变。
  */
-static int vfdFindGroup(const XVfdCommGroup* groups, int count, uint16_t addr)
+static void vfdApplyUnitLimits(HsfServerIoVfd* st)
 {
-    int i;
-    for (i = 0; i < count; ++i) {
-        if (addr >= groups[i].m_remoteStart &&
-            addr < (uint16_t)(groups[i].m_remoteStart + groups[i].m_count)) {
-            return i;
-        }
-    }
-    return -1;
+    const XVfdUnitProtocol* proto = XVfdM512_unitProtocol();
+    XModbusHubUnitLimits lim;
+    if (!st || !st->m_link) return;
+    if (!proto) return;                 /* 无约束 = 用链路/Hub 缺省。 */
+    memset(&lim, 0, sizeof(lim));
+    lim.m_maxReadRegisters = proto->m_maxReadRegisters;
+    lim.m_rangeBarrier = proto->m_rangeBarrier;
+    lim.m_singleWriteOnly = proto->m_singleWriteOnly;
+    lim.m_minPollIntervalMs = HSF_VFD_MIN_POLL_MS;   /* 0=占满轮转。 */
+    XModbusLink_setUnitLimits(st->m_link, &lim);
 }
 
 /**
- * @brief 惰性登记一个通信组映射段（恒等映射：vbase=远端起始地址）。
- * @param st 目标站；g 通信组；gi 组下标。
- * @return 登记成功返回 true。
+ * @brief 数本站周期采集的块数（一圈要轮的读组数；周期 0 的按需块不算）。
+ * @details 声明表里主遥测块周期 200ms、只写块与参数块周期 0——只数前者，
+ *          它就是旧口径里的「通信组数」（轮转周期 = 组数 × 拍长）。
  */
-static bool vfdEnsureGroup(HsfServerIoVfd* st, const XVfdCommGroup* g, int gi)
+static int vfdCountPollBlocks(const XIoDataGroup* group)
 {
-    XModbusHub* hub = HsfServerBus_hub(st->m_bus);
-    XModbusRegisterType area;
-    int devId = HsfServerBus_deviceId(st->m_bus);
-    uint16_t base;
-
-    if (gi < 0 || gi >= HSF_VFD_GROUP_CAP) return false;
-    if (st->m_vbaseBuilt[gi]) return true;
-    /* ⚠ 区换算必须按 XIoPoint 类型（g->m_area 存的是点类型，不是区号）：
-     *   XIoPoint_DigitalInput=1 → DiscreteInputs、DigitalOutput=2 → Coils、
-     *   AnalogInput/AnalogOutput → HoldingRegisters（本机 IR 不用于遥测）。
-     *   原实现按 0/1/default 判定，把 DI 错成 Coils（2026-11-04 实锅）。 */
-    switch (g->m_area) {
-    case XIoPoint_DigitalInput:  area = XModbusDiscreteInputs; break;
-    case XIoPoint_DigitalOutput: area = XModbusCoils; break;
-    default:                     area = XModbusHoldingRegisters; break;
+    int i;
+    int n = 0;
+    if (!group) return 0;
+    /* 组没有公开的块枚举入口：按块 id 全域扫描（装配期一次性动作）。 */
+    for (i = 0; i < XIO_BLOCK_CAP; ++i) {
+        if (XIoDataGroup_periodMs(group, (uint16_t)i) > 0) ++n;
     }
-    base = g->m_remoteStart;        /* 恒等映射：虚拟地址 = 远端地址。 */
-    if (!XModbusMapping_addRangeEx(st->m_map, area, base, g->m_count,
-                                   devId, (int)st->m_unitId,
-                                   g->m_remoteStart, 0,
-                                   (uint8_t)g->m_flags)) {
-        XPrintf("HsfServerIoVfd: addRange(v=0x%04X remote=0x%04X count=%u "
-                "area=%d) 失败\n",
-                (unsigned)base, (unsigned)g->m_remoteStart, g->m_count, (int)area);
-        return false;
-    }
-    XPrintf("HsfServerIoVfd: seg[%d] type=%u area=%d v=0x%04X remote=0x%04X "
-            "count=%u flags=%u\n", gi, (unsigned)g->m_area, (int)area,
-            (unsigned)base, (unsigned)g->m_remoteStart, g->m_count,
-            (unsigned)g->m_flags);
-    st->m_vbase[gi] = base;
-    st->m_vbaseBuilt[gi] = 1;
-    return true;
+    return n;
 }
 
 /**
@@ -113,130 +99,6 @@ static void VHsfServerIoVfd_onDeviceError(XObject* receiver, XVarList* args)
             (void*)receiver, (msg && msg[0]) ? msg : "(空)");
 }
 
-/**
- * @brief 按品牌规格建语义点（AI/AO 用 XIoAnalogPoint，DI/DO 用基类）。
- * @return 新点（autoDelete 语义，交给组托管）；失败返回 NULL。
- * @note 语义点不在通道层标度（XVfdDevice 的 DecodePoint 需要原生量自己
- *       换算，int32 截断会丢精度），恒 div=1；参数点另行标度。
- */
-static XIoPoint* vfdMakePoint(const XVfdPointSpec* spec, int area)
-{
-    XIoPoint* pt;
-    if (!spec) return NULL;
-    if (spec->m_type == (uint8_t)XIoPoint_AnalogInput ||
-        spec->m_type == (uint8_t)XIoPoint_AnalogOutput) {
-        XIoAnalogPoint* apt = XIoAnalogPoint_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
-        if (!apt) return NULL;
-        pt = &apt->m_base;
-    } else {
-        pt = XIoPoint_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
-        if (!pt) return NULL;
-    }
-    XIoPoint_setRole(pt, spec->m_role);
-    XIoPoint_setType(pt, (XIoPointType)spec->m_type);
-    XIoPoint_setTag(pt, spec->m_tag);
-    XIoPoint_setSigned(pt, spec->m_signed != 0);
-    if (spec->m_type == (uint8_t)XIoPoint_AnalogInput) {
-        XIoPoint_setUseHolding(pt, area == 2);   /* AI 落 HR 区（本工程口径）。 */
-    }
-    XIoAnalogPoint_setScale((XIoAnalogPoint*)pt, 1, 1, 0, 0);
-    return pt;
-}
-
-/**
- * @brief 按品牌绑定表装配全部语义点 + 从站协议约束。
- * @return 全部成功返回 true。
- */
-static bool vfdMountBrand(HsfServerIoVfd* st)
-{
-    const XVfdBindTable* bind = XVfdM512_modbusBinding();
-    const XVfdCommGroup* groups;
-    int groupCount;
-    int specCount = 0;
-    const XVfdPointSpec* specs = XVfdM512_pointSpecs(&specCount);
-    int i;
-
-    if (!bind || !bind->m_groups || bind->m_groupCount <= 0 ||
-        !specs || specCount <= 0) {
-        XPrintf("HsfServerIoVfd: M512 绑定表/点规格表为空\n");
-        return false;
-    }
-    groups = bind->m_groups;
-    groupCount = bind->m_groupCount;
-    /* [记组数 2026-11-10] 快照陈旧阈值要按「轮转周期 = 组数 × 拍长」算：
-     * Hub 每拍只发一个读组，组数就是一圈要发多少帧。 */
-    st->m_groupCount = groupCount;
-    for (i = 0; i < specCount; ++i) {
-        XVfdPointBinding pb;
-        int gi;
-        uint16_t vaddr;
-        XIoPoint* pt;
-        int area;
-        if (!XVfdBind_findPoint(bind, specs[i].m_role, &pb)) {
-            XPrintf("HsfServerIoVfd: 点 %s 无绑定表条目\n",
-                    specs[i].m_tag ? specs[i].m_tag : "?");
-            return false;
-        }
-        gi = vfdFindGroup(groups, groupCount, pb.m_address);
-        if (gi < 0) {
-            XPrintf("HsfServerIoVfd: 点 %s 地址 0x%04X 不在任何通信组内\n",
-                    specs[i].m_tag ? specs[i].m_tag : "?", pb.m_address);
-            return false;
-        }
-        if (!vfdEnsureGroup(st, &groups[gi], gi)) return false;
-        /* 虚拟地址 = 组虚拟起点 + 组内偏移（远端 0x1001 组 → vbase+0..）。 */
-        vaddr = (uint16_t)(st->m_vbase[gi] +
-                           (pb.m_address - groups[gi].m_remoteStart));
-        area = (int)XModbusLink_areaOfType((int)specs[i].m_type, true);
-        pt = vfdMakePoint(&specs[i], area);
-        if (!pt) return false;
-        if (!XIoChannelGroup_addPoint(st->m_group, pt, true)) {
-            XClassDelete((XClass*)pt);
-            return false;
-        }
-        if (!XVfdDevice_bindPoint((XVfdDevice*)st->m_dev, &specs[i], pt)) {
-            (void)XIoChannelGroup_removeRole(st->m_group, specs[i].m_role);
-            XPrintf("HsfServerIoVfd: 绑定点 %s 失败\n",
-                    specs[i].m_tag ? specs[i].m_tag : "?");
-            return false;
-        }
-        if (!XIoLink_bindRole_base((XIoLink*)st->m_link, specs[i].m_role,
-                                   vaddr, (uint32_t)area)) {
-            XPrintf("HsfServerIoVfd: bindRole(role=%u v=0x%04X area=%d) 失败\n",
-                    (unsigned)specs[i].m_role, (unsigned)vaddr, area);
-            return false;
-        }
-        XPrintf("HsfServerIoVfd: bind role=%u tag=%s v=0x%04X area=%d\n",
-                (unsigned)specs[i].m_role,
-                specs[i].m_tag ? specs[i].m_tag : "?", (unsigned)vaddr, area);
-    }
-    /* 从站协议约束（单帧读上限/组边界/只允许单写/分级节拍——作用域=从站）。 */
-    if (bind->m_protocol) {
-        XModbusHubUnitLimits lim;
-        XModbusHub* hub = HsfServerBus_hub(st->m_bus);
-        /* [2026-11-10 根修：必须清零]
-         * XModbusHubUnitLimits 里本函数没显式填的字段（本次是
-         * m_preTxQuietMs）此前留着**栈垃圾**（Debug 构建 = 0xCCCCCCCC
-         * ≈ 34 亿毫秒）⇒ Hub 的「发帧前静默闸」要求 34 亿毫秒总线静默
-         * ⇒ 变频器站的读组**永远**轮不到：现场表现为"变频器整站离线、
-         * 失败计数=0、游标卡在 1、其余组从不再发"，而同一总线上温湿度站
-         * 一切正常。其它三站的装配（温湿度/流量计/浊度仪）都有 memset，
-         * 只有变频器这一处漏了。
-         * 框架侧另有兜底（setUnitLimits 夹住离谱值 + 静默闸饥饿逃逸），
-         * 但根因在本处 ⇒ 本处必须清零。 */
-        XMemset(&lim, 0, sizeof(lim));
-        lim.m_maxReadRegisters = bind->m_protocol->m_maxReadRegisters;
-        lim.m_rangeBarrier = bind->m_protocol->m_rangeBarrier;
-        lim.m_singleWriteOnly = bind->m_protocol->m_singleWriteOnly;
-        lim.m_minPollIntervalMs = HSF_VFD_MIN_POLL_MS;   /* 0=占满轮转。 */
-        if (!XModbusHub_setUnitLimits(hub, HsfServerBus_deviceId(st->m_bus),
-                                      (int)st->m_unitId, &lim)) {
-            XPrintf("HsfServerIoVfd: setUnitLimits(变频器) 失败\n");
-            return false;
-        }
-    }
-    return true;
-}
 
 /* ==================== 生命周期 ==================== */
 
@@ -271,23 +133,30 @@ bool HsfServerIoVfd_mount(HsfServerIoVfd* st, HsfServerBus* bus,
                           XModbusMapping* map, int unitId,
                           int actionTimeoutMs, int statusIntervalMs)
 {
+    XModbusHub* hub;
+    int devId;
+    /* 第 4 代：映射段由链路在登记块时自动完成，map 参数仅为兼容签名保留。 */
+    (void)map;
     if (!st || st->m_mounted) return false;
-    if (!bus || !map) return false;
-    if (!HsfServerBus_hub(bus) || HsfServerBus_deviceId(bus) < 0) {
+    if (!bus) return false;
+    hub = HsfServerBus_hub(bus);
+    devId = HsfServerBus_deviceId(bus);
+    if (!hub || devId < 0) {
         XPrintf("HsfServerIoVfd: 总线未就绪\n");
         return false;
     }
     st->m_bus = bus;
-    st->m_map = map;
     st->m_unitId = unitId;
 
-    st->m_group = XIoChannelGroup_create();
-    st->m_link = XModbusLink_create(HsfServerBus_hub(bus));
-    if (!st->m_group || !st->m_link ||
-        !XIoChannelGroup_setLink(st->m_group, (XIoLink*)st->m_link)) {
+    st->m_group = XIoDataGroup_create();
+    st->m_link = XModbusLink_create(hub, devId, (uint8_t)unitId);
+    if (!st->m_group || !st->m_link) {
         XPrintf("HsfServerIoVfd: 站组/链路装配失败\n");
         goto fail;
     }
+    /* 从站协议约束（单帧读上限/组边界/只允许单写/分级节拍——作用域=从站，
+     * 第 4 代挂在链路上，随链路登记的块生效）。 */
+    vfdApplyUnitLimits(st);
     st->m_dev = XVfdM512_create();
     if (!st->m_dev) goto fail;
     /* 设备错误留痕（见槽函数说明；receiver=设备自身，随设备析构自断）。 */
@@ -295,25 +164,31 @@ bool HsfServerIoVfd_mount(HsfServerIoVfd* st, HsfServerBus* bus,
                       XSignal(XVfdDevice_errorOccurred_signal),
                       (XObject*)st->m_dev, VHsfServerIoVfd_onDeviceError,
                       XConnectionType_Auto);
-    if (!XVfdDevice_attach((XVfdDevice*)st->m_dev, st->m_group)) {
-        XPrintf("HsfServerIoVfd: 变频器设备挂组失败\n");
+    /* 一次装完：挂链路 + 登记块点与调度（映射段/虚拟地址由链路自动完成）
+     * + 绑语义槽 + 订阅组 blockUpdated/writeFinished/readFinished 信号。 */
+    if (!XVfdDevice_mount((XVfdDevice*)st->m_dev, st->m_group,
+                          (XIoLink*)st->m_link, XVfdM512_ioTable())) {
+        XPrintf("HsfServerIoVfd: 变频器设备挂声明表失败\n");
         goto fail;
     }
-    if (!vfdMountBrand(st)) goto fail;
-    /* 链路订阅：必须在 HsfServerBus_start **之前**建立。Hub 的
-     * valueChanged 是「变化才发」，首拍之后稳定量不再发——订阅晚一拍就
-     * 拿不到初值（2026-11-04 温湿度实锅；变频器因状态字每拍都变而侥幸）。 */
-    if (!XIoLink_start_base((XIoLink*)st->m_link)) {
-        XPrintf("HsfServerIoVfd: 链路启动失败\n");
+    /* 记轮询块数：一圈 = 轮询块数 × 拍长（陈旧基线估算的兜底口径）。 */
+    st->m_groupCount = vfdCountPollBlocks(st->m_group);
+    /* 启动采集 + 质量巡检（取代旧实现里直接启动链路那一步）。链路订阅 Hub 信号
+     * 在 HsfServerBus_start **之前**建立：Hub 的 valueChanged 是「变化才发」，
+     * 首拍之后稳定量不再发——订阅晚一拍就拿不到初值（2026-11-04 温湿度
+     * 实锅；变频器因状态字每拍都变而侥幸）。 */
+    if (!XIoDataGroup_start(st->m_group)) {
+        XPrintf("HsfServerIoVfd: 通道组启动失败\n");
         goto fail;
     }
-    /* 设备参数：动作监督放宽（28 组轮转）、状态周期发布、开控制闸
+    /* 设备参数：动作监督放宽（多块轮转）、状态周期发布、开控制闸
      *（权限在 XLink 角色层管，服务端设备闸恒开）。 */
     XVfdDevice_setActionTimeout((XVfdDevice*)st->m_dev, actionTimeoutMs);
     XVfdDevice_setStatusInterval((XVfdDevice*)st->m_dev, statusIntervalMs);
     XVfdDevice_setControlEnabled((XVfdDevice*)st->m_dev, true);
     st->m_mounted = true;
-    XPrintf("HsfServerIoVfd: 站 %d 装配完成\n", unitId);
+    XPrintf("HsfServerIoVfd: 站 %d 装配完成（轮询块 %d）\n",
+            unitId, st->m_groupCount);
     return true;
 
 fail:
@@ -325,17 +200,24 @@ void HsfServerIoVfd_unmount(HsfServerIoVfd* st)
 {
     if (!st) return;
     if (st->m_dev) {
+        /* 先 detach（退订组信号 + 停定时器 + 清槽）再删设备。 */
         XVfdDevice_detach((XVfdDevice*)st->m_dev);
         XClassDelete((XClass*)st->m_dev);
         st->m_dev = NULL;
     }
-    if (st->m_group) { XClassDelete((XClass*)st->m_group); st->m_group = NULL; }
+    if (st->m_group) {
+        /* 契约要求组析构前先解组与链路的借用（setLink(group, NULL)），
+         * 链路随后删除，悬垂窗口内无人发事件。 */
+        (void)XIoDataGroup_setLink(st->m_group, NULL);
+        XClassDelete((XClass*)st->m_group);
+        st->m_group = NULL;
+    }
     if (st->m_link)  { XClassDelete((XClass*)st->m_link);  st->m_link = NULL; }
     st->m_bus = NULL;
-    st->m_map = NULL;
     st->m_unitId = -1;
-    XMemset(st->m_vbaseBuilt, 0, sizeof(st->m_vbaseBuilt));
-    XMemset(st->m_vbase, 0, sizeof(st->m_vbase));
+    st->m_groupCount = 0;
+    st->m_staleMs = 0;
+
     st->m_mounted = false;
 }
 
@@ -349,37 +231,36 @@ bool HsfServerIoVfd_isMounted(const HsfServerIoVfd* st)
     return st && st->m_mounted;
 }
 
-/* ==================== 快照陈旧阈值（随轮转周期） ==================== */
+/* ==================== 快照陈旧基线（随轮转周期） ==================== */
 
 uint32_t HsfServerIoVfd_applyStaleMs(HsfServerIoVfd* st, int pollMs)
 {
-    uint32_t roundMs;
+    uint32_t roundMs = 0u;
     uint32_t ms;
     int tickMs = pollMs;
+    int i;
     if (!st || !st->m_mounted) return 0;
-    /* [拍长取 Hub 的真实节拍 2026-11-10] 一圈 = 组数 × **Hub 的拍长**
-     * （Hub 每拍只发一个读组）。Hub 的拍长 = 该总线上各从站周期里最紧
-     * 的那档（不是变频器自己那档）——取错了会把阈值算大（链路真断了也
-     * 半天不报）。查不到才退回调用方给的拍长。 */
-    if (st->m_bus) {
-        XModbusHub* hub = HsfServerBus_hub(st->m_bus);
-        if (hub) {
-            const size_t t = XModbusHub_pollInterval(hub,
-                                            HsfServerBus_deviceId(st->m_bus));
-            if (t > 0) tickMs = (int)t;
-        }
+    /* [第 4 代：不问 Hub] 块的实际刷新周期由链路的 BlockPeriod 槽如实回报
+     * （= 总线拍长 × 本站读组数，总线轮转已含在内），从通道组取；尚未
+     * 回报（首拍前）退回「调用方拍长 × 轮询块数」估算。 */
+    for (i = 0; i < XIO_BLOCK_CAP; ++i) {
+        const uint32_t p = XIoDataGroup_periodMs(st->m_group, (uint16_t)i);
+        if (p > 0) { roundMs = p; break; }
     }
-    /* 轮转周期 = 组数 × 拍长（Hub 每拍只发一个读组）。 */
-    roundMs = (tickMs > 0 && st->m_groupCount > 0)
-                  ? (uint32_t)tickMs * (uint32_t)st->m_groupCount : 0u;
+    if (roundMs == 0u && tickMs > 0 && st->m_groupCount > 0) {
+        roundMs = (uint32_t)tickMs * (uint32_t)st->m_groupCount;
+    }
     ms = HSF_VFD_STALE_MS;
-    if (roundMs > 0) {
-        const uint32_t byRound = roundMs * 2u;   /* 容一圈抖动 */
+    if (roundMs > 0u) {
+        const uint32_t byRound = roundMs * 2u;   /* 容一圈抖动（旧口径保持） */
         if (byRound > ms) ms = byRound;
     }
     st->m_staleMs = ms;
+    /* [第 4 代] setStaleMs 的语义已改成「写通道组的块基线」（基线只能把
+     * 门限抬长；最终门限 = max(基线, 实际刷新周期 × 3) 由组统一判），
+     * 设备层与站层都不再自判陈旧。 */
     if (st->m_dev) XVfdDevice_setStaleMs((XVfdDevice*)st->m_dev, ms);
-    XPrintf("HsfServerIoVfd: 陈旧阈值 %ums（组数=%d 拍长=%dms 轮转=%ums）\n",
+    XPrintf("HsfServerIoVfd: 陈旧基线 %ums（轮询块=%d 拍长=%dms 轮转=%ums）\n",
             (unsigned)ms, st->m_groupCount, tickMs, (unsigned)roundMs);
     return ms;
 }

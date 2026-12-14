@@ -1,11 +1,13 @@
 /**
  * @file       XVfdM512.c
  * @brief      511M/512M/513M 系列变频器子类实现（通道点驱动）。
- * @details    [2026-11-02 分层收口] 本文件只含**语义知识**：点规格表（role/type/
- *             div/caps/signed/tag）、参数描述表、故障表、命令码表、状态/故障解码、
+ * @details    [2026-11-02 分层收口] 本文件只含**语义知识**：点规格表（role/div/
+ *             tag/caps 四列）、参数描述表、故障表、命令码表、状态/故障解码、
  *             命令字编码、频率百分比换算（P0.10 基准）与通讯通道前置检查。
- *             **不含任何总线地址**——地址、通信组、从站约束都在绑定层
- *             XVfdM512_Modbus.c（XVfdM512_modbusBinding），换总线只换那份表。
+ *             [2026-12-06 XIoData 第 4 代] 点规格表不再带点类型与符号位：
+ *             原生编码（类型、符号、除率）与地址都在品牌声明表
+ *             XVfdM512_Modbus.c（XVfdM512_ioTable，XIoTable）的数据描述里，
+ *             设备层从通道点读到的已经是工程值。换总线只换那份声明表。
  *             数据进/控制出一律经基类
  *             （XVfdDevice_readRole/writeRole/actionWrite）下沉到通道点。
  *             手册依据：《511M/512M/513M 高性能矢量变频器使用说明书》
@@ -20,32 +22,25 @@
 #include "XVfdCommandEnum_Protected.h"
 #include <string.h>
 
-/* ==================== 通信组表 ====================
- * 手册条目级的远端地址区间。**组边界不是地址连续性**：1000H「通讯设定值」
- * 与 1001H~1020H「运行/停机参数」地址相邻却分属两条条目，一帧不得同时读。
- * 装配层按组切映射段（每组一段），读帧因此天然不跨组。
- * 组内只列「本实现用到的连续子区间」：手册若干组内部有未印的空洞
- * （P0.20 / U0.48 前 / U0.50~U0.57），空洞处不映射即不读。 */
+/* ==================== 通信组说明 ====================
+ * [2026-12-06 XIoData 第 4 代] 旧的「通信组表」已由品牌声明表取代：
+ * 块 = 一帧能读的连续寄存器段（含原生地址与采集周期），随 XVfdM512_ioTable()
+ * 导出（XVfdM512_Modbus.c）。块边界是**手册条目**，不是地址连续性——
+ * 1000H「通讯设定值」与 1001H~1020H「运行/停机参数」地址相邻却分属两条
+ * 条目，一帧不得同时读；每条只覆盖「本实现实际用到的连续子区间」，手册
+ * 未印的空洞地址一律不映射、不读。 */
 
-/* ==================== 通信组表 ====================
- * 手册条目级的远端地址区间。**组边界不是地址连续性**：1000H「通讯设定值」
- * 与 1001H~1020H「运行/停机参数」地址相邻却分属两条条目，一帧不得同时读。
- * 装配层按组切映射段（每组一段），读帧因此天然不跨组。
- *
- * 每条只覆盖「本实现实际用到的那一段连续地址」——**不整段铺开**：手册条目
- * 内含大量未用地址（U 组 0x7000~0x7074 有 75 字，本实现只用电机温度一处），
- * 整段映射会让读帧数暴涨（本型号地址天然分散：严格按功能码组边界读，
- * 读帧数 ≈ 用到的连续子区间数）。手册未印的空洞地址一律不映射、不读。
- */
-
-
-/* ==================== 点规格表 ==================== */
+/* ==================== 点规格表 ====================
+ * 只承载语义：role / div（原生单位除率说明，仅供界面提示）/ tag / caps。
+ * 原生编码（类型、符号、除率）与地址都在品牌声明表（XIoTable）的数据
+ * 描述里，与语义点表三列（role/div/tag）一一对应——改本表行数必须同步
+ * XVfdM512_Modbus.c 的 s_m512Points（M512_SPEC_POINT_COUNT）。 */
 
 static const XVfdPointSpec s_m512Specs[] = {
-    /* role                    type                   div  tag                                caps                 signed */
+    /* role                    div  tag                                caps */
     /* ---- 读点（遥测） ---- */
-    { XVfdRole_StatusWord,     XIoPoint_AnalogInput,   1, "STATE", 0,                   0 },
-    { XVfdRole_FaultCode,      XIoPoint_AnalogInput,   1, "FAULT", 0,                   0 },
+    { XVfdRole_StatusWord,      1, "STATE", 0 },
+    { XVfdRole_FaultCode,       1, "FAULT", 0 },
     /* [单位口径 2026-11-10 板端实机复测定案——0x1001 = 0.01Hz（÷100）]
      * 本条曾是「÷10」，依据是旧实测定标文档里的一句「写 0x1000=2000 ⇒
      * 面板 10Hz、0x1001=100」。2026-11-10 在板端 hd-rk3568 上对**真机**
@@ -59,49 +54,49 @@ static const XVfdPointSpec s_m512Specs[] = {
      * Python 侧 devices.py 的 ÷100 **本来就是对的**，本处与模拟从站
      * （XModbusVirtualModels.c 0x1001 = outHz×100）同步订正为 ÷100，
      * 两端口径归一（客户端显示的输出频率/转速不再差 10 倍）。 */
-    { XVfdRole_OutputFreq,     XIoPoint_AnalogInput, 100, "RFR",  0,                   0 },
-    { XVfdRole_BusVoltage,     XIoPoint_AnalogInput,  10, "VBUS", 0,                   0 },
-    { XVfdRole_OutputVoltage,  XIoPoint_AnalogInput,   1, "UOP",   0,                   0 },
-    { XVfdRole_OutputCurrent,  XIoPoint_AnalogInput,  100, "LCR",   0,                   0 },
-    { XVfdRole_OutputPower,    XIoPoint_AnalogInput,  10, "OPR",   XVfdCap_PowerReport, 0 },
-    { XVfdRole_Torque,         XIoPoint_AnalogInput,  10, "OTR",   XVfdCap_TorqueReport, 0 },
-    { XVfdRole_DiBits,         XIoPoint_AnalogInput,   1, "DI",    XVfdCap_DiDoStatus,  0 },
-    { XVfdRole_DoBits,         XIoPoint_AnalogInput,   1, "DO",    XVfdCap_DiDoStatus,  0 },
-    { XVfdRole_Ai1,            XIoPoint_AnalogInput,  100, "AI1",   XVfdCap_AiMonitor,   0 },
-    { XVfdRole_Ai2,            XIoPoint_AnalogInput,  100, "AI2",   XVfdCap_AiMonitor,   0 },
-    { XVfdRole_Ai3,            XIoPoint_AnalogInput,  100, "AI3",   XVfdCap_AiMonitor,   0 },
-    { XVfdRole_PidSetpoint,    XIoPoint_AnalogInput,   1, "PIDS",  XVfdCap_PidMonitor,  0 },
-    { XVfdRole_PidFeedback,    XIoPoint_AnalogInput,   1, "PIDF",  XVfdCap_PidMonitor,  0 },
-    { XVfdRole_PlcStep,        XIoPoint_AnalogInput,   1, "PLC",   0,                   0 },
+    { XVfdRole_OutputFreq,    100, "RFR",   0 },
+    { XVfdRole_BusVoltage,     10, "VBUS",  0 },
+    { XVfdRole_OutputVoltage,   1, "UOP",   0 },
+    { XVfdRole_OutputCurrent, 100, "LCR",   0 },
+    { XVfdRole_OutputPower,    10, "OPR",   XVfdCap_PowerReport },
+    { XVfdRole_Torque,         10, "OTR",   XVfdCap_TorqueReport },
+    { XVfdRole_DiBits,          1, "DI",    XVfdCap_DiDoStatus },
+    { XVfdRole_DoBits,          1, "DO",    XVfdCap_DiDoStatus },
+    { XVfdRole_Ai1,            100, "AI1",  XVfdCap_AiMonitor },
+    { XVfdRole_Ai2,            100, "AI2",  XVfdCap_AiMonitor },
+    { XVfdRole_Ai3,            100, "AI3",  XVfdCap_AiMonitor },
+    { XVfdRole_PidSetpoint,     1, "PIDS",  XVfdCap_PidMonitor },
+    { XVfdRole_PidFeedback,     1, "PIDF",  XVfdCap_PidMonitor },
+    { XVfdRole_PlcStep,         1, "PLC",   0 },
     /* 1013H 单位是 1Hz（附录1 停机/运行参数表），不是 0.01kHz。 */
-    { XVfdRole_PulseFreq,      XIoPoint_AnalogInput,   1, "PULSE", 0,                   0 },
-    { XVfdRole_LoadSpeed,      XIoPoint_AnalogInput,   1, "LOAD",  0,                   0 },
-    { XVfdRole_PowerOnHours,   XIoPoint_AnalogInput,  60, "PON",   XVfdCap_RuntimeStats, 0 },
-    { XVfdRole_RunHours,       XIoPoint_AnalogInput,  600, "RUN",   XVfdCap_RuntimeStats, 0 },
-    { XVfdRole_SetFreq,        XIoPoint_AnalogInput,   10, "FRQ",   0,                   0 },
-    { XVfdRole_MotorTemp,      XIoPoint_AnalogInput,   1, "MTMP",  XVfdCap_MotorTemp,   0 },
-    /* 最大频率既是遥测又是可调参数（P0.10）：用 AO 承载——AO 的 ReadRaw 同样
-     * 读 Hub 缓存，故一点即可读可写（AI 点不可写，会挡住参数写入）。 */
-    { XVfdRole_MaxFreq,        XIoPoint_AnalogOutput,  10, "MAXF",  0,                   0 },
+    { XVfdRole_PulseFreq,       1, "PULSE", 0 },
+    { XVfdRole_LoadSpeed,       1, "LOAD",  0 },
+    { XVfdRole_PowerOnHours,   60, "PON",   XVfdCap_RuntimeStats },
+    { XVfdRole_RunHours,      600, "RUN",   XVfdCap_RuntimeStats },
+    { XVfdRole_SetFreq,        10, "FRQ",   0 },
+    { XVfdRole_MotorTemp,       1, "MTMP",  XVfdCap_MotorTemp },
+    /* 最大频率既是遥测又是可调参数（P0.10）：在声明表里落在 P0.10 的按需
+     * 参数块上、访问方向为可读写（读回缓存 + 参数写入共用一点）。 */
+    { XVfdRole_MaxFreq,        10, "MAXF",  0 },
     /* ---- 写点（控制） ---- */
-    { XVfdRole_CommandWord,    XIoPoint_AnalogOutput,  1, "CMD",   0,                   0 },
-    /* 1000H 通讯设定值是 16 位补码（-10000~+10000 = ±100.00%）：必须标有符号，
-     * 否则通道层的无符号钳位会把反转给负频率写成 0。 */
-    { XVfdRole_FreqSet,        XIoPoint_AnalogOutput, 100, "FREQ%", 0,                   1 },
-    { XVfdRole_DoForce,        XIoPoint_AnalogOutput,  1, "DOF",   XVfdCap_DoForce,     0 },
-    { XVfdRole_AoForce,        XIoPoint_AnalogOutput,  1, "AOF1",  XVfdCap_AoForce,     0 },
-    { XVfdRole_AoForce2,       XIoPoint_AnalogOutput,  1, "AOF2",  XVfdCap_AoForce,     0 },
-    { XVfdRole_PulseForce,     XIoPoint_AnalogOutput,  1, "PULOF", XVfdCap_PulseForce,  0 },
-    /* PC.00~PC.15 多段指令同样是 ±100% 的补码量。 */
-    { XVfdRole_PresetSpeed,    XIoPoint_AnalogOutput, 100, "PC00",  XVfdCap_MultiSpeed | XVfdCap_PresetSpeed16, 1 },
-    { XVfdRole_PidTarget,      XIoPoint_AnalogOutput,  1, "PA01",  0,                   0 },
-    { XVfdRole_Password,       XIoPoint_AnalogOutput,  1, "PWD",   XVfdCap_Password,    0 },
-    { XVfdRole_ParamInit,      XIoPoint_AnalogOutput,  1, "PINIT", XVfdCap_FactoryReset, 0 },
-    { XVfdRole_CommandSource,  XIoPoint_AnalogOutput,  1, "CMDSRC", 0,                   0 },
-    { XVfdRole_FreqSource,     XIoPoint_AnalogOutput,  1, "FRQSRC", 0,                   0 },
-    { XVfdRole_PidSource,      XIoPoint_AnalogOutput,  1, "PIDSRC", 0,                   0 },
-    { XVfdRole_AccelTime,      XIoPoint_AnalogOutput, 10, "ACC",   0,                   0 },
-    { XVfdRole_DecelTime,      XIoPoint_AnalogOutput, 10, "DEC",   0,                   0 },
+    { XVfdRole_CommandWord,     1, "CMD",   0 },
+    /* 1000H 通讯设定值是 16 位补码（-10000~+10000 = ±100.00%）：声明表里
+     * 该点的数据描述用 S16，否则无符号钳位会把反转给的负频率写成 0。 */
+    { XVfdRole_FreqSet,       100, "FREQ%", 0 },
+    { XVfdRole_DoForce,         1, "DOF",   XVfdCap_DoForce },
+    { XVfdRole_AoForce,         1, "AOF1",  XVfdCap_AoForce },
+    { XVfdRole_AoForce2,        1, "AOF2",  XVfdCap_AoForce },
+    { XVfdRole_PulseForce,      1, "PULOF", XVfdCap_PulseForce },
+    /* PC.00~PC.15 多段指令同样是 ±100% 的补码量（声明表 desc 用 S16）。 */
+    { XVfdRole_PresetSpeed,   100, "PC00",  XVfdCap_MultiSpeed | XVfdCap_PresetSpeed16 },
+    { XVfdRole_PidTarget,       1, "PA01",  0 },
+    { XVfdRole_Password,        1, "PWD",   XVfdCap_Password },
+    { XVfdRole_ParamInit,       1, "PINIT", XVfdCap_FactoryReset },
+    { XVfdRole_CommandSource,   1, "CMDSRC", 0 },
+    { XVfdRole_FreqSource,      1, "FRQSRC", 0 },
+    { XVfdRole_PidSource,       1, "PIDSRC", 0 },
+    { XVfdRole_AccelTime,      10, "ACC",   0 },
+    { XVfdRole_DecelTime,      10, "DEC",   0 },
 };
 
 #define M512_SPEC_COUNT ((int)(sizeof(s_m512Specs) / sizeof(s_m512Specs[0])))
@@ -244,7 +239,8 @@ static const XVfdFaultEntry s_m512Faults[] = {
 
 /* ==================== 从站协议约束 ====================
  * 附录1：只支持 FC03（读）与 FC06（写）；单次读 n 最大 12；一帧读不得跨过
- * 本功能码组的最后一个功能码。 */
+ * 本功能码组的最后一个功能码。约束本体由 XVfdM512_unitProtocol() 导出
+ * （XVfdM512_Modbus.c），装配层把它翻译成链路的从站配置。 */
 
 
 /* ==================== 解码 ==================== */
@@ -313,14 +309,17 @@ static void VXVfdM512_DecodePoint(XVfdDevice* d, const XVfdPointSpec* spec, int3
  * @brief 取频率换算基准（最大频率）：先读点刷新缓存，缺失按 50Hz 兜底。
  * @param dev 实例；不能为 NULL。
  * @return 最大频率（Hz，>0）。
+ * @note  [第 4 代] readRole 取回的是**点的工程值**（声明表给 MaxFreq 的
+ *        数据描述 NUMDEN(1,10) 已把 0.1Hz 原生码换算成 Hz）——这里直接
+ *        用，不再除一次 MaxFreqDiv（旧「原生值÷除率」语义已下沉到通道
+ *        层，再除一次会把 50Hz 基准缩成 5Hz，百分比换算全线放大 10 倍）。
  */
 static double m512MaxFreq(XVfdM512* dev)
 {
     int32_t raw = 0;
     if (!dev) return 50.0;
     if (XVfdDevice_readRole(&dev->m_base.m_base, XVfdRole_MaxFreq, &raw) && raw > 0) {
-        XVfdDevice_setMaxFrequency(&dev->m_base.m_base,
-                                    XVfdDevice_rawToEngineering(raw, XVfdM512_MaxFreqDiv));
+        XVfdDevice_setMaxFrequency(&dev->m_base.m_base, (double)raw);
     }
     if (XVfdDevice_maxFrequency(&dev->m_base.m_base) > 0.0) {
         return XVfdDevice_maxFrequency(&dev->m_base.m_base);
@@ -329,16 +328,21 @@ static double m512MaxFreq(XVfdM512* dev)
 }
 
 /**
- * @brief Hz → 通讯设定值原始码（±10000 = ±100% 最大频率）。
+ * @brief Hz → 通讯设定值的**点工程值**（最大频率百分比 ±100）。
  * @param dev 实例；不能为 NULL。
  * @param hz 目标频率（Hz）。
- * @return 原始码（已钳位 ±10000）。
+ * @return 百分比（±100；小数保真，取整交给通道层编码）。
+ * @note  [第 4 代] FreqSet 点的数据描述是 NUMDEN(S16,1,100)：点的工程值
+ *        = 原生码 ÷ 100 = 百分比。写入口要的是工程值——原生码（±10000）
+ *        由组编码时自动还原（工程值 × 100），不能再在这里先乘。
  */
-static int32_t m512FreqToRaw(XVfdM512* dev, double hz)
+static double m512FreqPercent(XVfdM512* dev, double hz)
 {
     double base = m512MaxFreq(dev);
     double percent = hz / base * 100.0;
-    return XVfdDevice_engineeringToRaw(percent, XVfdM512_FreqPercentDiv, -10000, 10000);
+    if (percent > 100.0) percent = 100.0;
+    if (percent < -100.0) percent = -100.0;
+    return percent;
 }
 
 /* ==================== 通讯通道前置检查 ==================== */
@@ -349,16 +353,27 @@ static int32_t m512FreqToRaw(XVfdM512* dev, double hz)
  * @param role 源选择语义槽。
  * @param required 通讯通道枚举值。
  * @param message 未配置时的提示（静态常量）。
- * @return 已配置（或无法校验）返回 true；明确未配置返回 false。
- * @note 槽未绑定或点尚无数据时**放行**：无法校验不等于未配置，交由现场与
- *       手册兜底；一旦读到且不是通讯通道，立即报错——否则命令会被从站静默
- *       忽略（2000H 仅在命令源=通讯时生效，1000H 仅在主频率源=通讯给定时生效）。
+ * @return 已配置返回 true；未配置或**无法证实已配置**返回 false。
+ * @note  [2026-12-06 首拍窗口 fail-closed] 命令字/给定在从站侧只在源正确时
+ *        生效（2000H 仅 P0.02=2、1000H 仅 P0.03=9），源不对时从站**静默
+ *        忽略**——不拒绝就变成「界面发了、变频器没动」的哑命令
+ *        （xvfd-m512 的 cmdSourceRejected 三条断言）。
+ *        首拍轮询回来之前点名下的源点**无值**（第 4 代的点在解码前
+ *        m_hasValue=0），此刻无法证实源已切通讯，按 fail-closed 拒绝：
+ *        这是主动拒绝（有 errorOccurred + WriteRejected），不是静默失败，
+ *        操作员能立刻看到原因并在源就绪后重试。
+ *        源点就绪后（读到值）按实际值判：等于通讯通道放行，否则拒绝。
  */
 static bool m512CheckSource(XVfdDevice* d, XVfdPointRole role, int32_t required,
                             const char* message)
 {
     int32_t v = 0;
-    if (!XVfdDevice_readRole(d, role, &v)) return true;
+    if (!XVfdDevice_readRole(d, role, &v)) {
+        /* 无值 = 源状态未知：拒绝（fail-closed），并把原因交给操作员。 */
+        XVfdDevice_setLastError(d, XVfdError_WriteRejected);
+        XVfdDevice_emitError(d, message);
+        return false;
+    }
     if (v == required) return true;
     XVfdDevice_setLastError(d, XVfdError_WriteRejected);
     XVfdDevice_emitError(d, message);
@@ -421,15 +436,17 @@ static bool VXVfdM512_ResetFault(XVfdDevice* d)
 }
 
 /**
- * @brief 写频率给定：Hz → 最大频率百分比 → 1000H（±10000）。
+ * @brief 写频率给定：Hz → 最大频率百分比（点的工程值）→ 1000H。
  * @param d 设备实例。
  * @param hz 目标频率（Hz）。
  * @return 受理返回 true。
+ * @note  [第 4 代标度] FreqSet 点工程值 = 百分比（原生码 ÷100，声明表
+ *        NUMDEN(1,100)）；写 double 全程保精度，原生码由组编码时还原
+ *        （工程值 ×100 = ±10000 码，四舍五入）。
  */
 static bool VXVfdM512_SetFrequency(XVfdDevice* d, double hz)
 {
     XVfdM512* dev = (XVfdM512*)d;
-    int32_t raw;
     if (!dev) return false;
     /* [前置] 1000H 通讯设定值仅在「主频率源=通讯给定」时生效。 */
     if (!m512CheckSource(d, XVfdRole_FreqSource, XVfdM512_FreqSourceComm,
@@ -437,8 +454,8 @@ static bool VXVfdM512_SetFrequency(XVfdDevice* d, double hz)
                          "请先调用 XVfdM512_setFrequencySourceComm")) {
         return false;
     }
-    raw = m512FreqToRaw(dev, hz);
-    return XVfdDevice_actionWrite(d, XVfdOperation_SetFrequency, XVfdRole_FreqSet, raw);
+    return XVfdDevice_actionWriteDouble(d, XVfdOperation_SetFrequency,
+                                        XVfdRole_FreqSet, m512FreqPercent(dev, hz));
 }
 
 /**
@@ -452,18 +469,21 @@ static bool VXVfdM512_SetFrequency(XVfdDevice* d, double hz)
 static bool VXVfdM512_SetAccelDecel(XVfdDevice* d, int index, double accelS, double decelS)
 {
     XVfdM512* dev = (XVfdM512*)d;
-    int32_t acc;
     if (!dev) return false;
     if (index != 0) {
         XVfdDevice_setLastError(d, XVfdError_InvalidParam);
         return false;
     }
-    acc = XVfdDevice_engineeringToRaw(accelS, XVfdM512_TimeDiv, 0, 650000);
+    /* 暂存**原生码**（秒 × TimeDiv）——落定后第二跳按原生码 ÷TimeDiv 还原
+     * 成工程秒数下发（writeRoleDouble 保精度），与旧 engineeringToRaw
+     * 的码距口径逐位一致。 */
     dev->m_pendingRaw = (uint16_t)XVfdDevice_engineeringToRaw(decelS, XVfdM512_TimeDiv,
                                                                 0, 650000);
     dev->m_stage = 0;
     if (!XVfdDevice_beginAction(d, XVfdOperation_SetAccelDecel)) return false;
-    if (!XVfdDevice_writeRole(d, XVfdRole_AccelTime, acc)) {
+    /* [第 4 代标度] AccelTime 点工程值 = 秒（声明表 NUMDEN(1,10)），写
+     * 工程值，原生码由组编码还原。 */
+    if (!XVfdDevice_writeRoleDouble(d, XVfdRole_AccelTime, accelS)) {
         XVfdDevice_finishAction(d, false);
         return false;
     }
@@ -481,17 +501,18 @@ static bool VXVfdM512_SetAccelDecel(XVfdDevice* d, int index, double accelS, dou
 static bool VXVfdM512_SetPresetSpeedHz(XVfdDevice* d, int index, double hz)
 {
     XVfdM512* dev = (XVfdM512*)d;
-    int32_t raw;
     if (!dev) return false;
     if (index < 0 || index >= XVfdM512_AddrPresetCount) {
         XVfdDevice_setLastError(d, XVfdError_InvalidParam);
         return false;
     }
-    raw = m512FreqToRaw(dev, hz);
-    /* 16 段速各占一个 PC.xx 地址：点表只绑了 0 段，其余段经参数通道写。 */
+    /* 16 段速各占一个 PC.xx 地址：点表只绑了 0 段，其余段经参数通道写。
+     * [第 4 代标度] PresetSpeed 点工程值 = 百分比（声明表 NUMDEN(1,100)），
+     * 写工程值，原生码由组编码还原。 */
     if (index == 0) {
-        return XVfdDevice_actionWrite(d, XVfdOperation_SetPresetSpeedHz,
-                                      XVfdRole_PresetSpeed, raw);
+        return XVfdDevice_actionWriteDouble(d, XVfdOperation_SetPresetSpeedHz,
+                                            XVfdRole_PresetSpeed,
+                                            m512FreqPercent(dev, hz));
     }
     XVfdDevice_setLastError(d, XVfdError_NotSupported);
     XVfdDevice_emitError(d, "多段速 1~15 段请经参数通道写（PC.01~PC.15）");
@@ -630,7 +651,11 @@ static void VXVfdM512_ActionWriteDone(XVfdDevice* d, XIoPoint* point, bool ok)
         }
         if (dev->m_stage == 0) {
             dev->m_stage = 1;
-            if (!XVfdDevice_writeRole(d, XVfdRole_DecelTime, (int32_t)dev->m_pendingRaw)) {
+            /* [第 4 代标度] 暂存的是原生码（秒 ×TimeDiv）：写工程值 =
+             * 原生码 ÷TimeDiv，由组编码还原（码距不丢）。 */
+            if (!XVfdDevice_writeRoleDouble(d, XVfdRole_DecelTime,
+                                            (int32_t)dev->m_pendingRaw /
+                                                (double)XVfdM512_TimeDiv)) {
                 XVfdDevice_finishAction(d, false);
                 return;
             }
@@ -660,7 +685,7 @@ static bool VXVfdM512_StartWithGiven(XVfdDevice* d, XVfdOperation op,
                                      bool reverse, double hz)
 {
     XVfdM512* dev = (XVfdM512*)d;
-    int32_t code = 0;
+    int16_t code = 0;
     const bool isJog = (op == XVfdOperation_Jog);
 
     if (!dev) return false;
@@ -689,11 +714,14 @@ static bool VXVfdM512_StartWithGiven(XVfdDevice* d, XVfdOperation op,
         /* 无给定：单阶段直接发命令字。 */
         return XVfdDevice_actionWrite(d, op, XVfdRole_CommandWord, code);
     }
-    /* 两阶段：阶段 1 = 给定已下发、等落定后写命令字。 */
+    /* 两阶段：阶段 1 = 给定已下发、等落定后写命令字。
+     * [第 4 代标度] 给定走 FreqSet 点的工程值（百分比），由组编码还原成
+     * ±10000 原生码；命令字是 RAW 描述点，直接原码。 */
     dev->m_pendingRaw = (uint16_t)(code & 0xFFFF);
     dev->m_stage = 1;
     if (!XVfdDevice_beginAction(d, op)) return false;
-    if (!XVfdDevice_writeRole(d, XVfdRole_FreqSet, m512FreqToRaw(d, hz))) {
+    if (!XVfdDevice_writeRoleDouble(d, XVfdRole_FreqSet,
+                                    m512FreqPercent(dev, hz))) {
         xvfdKeepErrorTextPublic(d);
         XVfdDevice_finishAction(d, false);
         return false;

@@ -52,9 +52,9 @@ static bool xvfdM512RtuNormalizeVendorError(XModbusRtuSerialClient* client)
     uint16_t crc;
     if (!client || !client->m_receiveBuffer) return false;
     buf = client->m_receiveBuffer;
-    len = XByteArray_size_base(buf);
+    len = XByteArray_size_base((const XContainer*)buf); /* 显式基类转换：隐式报 C4133 */
     if (len < XVFD_M512_VENDOR_ERR_LEN) return false;
-    d = XContainerDataAddr(buf);
+    d = XContainerDataAddr((const XContainer*)buf);
     /* 特征位：[80][01][00] */
     if (d[2] != XVFD_M512_VENDOR_ERR_TAG0 ||
         d[3] != XVFD_M512_VENDOR_ERR_TAG1 ||
@@ -73,8 +73,8 @@ static bool xvfdM512RtuNormalizeVendorError(XModbusRtuSerialClient* client)
     std[3] = (uint8_t)(crc & 0xFF);
     std[4] = (uint8_t)(crc >> 8);
 
-    XByteArray_clear_base(buf);
-    XByteArray_push_back_2(buf, std, XVFD_M512_STD_EXC_LEN);
+    XByteArray_clear_base((XContainer*)buf);
+    XByteArray_push_back_2((XVector*)buf, std, XVFD_M512_STD_EXC_LEN);
     return true;
 }
 

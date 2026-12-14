@@ -1738,9 +1738,10 @@ static void hsfAppHandleTempHumSnapshot(XLinkSession* session,
                 if (tv) XBsonDocument_insert_keyUtf8_int32(doc, "temp", temp);
                 if (hv) XBsonDocument_insert_keyUtf8_int32(doc, "hum", hum);
             }
-            /* [陈旧阈值回读 2026-11-10] 报**设备层当前生效**的阈值（随采集
-             * 周期联动，见 HsfServerIo.c 的 hsfIoStaleMs），而不是写死宏——
-             * 否则周期改大后这里仍报 5s，与实际判定口径不符（排查时会被带偏）。 */
+            /* [陈旧阈值回读 2026-11-10] 报**块陈旧基线**（设备层转发值，随
+             * 装配/运行期配置刷新），而不是写死宏——最终门限 =
+             * max(基线, 实际刷新周期 × 3) 由通道组判；这里回读的基线仍是
+             * 排查「周期改大后界面闪 --」的第一手证据。 */
             {
                 XTempHumTransmitter* thDev = HsfServerIoTempHum_device(th);
                 XBsonDocument_insert_keyUtf8_int32(
@@ -3312,9 +3313,10 @@ static bool hsfCfgPreCheck(const XBsonDocument* doc,
  *          [落盘节运行期生效] enabled/sample_ms 立即生效（重装 store 配置）；
  *          path 落盘但**下次启动**才换库（换库要重开连接，运行期换会丢数据）。
  *          [采集节运行期生效 2026-11-10 根修] 写 INI 后立刻调
- *          HsfServerIo_applyCollectConfig 应用到 Hub 从站约束/设备节拍/
- *          TCP 站周期，应答「运行期立即生效」；无装配成功的从站才回
- *          「已保存（下次启动生效）」。旧口径「只落 INI、重启生效」已废弃。
+ *          HsfServerIo_applyCollectConfig 应用到各站通道组的块调度
+ *          （XIoDataGroup_setSchedule）与 TCP 站周期，应答「运行期立即
+ *          生效」；无装配成功的从站才回「已保存（下次启动生效）」。
+ *          旧口径「只落 INI、重启生效」已废弃。
  *          [登录节] 策略立即生效并落盘 hsf_login_policy.json。
  *          [auto 节 2026-11-11] 三模式配置立即生效并逐模式落盘
  *          auto/<模式id>（键形/校验与 Python _h_config_set 同口径，
@@ -3692,9 +3694,9 @@ static void hsfAppHandleConfigSet(XLinkSession* session,
         /* [运行期生效 2026-11-10 根修] 此前这里只写 INI 并回「重启后生效」，
          * 而**没有任何代码消费 collect/***（装配期只读编译期宏）⇒ 远端设置
          * 改采集时间永远无效，连重启都不生效——用户反馈「某些设备的采集时间
-         * 貌似设置时无效」的真正根因。现在写完 INI 立刻应用到 Hub 的从站最小
-         * 发送间隔 / 设备节拍 / 两个 TCP 站的轮询周期（HsfServerIo），与
-         * Python 端「下一拍生效」终于同口径。 */
+         * 貌似设置时无效」的真正根因。现在写完 INI 立刻应用到各站通道组的
+         * 块调度（XIoDataGroup_setSchedule）与两个 TCP 站的轮询周期
+         * （HsfServerIo），与 Python 端「下一拍生效」终于同口径。 */
         {
             const bool applied = HsfServerIo_applyCollectConfig(NULL);
             XBsonDocument* resp;
@@ -4767,9 +4769,10 @@ static XByteArray* hsfAppEncodeTempHum(HsfSide side,
         }
         XBsonDocument_insert_keyUtf8_bool(doc, "tempValid", tv);
         XBsonDocument_insert_keyUtf8_bool(doc, "humValid", hv);
-        /* [陈旧阈值回读 2026-11-10] 报**设备层当前生效**的阈值（随采集
-         * 周期联动，见 HsfServerIo.c 的 hsfIoStaleMs），而不是写死宏——
-         * 否则周期改大后这里仍报 5s，与实际判定口径不符（排查时会被带偏）。 */
+        /* [陈旧阈值回读 2026-11-10] 报**块陈旧基线**（设备层转发值，随
+         * 装配/运行期配置刷新），而不是写死宏——最终门限 =
+         * max(基线, 实际刷新周期 × 3) 由通道组判；这里回读的基线仍是
+         * 排查「周期改大后界面闪 --」的第一手证据。 */
         {
             XTempHumTransmitter* thDev = HsfServerIoTempHum_device(th);
             XBsonDocument_insert_keyUtf8_int32(

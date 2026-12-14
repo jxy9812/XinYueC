@@ -200,7 +200,7 @@ extern "C" {
 #include"XProtocol_config.h"
 
 /* ========================================================================== */
-/** @brief 工业设备层（Industry/）总开关；置 0 时通道接口（XChannel）与
+/** @brief 工业设备层（Industry/）总开关；置 0 时通道接口（XIoData）与
  *         工业设备（XSolenoidValve 等）连同各传输适配器一并裁掉。
  * @details 各子模块开关集中在 Industry/XIndustry_config.h（通道接口
  *          XINDUSTRY_CHANNEL_ON、电磁阀 XSOLENOID_VALVE_ON、适配器

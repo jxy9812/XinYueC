@@ -5,13 +5,12 @@
  *             按钮指示灯。
  * @details    对齐 Qt 无直接对应类（语义对标工业现场操作柱：一组带灯按钮
  *             与一只双位置转换开关）。设计完全对齐 XSolenoidValve /
- *             XTempHumTransmitter / XFlowMeter（2026-11-01 通道组重构形态）：
- *             纯业务层设备，只依赖通道接口族（通道组登记的
- *             DigitalInput/DigitalOutput 点，XIoPoint* 直传，信号经
- *             XIoChannelGroup 分发按 role 过滤），**不关心触点接在何处**——
- *             GPIO 干接点、Modbus 离散输入、CAN 报文位域……都由 Industry/XChannel
- *             的适配器在装配期注入（attach，借用不拥有）。本类永不 include
- *             任何具体传输头文件，也不认识任何链路/协议类型。
+ *             XTempHumTransmitter / XFlowMeter（XIoData 第 4 代形态）：
+ *             纯业务层设备，只依赖通道组（XIoDataGroup）与点
+ *             （XIoPoint），**不关心触点接在何处**——GPIO 干接点、总线
+ *             离散输入、CAN 报文位域……都由 Industry/XIoData 的链路在
+ *             装配期注入（attach，借用不拥有）。本类永不 include 任何
+ *             具体传输头文件，也不认识任何链路/协议类型。
  *
  *             [方向：读触点 → 发语义事件]
  *             按钮与转换开关是**输入**（DI 触点）：本类只读不写，把电气状态
@@ -44,6 +43,9 @@
  *             触点线断、从站失联、链路未启动都属于「无法证明安全」，
  *             工业安全侧一律按最坏情况处理。未绑定急停则视为该面板没有急停
  *             （engaged=false，不发任何信号），不会让每个部署都被误报。
+ *             [2026-12-06 XIoData 第 4 代] 「取不到数据」的判据在通道组：
+ *             点质量非 Good（按块统一判陈旧/离线，本类不自带判陈旧定时器）
+ *             或点尚无值，都算取不到。
  *
  *             [信号口径：状态信号 vs 边沿信号]
  *               - 状态信号（inputChanged / eStopChanged / modeChanged）：
@@ -52,7 +54,7 @@
  *               - 边沿信号（pressed / released）：表达「发生了一次按键」，
  *                 **播种不发**——上电时已经合上的启动触点不算一次按键，
  *                 否则设备会在启动瞬间被触发一次。
- *             状态去重：值未变化静默（与通道组「变化才通知」契约一致）。
+ *             状态去重：值未变化静默。
  *
  *             [转换开关]
  *             单触点或双触点都能用：
@@ -72,8 +74,9 @@
  *                 （按钮=按下态、转换开关=当前位置），用于「按下即亮」的
  *                 带灯按钮或位置指示灯。跟随打开时由本类接管该灯，上层
  *                 不应再手动点同一盏。
- *             写结果：受理即发 lampChanged；异步链路（Modbus 等）落定失败
- *             经组 writeDone 回传后发 lampWriteFailed，写失败**不静默**。
+ *             写结果：受理即发 lampChanged（灯态缓存已更新）；写落定失败
+ *             （writeFinished 非 Ok）经组信号对回请求号后发 lampWriteFailed，
+ *             写失败**不静默**。
  *
  *             设备对象为句柄性质：禁止拷贝/移动语义；对象可能在自身信号
  *             调用栈上被删除时，调用方必须使用 XObject_deleteLater。
@@ -88,7 +91,7 @@ extern "C" {
 #include "CXinYueConfig.h"
 #include "XIndustry_config.h"
 #include "XObject.h"
-#include "XChannel/XIoChannelGroup.h"
+#include "XIoData/XIoDataGroup.h"
 
 #if XINDUSTRY_ON && XBUTTON_STATION_ON
 
@@ -126,10 +129,10 @@ typedef enum XButtonStationMode {
 typedef enum XButtonStationError {
     XButtonStationError_None = 0,             /**< 无错误。 */
     XButtonStationError_NotAttached,          /**< 元素未绑定通道组/点，操作被拒绝。 */
-    XButtonStationError_BadPoint,             /**< 点未登记于该组或类型与元素不符（装配错误）。 */
+    XButtonStationError_BadPoint,             /**< 点未登记于该组或读写方向与元素不符（装配错误）。 */
     XButtonStationError_DifferentGroup,       /**< 本组已挂接另一通道组（跨组混挂拒绝）。 */
-    XButtonStationError_LampWriteRejected,    /**< 指示灯写被同步拒绝（未挂链路/忙/类型不符）。 */
-    XButtonStationError_LampWriteFailed,      /**< 指示灯写异步落定失败（writeDone(false)）。 */
+    XButtonStationError_LampWriteRejected,    /**< 指示灯写请求被当场拒绝（writeBool 返回 0：无链路/忙/不可写）。 */
+    XButtonStationError_LampWriteFailed,      /**< 指示灯写落定失败（writeFinished 非 Ok）。 */
     XButtonStationError_ModeContradiction     /**< 手动/自动两触点同时为动作态，位置矛盾。 */
 } XButtonStationError;
 
@@ -145,22 +148,21 @@ XCLASS_DEFINE_EXTEND_END(XButtonStation, XObject)
  */
 typedef struct XButtonStation {
     XObject m_class;                          /**< 第一个成员，基类 XObject，由 XClass 管理，禁止手工修改。 */
-    XIoChannelGroup* m_group;                 /**< 绑定的通道组（借用，可为 NULL=未挂接）；读触点与点灯经组分发。 */
-    XIoPoint* m_inputPt[XButtonStationElement_Count]; /**< 触点[元素]（组内 DigitalInput 点）；NULL=该元素无触点。 */
-    XIoPoint* m_lampPt[XButtonStationElement_Count];  /**< 指示灯[元素]（组内 DigitalOutput 点）；NULL=该元素无灯。 */
+    XIoDataGroup* m_group;                 /**< 绑定的通道组（借用，可为 NULL=未挂接）；读触点与点灯经组分发。 */
+    XIoPoint* m_inputPt[XButtonStationElement_Count]; /**< 触点[元素]（组内可读点）；NULL=该元素无触点。 */
+    XIoPoint* m_lampPt[XButtonStationElement_Count];  /**< 指示灯[元素]（组内可写点）；NULL=该元素无灯。 */
+    uint32_t m_lampReq[XButtonStationElement_Count];  /**< 在途灯写请求号[元素]（writeFinished 按号对回）；0=无在途。 */
     bool m_activeHigh[XButtonStationElement_Count];   /**< 触点极性[元素]：true=闭合即动作态（常开）；false=断开即动作态（常闭）。 */
     bool m_active[XButtonStationElement_Count];       /**< 已解释的动作态[元素]（含无数据时的安全侧缺省）。 */
     bool m_hasData[XButtonStationElement_Count];      /**< 该触点是否读到过有效数据（决定模式可否推断）。 */
     bool m_inputPublished[XButtonStationElement_Count]; /**< 动作态是否已发布过（区分播种与边沿）。 */
     bool m_lampOn[XButtonStationElement_Count];       /**< 最近一次受理的灯态[元素]。 */
-    bool m_lampPublished[XButtonStationElement_Count];/**< 灯态是否已写过（写去重）。 */
+    bool m_lampPublished[XButtonStationElement_Count];/**< 灯态是否已受理发布过（写去重）。 */
     bool m_lampFollow[XButtonStationElement_Count];   /**< 灯是否跟随本元素状态自动驱动。 */
-    bool m_lampWriting[XButtonStationElement_Count];  /**< 该灯正处于 write 调用栈内（区分同步回传与异步落定）。 */
-    bool m_lampFailed[XButtonStationElement_Count];   /**< write 调用栈内已收到失败回传（写返回后据此抑制 lampChanged）。 */
     int m_inputCount;                         /**< 已绑触点个数（O(1) 判空，免遍历）。 */
     int m_lampCount;                          /**< 已绑指示灯个数（O(1) 判空，免遍历）。 */
-    bool m_inputSignalAttached;               /**< 组 inputChanged 是否已订阅（全组一次）。 */
-    bool m_lampSignalAttached;                /**< 组 writeDone 是否已订阅（全组一次）。 */
+    bool m_inputSignalAttached;               /**< 组 blockUpdated/qualityChanged 是否已订阅（全组一次）。 */
+    bool m_lampSignalAttached;                /**< 组 writeFinished 是否已订阅（全组一次）。 */
     XButtonStationMode m_mode;                /**< 推导出的转换开关位置，默认 Unknown。 */
     bool m_modePublished;                     /**< 模式是否已发布过（区分播种与变化）。 */
     bool m_modeContradiction;                 /**< 上次推导是否处于矛盾态（矛盾沿才发错误）。 */
@@ -199,13 +201,13 @@ XButtonStation* XButtonStation_create(void);
  *              已挂接别组时拒绝（DifferentGroup）——面板接线天然同组，
  *              跨组混挂是装配错误，暴露而不是悄悄并存。
  * @param element 元素号（0..Count-1）。
- * @param pt 触点（组内已登记的 DigitalInput 点）；借用，不能为 NULL。
- * @return 绑定成功 true；参数非法、点未登记于该组、类型不符、跨组返回 false
- *         （后三者已发 errorOccurred）。
- * @note 重复绑同一元素换点：先按新点重新播种。绑定后立即同步读一次触点
- *       发布状态快照（不发 pressed/released 边沿，见文件头信号口径）。
+ * @param pt 触点（组内已登记的可读点）；借用，不能为 NULL。
+ * @return 绑定成功 true；参数非法、点未登记于该组、读写方向不符、跨组
+ *         返回 false（后三者已发 errorOccurred）。
+ * @note 重复绑同一元素换点：先按新点重新播种。绑定后立即按点快照发布
+ *       状态（不发 pressed/released 边沿，见文件头信号口径）。
  */
-bool XButtonStation_attachInput(XButtonStation* self, XIoChannelGroup* group,
+bool XButtonStation_attachInput(XButtonStation* self, XIoDataGroup* group,
                                 int element, XIoPoint* pt);
 
 /**
@@ -213,11 +215,11 @@ bool XButtonStation_attachInput(XButtonStation* self, XIoChannelGroup* group,
  * @param self 目标按钮组；不能为 NULL。
  * @param group 通道组；借用，不能为 NULL（同 attachInput 的同组约束）。
  * @param element 元素号（0..Count-1）。
- * @param pt 指示灯（组内已登记的 DigitalOutput 点）；借用，不能为 NULL。
+ * @param pt 指示灯（组内已登记的可写点）；借用，不能为 NULL。
  * @return 绑定成功 true；校验失败返回 false（同 attachInput）。
  * @note 已打开跟随（setLampFollow）的元素，绑定后立即按当前状态点一次灯。
  */
-bool XButtonStation_attachLamp(XButtonStation* self, XIoChannelGroup* group,
+bool XButtonStation_attachLamp(XButtonStation* self, XIoDataGroup* group,
                                int element, XIoPoint* pt);
 
 /**
@@ -252,7 +254,7 @@ bool XButtonStation_detachAll(XButtonStation* self);
  * @param self 目标按钮组；传入 NULL 返回 NULL。
  * @return 通道组指针；未绑定返回 NULL。
  */
-XIoChannelGroup* XButtonStation_group(const XButtonStation* self);
+XIoDataGroup* XButtonStation_group(const XButtonStation* self);
 
 /* ==================== 配置 ==================== */
 
@@ -302,9 +304,10 @@ bool XButtonStation_lampFollow(const XButtonStation* self, int element);
  * @param self 目标按钮组；不能为 NULL。
  * @param element 元素号。
  * @param on true=亮，false=灭。
- * @return 写意图已受理（或已是该状态无需重写）返回 true；元素未绑灯、
- *         未挂组、同步被拒返回 false（后两者已发 errorOccurred）。
- * @note 与上次受理值相同则不下发（免总线抖动）；异步链路的落定失败经
+ * @return 写意图已受理（writeBool 请求号非 0，或已是该状态无需重写）返回
+ *         true；元素未绑灯、未挂组、写被当场拒绝返回 false（后两者已发
+ *         errorOccurred）。
+ * @note 与上次受理值相同则不下发（免总线抖动）；写落定失败经
  *       lampWriteFailed 上报。
  */
 bool XButtonStation_setLamp(XButtonStation* self, int element, bool on);
@@ -396,15 +399,17 @@ void* XButtonStation_modeChanged_signal(XButtonStation* self, int mode);
  * @param element 元素号。
  * @param on 受理的灯态。
  * @return 信号函数地址；仅供 XSignal() 宏取地址使用。
+ * @note 全异步契约下受理先于落定：写落定失败时 lampChanged 已先发，
+ *       lampWriteFailed 后到（对回同一请求号）。
  */
 void* XButtonStation_lampChanged_signal(XButtonStation* self, int element, bool on);
 
 /**
- * @brief lampWriteFailed 信号：指示灯写异步落定失败。
+ * @brief lampWriteFailed 信号：指示灯写落定失败。
  * @param self 发射信号的按钮组；经 XSignal() 宏取地址连接，禁止直调。
  * @param element 元素号。
  * @return 信号函数地址；仅供 XSignal() 宏取地址使用。
- * @note 仅异步链路上会出现（同步链路当场给出受理结果）；失败后该灯
+ * @note 写落定通知（writeFinished 非 Ok）按请求号对回后发；失败后该灯
  *       允许被同值重写（去重位复位）。
  */
 void* XButtonStation_lampWriteFailed_signal(XButtonStation* self, int element);

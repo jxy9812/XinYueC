@@ -1,29 +1,37 @@
 ﻿
 /**
  * @file       xindustry_sensor_test.c
- * @brief      Industry 工业设备层温湿度变送器/压差计测试（通道组喂点，无硬件依赖）。
+ * @brief      Industry 工业设备层温湿度变送器/压差计测试（内存链路喂块，无硬件依赖）。
  * @details    覆盖（设计对齐 xindustry_valve_test 的收编形态）：
- *               - 挂接播种（先喂值后 attach，value 立即可读、信号即发）；
- *               - inputChanged → 第二级标度换算 + valueChanged 信号；
- *               - 质量翻转：陈旧阈值（staleMs）经巡检定时器 qualityChanged(false)、
- *                 再喂值恢复 true；staleMs=0 恒有效；
+ *               - 挂接播种（先喂块后 attach，value 立即可读、信号即发）；
+ *               - blockUpdated → 点工程值读取 + 设备级标度 + valueChanged 信号；
+ *               - 质量翻转：块陈旧（通道组判，门限 max(块基线, 周期×3)）经
+ *                 qualityChanged 主动感知 → qualityChanged(false)、
+ *                 再喂块恢复 true；设备层 staleMs=0 覆盖 = 恒有效；
  *               - setScale 立即生效（den=0 拒绝、重算重发）；
  *               - detach 信号隔离 + 质量转无效；
  *               - 未挂接查询返回 false（无副作用）；
  *               - 压差计同款子集（单通道）；
+ *               - 型号声明表：ioTable() 自洽、可装配、数据描述直出工程值
+ *                 （设备缺省标度直通，含 S16 负温）；
  *               - 编解码：BSON/JSON 往返 + 键列表裁剪 + 非法载荷拒绝；
  *               - 泄漏压测：编解码+设备全路径 300 轮，XMemory 统计须回零。
- *             测试点用纯数据 XIoAnalogPoint（通道层标度 1/1 直通），数据
- *             经 XIoChannelGroup_feedRole 驱动（组信号按 role 分发）。
- *             [标度口径] 二级标度是设备层的纯整数映射，测试取简单口径：
- *               温度 eng = chEng/10（12000μA → 1200）；
- *               湿度 eng = chEng/10（20000μA → 2000）；
- *               压差 eng = chEng/2（12000μA → 6000）。
- *             运行依赖事件循环（XObject 定时器），进程退出码 0=全绿。
+ *             [2026-12-06 XIoData 第 4 代] 数据经 XMemoryLink_pushBlock 驱动
+ *             （进程内假链路 = 设备上报一帧），组把链路事件**延后到下一次
+ *             事件循环**才解码进点并发 blockUpdated（全异步契约：通知晚于
+ *             当前调用栈）⇒ 每次喂块后必须泵事件再断言（spinMs/spinUntil）。
+ *             点由声明表装配（XIoAssembly_mount，组托管），不再自建点。
+ *             [标度口径] 型号标度在声明表数据描述里；夹具表用直通描述，
+ *             设备级标度按旧口径设 ÷10 / ÷2（setScale API 兼容路径）：
+ *               温度 eng = 原始/10（12000 → 1200）；
+ *               湿度 eng = 原始/10（20000 → 2000）；
+ *               压差 eng = 原始/2（12000 → 6000）。
+ *             运行依赖事件循环（组巡检定时器/延后发射），进程退出码 0=全绿。
  */
-#include "XChannel/XIoChannelGroup.h"
-#include "XChannel/XIoPoint.h"
-#include "XChannel/XIoAnalogPoint.h"
+#include "XIoData/XIoDataGroup.h"
+#include "XIoData/XIoPoint.h"
+#include "XIoData/XIoTable.h"
+#include "XIoData/XMemoryLink.h"
 #include "XTempHumTransmitter.h"
 #include "XTempHumTransmitterCodec.h"
 #include "XDiffPressureGauge.h"
@@ -128,7 +136,7 @@ static void onDpQuality2(XObject* sender, XVarList* args)
     ++g_dpQualityCount;
 }
 
-/** @brief 事件泵小睡（对象定时器/信号派发驱动，电磁阀测试同款拍法）。 */
+/** @brief 事件泵小睡（组延后发射/巡检定时器驱动，电磁阀测试同款拍法）。 */
 static void spinMs(int64_t ms)
 {
     int64_t t0 = XDateTime_currentMSecsSinceEpoch();
@@ -138,32 +146,75 @@ static void spinMs(int64_t ms)
     }
 }
 
+/** @brief 喂块后的最小事件泵：组把 blockUpdated 延后到下一轮事件循环。 */
+static void pumpOnce(void)
+{
+    spinMs(20);
+}
+
+/**
+ * @brief 循环泵事件直到条件成立或超时（一次 pump 不保证延后信号到齐）。
+ * @note  用于等「组巡检判陈旧 → qualityChanged」这类异步翻转，超时预算
+ *        与旧用例同量级（组巡检 ≤1s 一拍），不放宽到天大。
+ */
+static void spinUntil(bool (*cond)(void), int64_t budgetMs)
+{
+    int64_t t0 = XDateTime_currentMSecsSinceEpoch();
+    while (XDateTime_currentMSecsSinceEpoch() - t0 < budgetMs) {
+        if (cond()) return;
+        XCoreApplication_processEvents(0);
+        XThread_msleep(2);
+    }
+}
+
+static bool thQualityGoneInvalid(void)
+{
+    return !g_qualityValid;
+}
+
+/** @brief 16 位原始值按网络序（高字节在前）推入块（等价设备上报一帧）。 */
+static bool pushU16(XMemoryLink* link, uint16_t blockId, int32_t raw)
+{
+    uint8_t buf[2];
+    uint16_t u = (uint16_t)raw;
+    buf[0] = (uint8_t)(u >> 8);
+    buf[1] = (uint8_t)(u & 0xFFu);
+    return XMemoryLink_pushBlock(link, blockId, buf, 2);
+}
+
 /* ==================== 夹具 ==================== */
 
-/** @brief 双点夹具：组 + 温度/湿度两个 AI 点（通道层标度 1/1 直通）。 */
+/* 夹具声明表：温/湿各自一块（2 字节），便于只喂其中一路。周期 100ms 且
+ * 周期采集启用 ⇒ 组按时间判陈旧（门限 max(块基线 0, 100×3) = 300ms），
+ * 陈旧用例等待窗口与旧用例同量级。块原生地址用非空占位（内存链路不读）。 */
+static const XIoBlockSpec kThBlocks[] = {
+    { 0, "thTemp", 2, 100u, 0u, (const void*)1 },
+    { 1, "thHum",  2, 100u, 0u, (const void*)2 },
+};
+
+static const XIoPointSpec kThPoints[] = {
+    { 10u, 0u, 0u, XIoAccess_Read, XIO_DESC(XIoFormat_S16), "TEMP" },
+    { 11u, 1u, 0u, XIoAccess_Read, XIO_DESC(XIoFormat_U16), "HUM"  },
+};
+
+static const XIoTable kThTable = { "温湿度夹具", kThBlocks, 2, kThPoints, 2 };
+
+/** @brief 双点夹具：组 + 内存链路 + 温/湿两块两点（声明表装配，组托管点）。 */
 typedef struct TempHumFixture {
-    XIoChannelGroup* m_group;       /**< 通道组（堆）。 */
-    XIoAnalogPoint m_tempPt;        /**< 温度点（栈；role=10）。 */
-    XIoAnalogPoint m_humPt;         /**< 湿度点（栈；role=11）。 */
+    XIoDataGroup* m_group;       /**< 通道组（堆）。 */
+    XMemoryLink* m_link;            /**< 进程内假链路（堆；喂块入口）。 */
     XTempHumTransmitter* m_dev;     /**< 被测设备。 */
 } TempHumFixture;
 
 static void tempHumFixtureInit(TempHumFixture* fx)
 {
     XMemset(fx, 0, sizeof(*fx));
-    fx->m_group = XIoChannelGroup_create();
-    XIoAnalogPoint_init(&fx->m_tempPt);
-    XIoPoint_setRole(&fx->m_tempPt.m_base, 10);
-    XIoPoint_setType(&fx->m_tempPt.m_base, XIoPoint_AnalogInput);
-    XIoPoint_setTag(&fx->m_tempPt.m_base, "TEMP");
-    XIoAnalogPoint_setScale(&fx->m_tempPt, 1, 1, 0, 0);
-    XIoChannelGroup_addPoint(fx->m_group, &fx->m_tempPt.m_base, false);
-    XIoAnalogPoint_init(&fx->m_humPt);
-    XIoPoint_setRole(&fx->m_humPt.m_base, 11);
-    XIoPoint_setType(&fx->m_humPt.m_base, XIoPoint_AnalogInput);
-    XIoPoint_setTag(&fx->m_humPt.m_base, "HUM");
-    XIoAnalogPoint_setScale(&fx->m_humPt, 1, 1, 0, 0);
-    XIoChannelGroup_addPoint(fx->m_group, &fx->m_humPt.m_base, false);
+    fx->m_group = XIoDataGroup_create();
+    fx->m_link = XMemoryLink_create();
+    CHECK("夹具装配", fx->m_group && fx->m_link &&
+          XIoAssembly_mount(fx->m_group, (XIoLink*)fx->m_link, &kThTable));
+    CHECK("夹具启动", XIoDataGroup_start(fx->m_group));
+
     fx->m_dev = XTempHumTransmitter_create();
     /* 信号观测（connect_2：第 1 参即 sender）。 */
     XObject_connect_2((XObject*)fx->m_dev,
@@ -180,34 +231,46 @@ static void tempHumFixtureInit(TempHumFixture* fx)
 static void tempHumFixtureDeinit(TempHumFixture* fx)
 {
     if (fx->m_dev) XClassDelete((XClass*)fx->m_dev);
-    if (fx->m_group) XClassDelete((XClass*)fx->m_group);
-    XClassDeinit((XClass*)&fx->m_tempPt);
-    XClassDeinit((XClass*)&fx->m_humPt);
+    if (fx->m_group) {
+        XIoDataGroup_stop(fx->m_group);
+        XClassDelete((XClass*)fx->m_group);
+    }
+    if (fx->m_link) XClassDelete((XClass*)fx->m_link);
 }
 
-/** @brief 组喂值（组按 role 分发 → 设备标度更新）。 */
-static void feedCh(TempHumFixture* fx, uint16_t role, int32_t chEng)
+/** @brief 组喂块（链路上报 → 组延后解码进点 → 设备槽吸收；之后须泵事件）。 */
+static void feedCh(TempHumFixture* fx, uint16_t blockId, int32_t raw)
 {
-    XIoChannelGroup_feedRole(fx->m_group, role, chEng);
+    (void)pushU16(fx->m_link, blockId, raw);
 }
 
-/** @brief 压差计夹具：组 + 1 个 AI 点（role=20）。 */
+/* 压差夹具声明表：一块 2 字节（S16 直通），点 role=20。 */
+static const XIoBlockSpec kDpBlocks[] = {
+    { 0, "dp", 2, 100u, 0u, (const void*)3 },
+};
+
+static const XIoPointSpec kDpPoints[] = {
+    { 20u, 0u, 0u, XIoAccess_Read, XIO_DESC(XIoFormat_S16), "DP" },
+};
+
+static const XIoTable kDpTable = { "压差夹具", kDpBlocks, 1, kDpPoints, 1 };
+
+/** @brief 压差计夹具：组 + 内存链路 + 1 块 1 点（role=20）。 */
 typedef struct DiffPressureFixture {
-    XIoChannelGroup* m_group;
-    XIoAnalogPoint m_pt;
+    XIoDataGroup* m_group;
+    XMemoryLink* m_link;
     XDiffPressureGauge* m_dev;
 } DiffPressureFixture;
 
 static void diffFixtureInit(DiffPressureFixture* fx)
 {
     XMemset(fx, 0, sizeof(*fx));
-    fx->m_group = XIoChannelGroup_create();
-    XIoAnalogPoint_init(&fx->m_pt);
-    XIoPoint_setRole(&fx->m_pt.m_base, 20);
-    XIoPoint_setType(&fx->m_pt.m_base, XIoPoint_AnalogInput);
-    XIoPoint_setTag(&fx->m_pt.m_base, "DP");
-    XIoAnalogPoint_setScale(&fx->m_pt, 1, 1, 0, 0);
-    XIoChannelGroup_addPoint(fx->m_group, &fx->m_pt.m_base, false);
+    fx->m_group = XIoDataGroup_create();
+    fx->m_link = XMemoryLink_create();
+    CHECK("夹具装配", fx->m_group && fx->m_link &&
+          XIoAssembly_mount(fx->m_group, (XIoLink*)fx->m_link, &kDpTable));
+    CHECK("夹具启动", XIoDataGroup_start(fx->m_group));
+
     fx->m_dev = XDiffPressureGauge_create();
     /* 信号观测（connect_2：第 1 参即 sender）。 */
     XObject_connect_2((XObject*)fx->m_dev,
@@ -224,8 +287,17 @@ static void diffFixtureInit(DiffPressureFixture* fx)
 static void diffFixtureDeinit(DiffPressureFixture* fx)
 {
     if (fx->m_dev) XClassDelete((XClass*)fx->m_dev);
-    if (fx->m_group) XClassDelete((XClass*)fx->m_group);
-    XClassDeinit((XClass*)&fx->m_pt);
+    if (fx->m_group) {
+        XIoDataGroup_stop(fx->m_group);
+        XClassDelete((XClass*)fx->m_group);
+    }
+    if (fx->m_link) XClassDelete((XClass*)fx->m_link);
+}
+
+/** @brief 压差夹具喂块（单块，等价设备上报一帧）。 */
+static void feedDp(DiffPressureFixture* fx, int32_t raw)
+{
+    (void)pushU16(fx->m_link, 0, raw);
 }
 
 /* ==================== 温湿度变送器用例 ==================== */
@@ -240,8 +312,8 @@ static void test_tempHumSeedAndScale(void)
 
     resetSensorFlags();
     tempHumFixtureInit(&fx);
-    /* 二级标度：eng = chEng/10（12000μA → 1200）。挂接前设置（喂值在
-     * 挂接后由播种消化，信号计数从播种起算）。 */
+    /* 设备级标度：eng = 原始/10（12000 → 1200）。挂接前设置（喂块在挂接
+     * 后由播种消化，信号计数从播种起算）。 */
     CHECK("温度标度设置", XTempHumTransmitter_setScale(fx.m_dev,
                                                        XTempHumChannel_Temperature,
                                                        1, 10, 0));
@@ -251,10 +323,13 @@ static void test_tempHumSeedAndScale(void)
     XTempHumTransmitter_scale(fx.m_dev, XTempHumChannel_Temperature, &num, &den, &off);
     CHECK("标度读回", num == 1 && den == 10 && off == 0);
 
-    feedCh(&fx, 10, 12000);
-    feedCh(&fx, 11, 20000);
+    /* 喂两块（链路上报）→ 泵事件让组延后解码进点 → 挂接播种读到缓存值。 */
+    feedCh(&fx, 0, 12000);
+    feedCh(&fx, 1, 20000);
+    pumpOnce();
     CHECK("挂接", XTempHumTransmitter_attach(fx.m_dev, fx.m_group,
-                                             &fx.m_tempPt.m_base, &fx.m_humPt.m_base));
+                                             XIoDataGroup_pointAt(fx.m_group, 10),
+                                             XIoDataGroup_pointAt(fx.m_group, 11)));
     CHECK("播种后温度有效", XTempHumTransmitter_value(fx.m_dev,
                                                       XTempHumChannel_Temperature, &v));
     CHECK("播种值即标度值", v == 1200);
@@ -264,17 +339,19 @@ static void test_tempHumSeedAndScale(void)
                                                       XTempHumChannel_Humidity, &v) &&
                             v == 2000);
 
-    /* 在线更新 + 同值重喂不重发。 */
-    feedCh(&fx, 11, 21000);
+    /* 在线更新 + 同值重喂不重发（第 4 代块每拍都发 blockUpdated，
+     * 设备按值去重：同值不再发 valueChanged）。 */
+    feedCh(&fx, 1, 21000);
+    pumpOnce();
     CHECK("湿度在线更新", XTempHumTransmitter_value(fx.m_dev,
                                                     XTempHumChannel_Humidity, &v) &&
                           v == 2100);
     CHECK("湿度 valueChanged", g_valueCount == 3 && g_valueChannel == 1 &&
                                g_valueEng == 2100);
-    feedCh(&fx, 11, 21000);
-    spinMs(10);
+    feedCh(&fx, 1, 21000);
+    pumpOnce();
     CHECK("同值不重发", g_valueCount == 3);
-    /* 温度通道值不受湿度喂点影响。 */
+    /* 温度通道值不受湿度喂块影响。 */
     CHECK("温度值保持", XTempHumTransmitter_value(fx.m_dev,
                                                   XTempHumChannel_Temperature, &v) &&
                         v == 1200);
@@ -295,25 +372,30 @@ static void test_tempHumStale(void)
     CHECK("温度标度设置", XTempHumTransmitter_setScale(fx.m_dev,
                                                        XTempHumChannel_Temperature,
                                                        1, 10, 0));
-    feedCh(&fx, 10, 12000);
+    feedCh(&fx, 0, 12000);
+    pumpOnce();
     CHECK("挂接", XTempHumTransmitter_attach(fx.m_dev, fx.m_group,
-                                             &fx.m_tempPt.m_base, &fx.m_humPt.m_base));
+                                             XIoDataGroup_pointAt(fx.m_group, 10),
+                                             XIoDataGroup_pointAt(fx.m_group, 11)));
+    /* 陈旧判定本体在通道组（门限 max(块基线, 周期×3)）：设备把 60ms 抬到
+     * 组级基线（抬不长也无害），实际门限 = 100×3 = 300ms。 */
     CHECK("陈旧阈值设置", XTempHumTransmitter_setStaleMs(fx.m_dev, 60));
     spinMs(30);
     CHECK("阈值内仍有效", XTempHumTransmitter_isValid(fx.m_dev,
                                                       XTempHumChannel_Temperature));
-    /* 巡检定时器 1s 周期：等一个巡检拍让陈旧翻转沿发布。 */
-    spinMs(1300);
+    /* 组巡检判陈旧 → qualityChanged 主动感知 → 设备翻转沿发布。 */
+    spinUntil(thQualityGoneInvalid, 3000);
     CHECK("超时后查询无效", !XTempHumTransmitter_value(fx.m_dev,
                                                        XTempHumChannel_Temperature, &v));
     CHECK("陈旧翻转沿已发布", g_qualityValid == false && g_qualityCount >= 2);
-    /* 再喂值 → 立即恢复有效 + qualityChanged(true) 翻转沿。 */
-    feedCh(&fx, 10, 12500);
+    /* 再喂块 → 组回 Good → 立即恢复有效 + qualityChanged(true) 翻转沿。 */
+    feedCh(&fx, 0, 12500);
+    pumpOnce();
     CHECK("重喂恢复有效", XTempHumTransmitter_value(fx.m_dev,
                                                     XTempHumChannel_Temperature, &v) &&
                           v == 1250);
     CHECK("质量恢复沿已发布", g_qualityValid == true && g_qualityCount >= 3);
-    /* staleMs=0：永不陈旧。 */
+    /* 设备层 staleMs=0 覆盖：永不陈旧（旧口径保留）。 */
     CHECK("关闭陈旧判定", XTempHumTransmitter_setStaleMs(fx.m_dev, 0));
     spinMs(30);
     CHECK("staleMs=0 恒有效", XTempHumTransmitter_isValid(fx.m_dev,
@@ -328,13 +410,15 @@ static void test_tempHumDetachAndErrors(void)
 
     resetSensorFlags();
     tempHumFixtureInit(&fx);
-    feedCh(&fx, 10, 12000);
+    feedCh(&fx, 0, 12000);
+    pumpOnce();
     CHECK("挂接", XTempHumTransmitter_attach(fx.m_dev, fx.m_group,
-                                             &fx.m_tempPt.m_base, &fx.m_humPt.m_base));
+                                             XIoDataGroup_pointAt(fx.m_group, 10),
+                                             XIoDataGroup_pointAt(fx.m_group, 11)));
     CHECK("播种已发一次", g_valueCount == 1);
     CHECK("detach", XTempHumTransmitter_detach(fx.m_dev));
-    feedCh(&fx, 10, 13000);
-    spinMs(10);
+    feedCh(&fx, 0, 13000);
+    pumpOnce();
     CHECK("解挂后信号隔离", g_valueCount == 1);
     CHECK("解挂后查询无效", !XTempHumTransmitter_value(fx.m_dev,
                                                        XTempHumChannel_Temperature, &v));
@@ -369,10 +453,12 @@ static void test_tempHumLastUpdateAndBounds(void)
                                                                 XTempHumChannel_Temperature,
                                                                 &ms));
     CHECK("未挂接时输出被清零", ms == 0);
-    feedCh(&fx, 10, 12000);
-    feedCh(&fx, 11, 5500);
+    feedCh(&fx, 0, 12000);
+    feedCh(&fx, 1, 5500);
+    pumpOnce();
     CHECK("挂接", XTempHumTransmitter_attach(fx.m_dev, fx.m_group,
-                                             &fx.m_tempPt.m_base, &fx.m_humPt.m_base));
+                                             XIoDataGroup_pointAt(fx.m_group, 10),
+                                             XIoDataGroup_pointAt(fx.m_group, 11)));
     /* 两通道各自记账：温度与湿度是两次独立到达。 */
     CHECK("温度有更新时刻", XTempHumTransmitter_lastUpdateMs(fx.m_dev,
                                                              XTempHumChannel_Temperature,
@@ -380,12 +466,14 @@ static void test_tempHumLastUpdateAndBounds(void)
     CHECK("湿度有更新时刻", XTempHumTransmitter_lastUpdateMs(fx.m_dev,
                                                              XTempHumChannel_Humidity,
                                                              &ms2) && ms2 > 0);
-    /* 更新时刻语义：随吸收路径推进；值未变时通道层去重（feedRole 静默）
-     * 使设备层收不到事件，故时刻不动——按既有跨层契约口径断言。 */
+    /* 更新时刻语义：随吸收路径推进；第 4 代块每拍都发 blockUpdated（无通道
+     * 层去重），设备层按值去重（同值不推进时刻）——对外语义与旧「通道层
+     * 去重」口径一致。 */
     {
         const uint64_t before = ms;
         spinMs(20);
-        feedCh(&fx, 10, 12900);
+        feedCh(&fx, 0, 12900);
+        pumpOnce();
         CHECK("值变化推进时刻", XTempHumTransmitter_lastUpdateMs(
                                     fx.m_dev, XTempHumChannel_Temperature, &ms) &&
                                 ms > before);
@@ -393,7 +481,8 @@ static void test_tempHumLastUpdateAndBounds(void)
     {
         const uint64_t before = ms;
         spinMs(20);
-        feedCh(&fx, 10, 12900);        /* 同值：通道层去重，设备层无事件 */
+        feedCh(&fx, 0, 12900);        /* 同值：设备按值去重，时刻不推进 */
+        pumpOnce();
         CHECK("值不变时刻不动（通道层去重）", XTempHumTransmitter_lastUpdateMs(
                                                   fx.m_dev,
                                                   XTempHumChannel_Temperature, &ms) &&
@@ -437,25 +526,28 @@ static void test_diffPressureBasics(void)
     diffFixtureInit(&fx);
     /* 未挂接查询。 */
     CHECK("未挂接查询无效", !XDiffPressureGauge_value(fx.m_dev, &v));
-    /* 挂接（默认标度 1/1/0 直通播种）。 */
-    feedCh(&fx, 20, 12000);
-    CHECK("挂接", XDiffPressureGauge_attach(fx.m_dev, fx.m_group, &fx.m_pt.m_base));
+    /* 挂接（夹具声明表 S16 直通 + 设备缺省标度 1/1/0：直通播种）。 */
+    feedDp(&fx, 12000);
+    pumpOnce();
+    CHECK("挂接", XDiffPressureGauge_attach(fx.m_dev, fx.m_group,
+                                            XIoDataGroup_pointAt(fx.m_group, 20)));
     CHECK("直通播种", XDiffPressureGauge_value(fx.m_dev, &v) && v == 12000);
     CHECK("播种已发一次", g_dpValueCount == 1 && g_dpValue == 12000);
-    /* 二级标度 eng = chEng/2：12000μA → 6000。立即生效重算。 */
+    /* 设备级标度 eng = 原始/2：12000 → 6000。立即生效重算。 */
     CHECK("压差标度设置", XDiffPressureGauge_setScale(fx.m_dev, 1, 2, 0));
     spinMs(10);
     CHECK("标度重算生效", XDiffPressureGauge_value(fx.m_dev, &v) && v == 6000);
     CHECK("重算 valueChanged 已发", g_dpValueCount == 2 && g_dpValue == 6000);
     /* 在线更新。 */
-    feedCh(&fx, 20, 20000);     /* → 10000 */
+    feedDp(&fx, 20000);     /* → 10000 */
+    pumpOnce();
     CHECK("在线更新", XDiffPressureGauge_value(fx.m_dev, &v) && v == 10000);
     CHECK("质量有效", XDiffPressureGauge_isValid(fx.m_dev));
     /* 解挂 → 质量翻转 false + 信号隔离。 */
     CHECK("detach", XDiffPressureGauge_detach(fx.m_dev));
     CHECK("解挂质量翻转沿", g_dpQuality == false && g_dpQualityCount >= 1);
-    feedCh(&fx, 20, 21000);
-    spinMs(10);
+    feedDp(&fx, 21000);
+    pumpOnce();
     CHECK("解挂后信号隔离", g_dpValueCount == 3);
     CHECK("解挂后查询无效", !XDiffPressureGauge_value(fx.m_dev, &v));
     CHECK("den=0 拒绝", !XDiffPressureGauge_setScale(fx.m_dev, 1, 0, 0));
@@ -465,7 +557,7 @@ static void test_diffPressureBasics(void)
 
 /**
  * @brief 压差计：标度查询/更新时刻/陈旧阈值/越界与 NULL 安全。
- * @details 压差计与温湿度是同一族（Single AI + 二级标度），但**只有一个
+ * @details 压差计与温湿度是同一族（Single AI + 设备级标度），但**只有一个
  *          通道**：越界访问路径与多通道设备不同，且偏移量为负（零点迁移）
  *          是最常见的现场配置，必须单独锁住。
  */
@@ -489,29 +581,33 @@ static void test_diffPressureBounds(void)
     CHECK("未挂接无更新时刻", !XDiffPressureGauge_lastUpdateMs(fx.m_dev, &ms));
     CHECK("未挂接时刻输出清零", ms == 0);
 
-    feedCh(&fx, 20, 12000);
-    CHECK("挂接", XDiffPressureGauge_attach(fx.m_dev, fx.m_group, &fx.m_pt.m_base));
+    feedDp(&fx, 12000);
+    pumpOnce();
+    CHECK("挂接", XDiffPressureGauge_attach(fx.m_dev, fx.m_group,
+                                            XIoDataGroup_pointAt(fx.m_group, 20)));
     CHECK("有更新时刻", XDiffPressureGauge_lastUpdateMs(fx.m_dev, &ms) && ms > 0);
 
-    /* ---- 负偏移（零点迁移）：eng = raw×num/den + offset ---- */
+    /* ---- 负偏移（零点迁移）：eng = 原始×num/den + offset ---- */
     CHECK("带偏移标度设置", XDiffPressureGauge_setScale(fx.m_dev, 1, 2, -1000));
     CHECK("标度查询回读一致", (XDiffPressureGauge_scale(fx.m_dev, &n, &d, &off),
                                n == 1 && d == 2 && off == -1000));
     CHECK("负偏移参与换算", XDiffPressureGauge_value(fx.m_dev, &v) && v == 5000);
     CHECK("负偏移结果仍有效", XDiffPressureGauge_isValid(fx.m_dev));
 
-    /* ---- 时刻语义同上：值变化推进；同值因通道层去重不动 ---- */
+    /* ---- 时刻语义同上：值变化推进；同值设备按值去重不动 ---- */
     spinMs(20);
-    feedCh(&fx, 20, 14000);
+    feedDp(&fx, 14000);
+    pumpOnce();
     CHECK("值变化推进时刻", XDiffPressureGauge_lastUpdateMs(fx.m_dev, &ms2) &&
                             ms2 > ms);
     ms = ms2;
     spinMs(20);
-    feedCh(&fx, 20, 14000);
+    feedDp(&fx, 14000);
+    pumpOnce();
     CHECK("值不变时刻不动（通道层去重）",
           XDiffPressureGauge_lastUpdateMs(fx.m_dev, &ms2) && ms2 == ms);
 
-    /* ---- 陈旧阈值：设为 0 = 永不陈旧 ---- */
+    /* ---- 陈旧阈值：设为 0 = 永不陈旧（设备层覆盖） ---- */
     CHECK("关闭陈旧判定", XDiffPressureGauge_setStaleMs(fx.m_dev, 0));
     CHECK("staleMs=0 恒有效", XDiffPressureGauge_isValid(fx.m_dev));
     CHECK("陈旧阈值回读为 0", XDiffPressureGauge_staleMs(fx.m_dev) == 0u);
@@ -529,10 +625,81 @@ static void test_diffPressureBounds(void)
     CHECK("NULL 陈旧查询为 0", XDiffPressureGauge_staleMs(NULL) == 0u);
     CHECK("NULL detach 失败", !XDiffPressureGauge_detach(NULL));
     CHECK("NULL attach 失败", !XDiffPressureGauge_attach(NULL, fx.m_group,
-                                                         &fx.m_pt.m_base));
+                                                         XIoDataGroup_pointAt(fx.m_group, 20)));
     CHECK("NULL 组 attach 失败", !XDiffPressureGauge_attach(fx.m_dev, NULL,
-                                                            &fx.m_pt.m_base));
+                                                            XIoDataGroup_pointAt(fx.m_group, 20)));
     diffFixtureDeinit(&fx);
+}
+
+/* ==================== 型号声明表用例 ==================== */
+
+/**
+ * @brief 型号声明表：ioTable() 自洽、可装配、数据描述直出工程值。
+ * @details 第 4 代口径的正面锁：装配 ioTable() 后设备**不做任何换算**
+ *          （缺省标度直通），value() 就是声明表描述的工程值（0.1℃/0.1%RH
+ *          定点、S16 负温、压差直通）。块原生地址是协议无关占位。
+ */
+static void test_ioTables(void)
+{
+    XIoDataGroup* thGroup = XIoDataGroup_create();
+    XMemoryLink* thLink = XMemoryLink_create();
+    XTempHumTransmitter* th = XTempHumTransmitter_create();
+    XIoDataGroup* dpGroup = XIoDataGroup_create();
+    XMemoryLink* dpLink = XMemoryLink_create();
+    XDiffPressureGauge* dp = XDiffPressureGauge_create();
+    const XIoTable* thTable = XTempHumTransmitter_ioTable();
+    const XIoTable* dpTable = XDiffPressureGauge_ioTable();
+    char err[160];
+    int32_t v = 0;
+
+    CHECK("温湿度表自洽", XIoTable_valid(thTable, err, (uint32_t)sizeof(err)));
+    CHECK("压差表自洽", XIoTable_valid(dpTable, err, (uint32_t)sizeof(err)));
+    CHECK("温湿度表 1 块 2 点", thTable->m_blockCount == 1 && thTable->m_pointCount == 2);
+    CHECK("压差表 1 块 1 点", dpTable->m_blockCount == 1 && dpTable->m_pointCount == 1);
+
+    CHECK("温湿度表可装配", thGroup && thLink &&
+          XIoAssembly_mount(thGroup, (XIoLink*)thLink, thTable));
+    CHECK("声明点已登记", XIoDataGroup_pointAt(thGroup, 0) != NULL &&
+                          XIoDataGroup_pointAt(thGroup, 1) != NULL);
+    CHECK("声明表挂接", XTempHumTransmitter_attach(th, thGroup,
+                                                   XIoDataGroup_pointAt(thGroup, 0),
+                                                   XIoDataGroup_pointAt(thGroup, 1)));
+    CHECK("声明表启动", XIoDataGroup_start(thGroup));
+    /* 一帧 = 整块窗口 4 字节：温度 S16 raw=-150（0.1℃ 定点 → -15）、
+     * 湿度 U16 raw=455 → 45；pushBlock 的长度必须等于块声明字节数。 */
+    {
+        uint8_t frame[4];
+        uint16_t t = (uint16_t)-150;
+        uint16_t h = 455;
+        frame[0] = (uint8_t)(t >> 8);
+        frame[1] = (uint8_t)(t & 0xFFu);
+        frame[2] = (uint8_t)(h >> 8);
+        frame[3] = (uint8_t)(h & 0xFFu);
+        CHECK("整窗推送", XMemoryLink_pushBlock(thLink, 0, frame, 4));
+    }
+    pumpOnce();
+    CHECK("声明表标度直出温度", XTempHumTransmitter_value(
+                                    th, XTempHumChannel_Temperature, &v) && v == -15);
+    CHECK("声明表标度直出湿度", XTempHumTransmitter_value(
+                                    th, XTempHumChannel_Humidity, &v) && v == 45);
+
+    CHECK("压差表可装配", dpGroup && dpLink &&
+          XIoAssembly_mount(dpGroup, (XIoLink*)dpLink, dpTable));
+    CHECK("压差声明表挂接", XDiffPressureGauge_attach(dp, dpGroup,
+                                                      XIoDataGroup_pointAt(dpGroup, 0)));
+    CHECK("压差声明表启动", XIoDataGroup_start(dpGroup));
+    CHECK("压差整窗推送", pushU16(dpLink, 0, 880));
+    pumpOnce();
+    CHECK("压差声明表直通", XDiffPressureGauge_value(dp, &v) && v == 880);
+
+    XClassDelete((XClass*)dp);
+    XIoDataGroup_stop(dpGroup);
+    XClassDelete((XClass*)dpGroup);
+    XClassDelete((XClass*)dpLink);
+    XClassDelete((XClass*)th);
+    XIoDataGroup_stop(thGroup);
+    XClassDelete((XClass*)thGroup);
+    XClassDelete((XClass*)thLink);
 }
 
 /* ==================== 编解码用例 ==================== */
@@ -553,10 +720,12 @@ static void test_tempHumCodec(void)
     CHECK("湿度标度设置", XTempHumTransmitter_setScale(fx.m_dev,
                                                        XTempHumChannel_Humidity,
                                                        1, 10, 0));
-    feedCh(&fx, 10, 12000);
-    feedCh(&fx, 11, 20000);
+    feedCh(&fx, 0, 12000);
+    feedCh(&fx, 1, 20000);
+    pumpOnce();
     XTempHumTransmitter_attach(fx.m_dev, fx.m_group,
-                               &fx.m_tempPt.m_base, &fx.m_humPt.m_base);
+                               XIoDataGroup_pointAt(fx.m_group, 10),
+                               XIoDataGroup_pointAt(fx.m_group, 11));
     CHECK("全键列表 5 项", keys != NULL && keyCount == 5);
 
     bytes = XTempHumTransmitterCodec_stateToBson(fx.m_dev, keys, keyCount);
@@ -564,7 +733,7 @@ static void test_tempHumCodec(void)
     CHECK("stateFromBson 解析成功",
           bytes && XTempHumTransmitterCodec_stateFromBson(
                        &snap, (const uint8_t*)XByteArray_constData(bytes),
-                       XByteArray_size_base(bytes)));
+                       XByteArray_size_base((const XContainer*)bytes)));
     CHECK("温度往返一致", snap.m_tempEng == 1200);
     CHECK("湿度往返一致", snap.m_humEng == 2000);
     CHECK("质量往返一致", snap.m_tempValid && snap.m_humValid);
@@ -577,7 +746,7 @@ static void test_tempHumCodec(void)
     CHECK("stateFromJson 解析成功",
           bytes && XTempHumTransmitterCodec_stateFromJson(
                        &snap, (const uint8_t*)XByteArray_constData(bytes),
-                       XByteArray_size_base(bytes)));
+                       XByteArray_size_base((const XContainer*)bytes)));
     CHECK("JSON 温度一致", snap.m_tempEng == 1200);
     XClassDelete((XClass*)bytes);
 
@@ -588,7 +757,7 @@ static void test_tempHumCodec(void)
         CHECK("裁剪解析成功",
               bytes && XTempHumTransmitterCodec_stateFromBson(
                            &snap, (const uint8_t*)XByteArray_constData(bytes),
-                           XByteArray_size_base(bytes)));
+                           XByteArray_size_base((const XContainer*)bytes)));
         CHECK("裁剪后湿度为零", snap.m_humEng == 0 && !snap.m_humValid);
         XClassDelete((XClass*)bytes);
     }
@@ -611,8 +780,10 @@ static void test_diffPressureCodec(void)
 
     resetSensorFlags();
     diffFixtureInit(&fx);
-    feedCh(&fx, 20, 12000);
-    XDiffPressureGauge_attach(fx.m_dev, fx.m_group, &fx.m_pt.m_base);
+    feedDp(&fx, 12000);
+    pumpOnce();
+    XDiffPressureGauge_attach(fx.m_dev, fx.m_group,
+                              XIoDataGroup_pointAt(fx.m_group, 20));
     XDiffPressureGauge_setScale(fx.m_dev, 1, 2, 0);
     spinMs(10);
     CHECK("全键列表 3 项", keys != NULL && keyCount == 3);
@@ -622,7 +793,7 @@ static void test_diffPressureCodec(void)
     CHECK("stateFromBson 解析成功",
           bytes && XDiffPressureGaugeCodec_stateFromBson(
                        &snap, (const uint8_t*)XByteArray_constData(bytes),
-                       XByteArray_size_base(bytes)));
+                       XByteArray_size_base((const XContainer*)bytes)));
     CHECK("压差往返一致", snap.m_valueEng == 6000);
     CHECK("质量往返一致", snap.m_valid);
     XClassDelete((XClass*)bytes);
@@ -633,7 +804,7 @@ static void test_diffPressureCodec(void)
     CHECK("NULL 源解码全零",
           bytes && XDiffPressureGaugeCodec_stateFromBson(
                        &snap, (const uint8_t*)XByteArray_constData(bytes),
-                       XByteArray_size_base(bytes)) && !snap.m_valid);
+                       XByteArray_size_base((const XContainer*)bytes)) && !snap.m_valid);
     XClassDelete((XClass*)bytes);
     diffFixtureDeinit(&fx);
 }
@@ -647,20 +818,22 @@ static void sensorRunAll(void)
     test_tempHumLastUpdateAndBounds();
     test_diffPressureBasics();
     test_diffPressureBounds();
+    test_ioTables();
     test_tempHumCodec();
     test_diffPressureCodec();
 }
 
 /**
  * @brief 泄漏压测：全部用例循环 iterations 轮，堆在用字节数必须回基线。
- * @note  压测循环体含 stale 用例的 spinMs(1300)——300 轮太慢；压测走
- *        快速体（去掉两个长 spin 用例），功能正确性由上面的单跑保证。
+ * @note  压测循环体含 stale 用例的陈旧等待（最长 3s）——300 轮太慢；压测走
+ *        快速体（去掉陈旧等待用例），功能正确性由上面的单跑保证。
  */
 static void sensorLeakFast(void)
 {
     test_tempHumSeedAndScale();
     test_tempHumDetachAndErrors();
     test_diffPressureBasics();
+    test_ioTables();
     test_tempHumCodec();
     test_diffPressureCodec();
 }

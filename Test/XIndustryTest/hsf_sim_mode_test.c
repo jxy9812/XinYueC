@@ -15,10 +15,12 @@
  *             整个读组失败 ⇒ 段内本来正常的点（输出频率/母线电压/电流）
  *             全部拿不到，遥测有效位只剩 5 个。
  *
- *          ③ **静止量的心跳拍必须用 feedRoleRefresh**。房间温湿度、管道流量
- *             长期恒定，feedRole 因"值未变"静默 ⇒ 设备层「最近一拍」停住
- *             ⇒ 超过 staleMs 被判陈旧。实测流量计 973/1031 次取值为 0
- *             （Hub 里原始字完全正确）。
+ *          ③ **静止量的数据拍必须持续回填**。房间温湿度、管道流量长期恒定，
+ *             数据拍若被「值未变」静默吞掉，设备层/组层的「最近一拍」停住
+ *             ⇒ 超过陈旧门限被判 Stale。实测流量计 973/1031 次取值为 0
+ *             （Hub 里原始字完全正确）。第 4 代按块回填（块数据到达即刷新
+ *             该块全部点），该坑在通道层已天然消除；本用例继续钉站层的
+ *             「跨过陈旧门限仍有效」行为不回退。
  *
  *          ④ **32 位量的低字不能是 0**。12.5f = 0x41480000，低字恰为 0，
  *             与点初值相同 ⇒ 该字永远不被喂 ⇒ 设备层整拍重算时缺低字。
@@ -95,7 +97,6 @@ static void testMultiUnitDispatch(void)
     HsfServerBus bus;
     HsfServerIoVfd vfd;
     HsfServerIoTempHum th;
-    XModbusMapping* map;
     const XVfdDevice* dev;
     const XVfdStatus* st;
     int32_t temp = 0;
@@ -125,23 +126,24 @@ static void testMultiUnitDispatch(void)
     }
     check("路 A 注入客户端装配", 1, NULL);
 
-    map = HsfServerBus_createMapping(&bus);
-    if (!map) {
-        check("映射表创建", 0, NULL);
-        HsfServerBus_stop(&bus);
-        return;
-    }
-    check("变频器站装配",
-          HsfServerIoVfd_mount(&vfd, &bus, map, HSF_VFD_UNIT_ID,
+    /* [XIoData 第 4 代] 生产装配路径：open 之后启用注入链路看门狗（编排层
+     * 同款）；映射段/虚拟地址/轮询编排由各站的 XModbusLink 在 mount 时自动
+     * 完成（旧 createMapping/start 已删除），兼容签名参数传 NULL。 */
+    check("注入链路看门狗启用",
+          HsfServerBus_armWatchdog(&bus, HSF_BUS_A_SCAN_MS,
+                                   (uint64_t)XDateTime_currentMSecsSinceEpoch()),
+          NULL);
+    check("变频器站装配（装配即启动采集）",
+          HsfServerIoVfd_mount(&vfd, &bus, NULL, HSF_VFD_UNIT_ID,
                                HSF_VFD_ACTION_MS, HSF_VFD_STATUS_MS), NULL);
-    check("温湿度站装配",
-          HsfServerIoTempHum_mount(&th, &bus, map, HSF_TEMPHUM_UNIT_ID,
+    check("温湿度站装配（装配即启动采集）",
+          HsfServerIoTempHum_mount(&th, &bus, NULL, HSF_TEMPHUM_UNIT_ID,
                                    HSF_TEMPHUM_VADDR, HSF_TEMPHUM_STALE_MS),
           NULL);
-    check("总线启动（提交映射 + 轮询）",
-          HsfServerBus_start(&bus, map, HSF_BUS_A_SCAN_MS), NULL);
+    check("总线轮询已随装配拉起",
+          XModbusHub_isPolling(HsfServerBus_hub(&bus)), NULL);
 
-    /* 轮询若干拍：Hub 填缓存 → 各站订阅的 valueChanged 得到触发。 */
+    /* 轮询若干拍：Hub 填缓存 → 各站链路经 blockUpdated 把数据送进通道组。 */
     spinMs(1200);
 
     /* 变频器：状态快照必须有效（模型给 5532 = 553.2V 母线电压，Python 口径）。 */
@@ -209,13 +211,12 @@ static void testVfdSegmentRead(void)
 }
 
 /* ============================================================================
- * ③ 静止量心跳：流量计必须持续有效（feedRoleRefresh）
+ * ③ 静止量心跳：流量计必须持续有效（数据拍持续回填，块级刷新不被静默吞掉）
  * ============================================================================ */
 static void testFlowMeterHeartbeat(void)
 {
     HsfServerBus bus;
     HsfServerIoFlowMeter fm;
-    XModbusMapping* map;
     double flow = 0.0;
     int valid0 = 0;
     int validN = 0;
@@ -237,27 +238,37 @@ static void testFlowMeterHeartbeat(void)
     }
     check("路 B 注入客户端装配", 1, NULL);
 
-    map = HsfServerBus_createMapping(&bus);
-    check("流量计站装配",
-          map && HsfServerIoFlowMeter_mount(&fm, &bus, map,
-                                            HSF_FLOWMETER_UNIT_ID,
-                                            HSF_FLOWMETER_VADDR,
-                                            HSF_FLOWMETER_STALE_MS), NULL);
-    check("总线启动", HsfServerBus_start(&bus, map, HSF_BUS_B_SCAN_MS), NULL);
+    /* [XIoData 第 4 代] 生产装配路径：open 之后启用注入链路看门狗；映射/
+     * 轮询编排由流量计站的链路在 mount 时自动完成，兼容签名参数传 NULL。 */
+    check("注入链路看门狗启用",
+          HsfServerBus_armWatchdog(&bus, HSF_BUS_B_SCAN_MS,
+                                   (uint64_t)XDateTime_currentMSecsSinceEpoch()),
+          NULL);
+    check("流量计站装配（装配即启动采集）",
+          HsfServerIoFlowMeter_mount(&fm, &bus, NULL,
+                                     HSF_FLOWMETER_UNIT_ID,
+                                     HSF_FLOWMETER_VADDR,
+                                     HSF_FLOWMETER_STALE_MS), NULL);
+    check("总线轮询已随装配拉起",
+          XModbusHub_isPolling(HsfServerBus_hub(&bus)), NULL);
 
-    spinMs(800);
-    /* 首拍：基准 3.6 m3/h ±2% 正弦微波动（周期 60s）。
-     * [2026-11-09 板端 ttyS4 实测口径] AGENTS「docs/HSF板端ttyS4三设备取数
-     * 实测总表_20261109.md」：流量计站 5 约 3.6 m³/h ±2%，取代旧基线
-     * 12.5/3.2/36.5（该表记录的 0.0000 是空管态，灌水后 ~3.6 为可用工况）。
-     * sim 装配 HsfServerIoSim.c 的 setBaseFlow(3.6)（装配横幅「流量
-     * 3.6m3/h ±2%波动」同口径），Python VirtualFlowMeter.BASE_FLOW=3.6
-     * 两端一致——本用例走生产装配 createBusClient，看到的就是 3.6。
+    /* [第 4 代时序口] 流量块的期望周期 = 声明表 1000ms ⇒ 首拍最早在
+     * t≈1000ms 落地；固定 spinMs(800) 在慢环境下早于首拍（实测必红）。
+     * 改为条件等待：泵事件直到 values() 有效或 5s 超时，断言意图不变。
+     * [2026-11-09 板端 ttyS4 实测口径] 基准 3.6 m3/h ±2% 正弦微波动（周期
+     * 60s；AGENTS「docs/HSF板端ttyS4三设备取数实测总表_20261109.md」，取代
+     * 旧基线 12.5/3.2/36.5）——sim 装配 setBaseFlow(3.6) 与 Python
+     * VirtualFlowMeter.BASE_FLOW=3.6 两端一致，本用例走生产装配。
      * [不能再用恒 12.53] 恒值是更旧口径；波动使 32 位量的两字每拍都被喂，
      * "低字恰为 0 不被喂"的旧坑随波动消失。 */
     {
-        bool ok = HsfServerIoFlowMeter_values(&fm, &flow, NULL, NULL, NULL,
-                                              NULL, NULL, NULL, NULL);
+        bool ok = false;
+        int waited;
+        for (waited = 0; waited < 5000 && !ok; waited += 100) {
+            spinMs(100);
+            ok = HsfServerIoFlowMeter_values(&fm, &flow, NULL, NULL, NULL,
+                                             NULL, NULL, NULL, NULL);
+        }
         check("首拍流量有效", ok, NULL);
         /* [边界] 真值域 [3.528, 3.672]（=3.6×(1∓2%)），正弦峰值恰在 3.672
          * 且瞬时流量走 float32 线上编码 ⇒ 断言取 ±2% 外少量保护带
@@ -268,14 +279,12 @@ static void testFlowMeterHeartbeat(void)
     }
 
     /* [核心断言] 跨过 staleMs 后仍必须有效：静止量的"拍"靠采样定时器刷新。
-     * [窗口必须 > staleMs] 缺陷（用 feedRole 而非 feedRoleRefresh）的表现是
-     * "最后一次值变化超过 staleMs 之后才判陈旧"——窗口短于 staleMs 时缺陷
-     * 也会通过（实测 2.4s 窗口 A/B 不红）。这里连采 14 次 × 500ms ≈ 7s，
-     * 必然跨过 HSF_FLOWMETER_STALE_MS(5000) 阈值。
-     * [口径] 产品语义 = Hub 级新鲜度（XModbusHub_pointValid 按 lastOkMs，
-     * 轮询持续成功就持续有效）+ 心跳拍 feedRoleRefresh 值未变也续 Fresh
-     * （HsfServerIoFlowMeter.c flowMeterSampleFromHub 注记）⇒ 只要轮询
-     * 在跑，跨过 staleMs 也应 14/14 有效；有效计数按 3.6±2% 同一区间。 */
+     * [窗口必须 > staleMs] 缺陷（数据拍被「值未变」静默吞掉，第 3 代逐
+     * role 喂值的坑）的表现是"最后一次值变化超过 staleMs 之后才判陈旧"
+     * ——窗口短于 staleMs 时缺陷也会通过（实测 2.4s 窗口 A/B 不红）。
+     * 这里连采 14 次 × 500ms ≈ 7s，必然跨过 HSF_FLOWMETER_STALE_MS(5000)
+     * 阈值。第 4 代按块回填（值未变也刷「最近一拍」），该坑在通道层已
+     * 天然消除；本断言钉的是站层行为不回退。 */
     for (i = 0; i < 14; ++i) {
         bool ok;
         spinMs(500);
@@ -662,10 +671,15 @@ static void testValveCommandSemantics(void)
     check("④ 处置 = reversed", it && strcmp(it->m_cmdResult, "reversed") == 0,
           it ? it->m_cmdResult : "?");
 
-    /* ⑤ 外部接管：绕过服务端直接写 DO（现场按钮口径）→ external。 */
+    /* ⑤ 外部接管：绕过服务端直接写 DO（现场按钮口径）→ external。
+     * [行程 3s ≠ 观测窗] 锁的场景是「阀在途时被接管 ⇒ 起算超时」：行程必须
+     * 盖过整个观测窗（写 DO → DO 缓存翻转 → 接管判读），否则开到位先落进
+     * DI 缓存，接管同一拍 refresh 就判"已到位"，尾部"到位清计时"会把
+     * cmdAtMs 清回 0（Python refresh_state 的 arrived_at_target 同口径，
+     * valves.py:252-279——产品行为没错，是夹具跟 300ms 行程赛跑）。*/
     XVirtualModelDigital_setMoveMs(
         (struct XVirtualModelDigital*)HsfServerIoDigital_simModel(&dig),
-        300u);
+        3000u);
     spinMs(400);
     POLL_VALVE();
     HsfServerIoDigital_writeDo(&dig, HSF_VALVE_DO(0), true);   /* 外部开阀（非我方命令）。 */
@@ -676,6 +690,9 @@ static void testValveCommandSemantics(void)
           it && strcmp(it->m_cmdResult, "external") == 0,
           it ? it->m_cmdResult : "?");
     check("⑤ 接管起算超时（cmdAtMs>0）", it && it->m_cmdAtMs > 0, NULL);
+    XVirtualModelDigital_setMoveMs(
+        (struct XVirtualModelDigital*)HsfServerIoDigital_simModel(&dig),
+        300u);   /* 还原行程（本段收尾即 unmount，防御性复原模拟单例）。 */
 
 #undef POLL_VALVE
     HsfServerIoValve_clear(&bank);

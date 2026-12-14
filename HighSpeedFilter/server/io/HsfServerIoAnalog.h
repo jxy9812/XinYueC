@@ -2,9 +2,13 @@
 /**
  * @file       HsfServerIoAnalog.h
  * @brief      服务端模拟量站：中盛 8 路 4-20mA 模块（Modbus-TCP 从站）。
- * @details    与 485 两路总线无关，本模块自带一个 XModbusHub（TCP 客户端），
- *             只负责 8 路输入寄存器 → 8 个 XIoAnalogPoint 的装配与取值。
- *             取值口径：寄存器值 = 采样电压毫伏（固定 3 位小数），
+ * @details    [2026-12-06 XIoData 第 4 代] 与 485 两路总线无关，本模块自带一个
+ *             XModbusHub（TCP 客户端），负责 8 路输入寄存器 → 8 个读点的装配
+ *             与取值。装配走声明表（XIoTable：一块 = 全部通道的 IR 连续段，
+ *             块带 XModbusBlockAddr；点用 XIO_DESC_NUMDEN 表达 μA 定点标度），
+ *             经 XIoAssembly_mount 挂到组 + 链路上——映射段、虚拟地址、轮询
+ *             节拍全部由链路自动完成，Hub 上只做 addDevice 与连接建立。
+ *             取值口径不变：寄存器值 = 采样电压毫伏（固定 3 位小数），
  *             电流 I(mA) = mV / 249Ω；通道工程值取 μA 定点
  *             （eng = raw × 1000 / 249），对外 API 再折成 mA。
  *             详见 docs/模拟量输入模块_探测与验证_20261103.md。
@@ -25,11 +29,16 @@ extern "C" {
 
 #include "XObject.h"
 #include "HsfServerBus.h"   /* HsfServerBusHeal：注入客户端自愈看门狗状态。 */
+#include "XIoTable.h"       /* 第 4 代声明表（块/点/装配）。 */
+#include "XModbusLink.h"    /* XModbusLink + XModbusBlockAddr。 */
 
 struct XModbusHub;
 struct XModbusClient;
-struct XModbusLink;
-struct XIoChannelGroup;
+
+/** @brief 站内通道上限（模块物理路数）。 */
+#ifndef HSF_ANALOG_MAX_CHANNELS
+#define HSF_ANALOG_MAX_CHANNELS  8
+#endif
 
 /* ==================== 虚函数表定义（继承 XObject，不新增虚槽） ==================== */
 XCLASS_DEFINE_BEGING(HsfServerIoAnalog)
@@ -43,7 +52,7 @@ typedef struct HsfServerIoAnalog {
     XObject m_class;                    /**< 第一成员：基类 XObject。 */
     struct XModbusHub* m_hub;           /**< 本站独占 Hub（自有）。 */
     struct XModbusClient* m_client;     /**< 客户端（所有权在 Hub；TCP 或虚拟）。 */
-    struct XIoChannelGroup* m_group;    /**< 通道组（自有）。 */
+    struct XIoDataGroup* m_group;    /**< 通道组（自有）。 */
     struct XModbusLink* m_link;         /**< 链路（自有）。 */
     int m_devId;                        /**< Hub 设备句柄；<0=未挂。 */
     int m_channelCount;                 /**< 实际装配的通道数。 */
@@ -53,6 +62,12 @@ typedef struct HsfServerIoAnalog {
      *  [只对注入链路自愈] 真机装配（mount 建 TCP 客户端）不启用看门狗。 */
     bool m_injected;
     HsfServerBusHeal m_heal;            /**< 注入链路自愈看门狗状态。 */
+    /* ---- 第 4 代声明表（组借用的 spec 存放处；unmount 前必须有效）---- */
+    XModbusBlockAddr m_blockAddr;       /**< 块原生地址：IR 段（远端 0 起）。 */
+    XIoBlockSpec m_blockSpec;           /**< 块声明（id 0，周期 = 采集周期）。 */
+    XIoPointSpec m_pointSpecs[HSF_ANALOG_MAX_CHANNELS]; /**< 点声明（role = 通道号）。 */
+    XIoTable m_table;                   /**< 声明表。 */
+    XConnection* m_qualityConn;         /**< 组 qualityChanged 订阅（质量跃迁诊断）。 */
 } HsfServerIoAnalog;
 
 /* ==================== 类初始化 / 构造与析构 ==================== */
@@ -72,14 +87,14 @@ void HsfServerIoAnalog_init(HsfServerIoAnalog* st);
 /* ==================== 装配 ==================== */
 
 /**
- * @brief 装配并启动模拟量站（TCP 客户端 + 8 路 AI 点 + 轮询）。
+ * @brief 装配并启动模拟量站（TCP 客户端 + 8 路 AI 点 + 采集）。
  * @param st 目标站；不能为 NULL。
  * @param host 模块 IP（借用）。
  * @param port TCP 端口。
  * @param unitId 从站 Unit ID。
  * @param channels 通道数（<= 8）。
  * @param shuntOhm 采样电阻（Ω；249.0 为实测值）。
- * @param pollMs 轮询周期（毫秒）。
+ * @param pollMs 采集周期（毫秒）。
  * @return 装配成功返回 true。
  * @note TCP 连不上**不**阻断装配：Hub 自带重连，插回网线后自愈。
  *       只有内存/装配本身失败才返回 false。
@@ -92,10 +107,10 @@ bool HsfServerIoAnalog_mount(HsfServerIoAnalog* st, const char* host, int port,
  * @brief 用**外部给的客户端**装配模拟量站（模拟设备/单测入口）。
  * @param st 目标站。
  * @param client Modbus 客户端（所有权转移给本站 Hub）。
- * @param unitId 从站 Unit ID（映射段登记用）。
+ * @param unitId 从站 Unit ID（链路从站号）。
  * @param channels 通道数（<= 8）。
  * @param shuntOhm 采样电阻（Ω）。
- * @param pollMs 轮询周期（毫秒）。
+ * @param pollMs 采集周期（毫秒）。
  * @return 装配成功返回 true。
  *
  * @details [与 mount 的区别] 本接口不建 TCP 客户端、不需要 IP/端口，
@@ -111,7 +126,7 @@ bool HsfServerIoAnalog_mountWithClient(HsfServerIoAnalog* st,
 /**
  * @brief 拆除本站（幂等）。
  * @param st 目标站。
- * @note 顺序：停轮询 → 删组 → 删链路 → 删 Hub。
+ * @note 顺序：停组（含链路）→ 删组 → 删链路 → 删 Hub。
  */
 void HsfServerIoAnalog_unmount(HsfServerIoAnalog* st);
 
@@ -145,15 +160,14 @@ int HsfServerIoAnalog_rawValues(const HsfServerIoAnalog* st, int32_t* outRaw,
 struct XModbusHub* HsfServerIoAnalog_hub(const HsfServerIoAnalog* st);
 
 /**
- * @brief 运行期改本站轮询周期（采集配置应用入口；不必重启）。
+ * @brief 运行期改本站采集周期（采集配置应用入口；不必重启）。
  * @param st 目标站。
- * @param ms 轮询周期毫秒；<=0 = 停采（设备轮询间隔设 0，XModbusHub 口径：
- *           0=该设备不轮询；写回正常周期即恢复）。
- * @return 已下发返回 true；未装配/设备句柄非法返回 false。
- * @details [为什么走站模块而不是直调 Hub] 设备句柄（m_devId）归本站所有，
- *          调用方写死 devId=1 与 addDevice 的分配序隐式耦合；且"停采"要
- *          与"非法值"区分开——周期非法由 HsfServerIo 兜底，这里只认
- *          语义值。周期 >0 时顺带更新 Hub 的缺省间隔（新设备同拍起步）。
+ * @param ms 采集周期毫秒；<=0 = 停采（XIoDataGroup_setSchedule(0,false)
+ *           口径；写回正常周期即恢复）。
+ * @return 调度已下发成功返回 true；未装配返回 false。
+ * @details [为什么走站模块而不是直调 Hub] 链路与块归本站所有；第 4 代
+ *          设备节拍由链路按"块期望周期"自动汇总（XIoDataGroup_setSchedule
+ *          是唯一入口），不再手工 setPollInterval。
  */
 bool HsfServerIoAnalog_setPollMs(HsfServerIoAnalog* st, int ms);
 

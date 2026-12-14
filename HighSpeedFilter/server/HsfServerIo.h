@@ -3,23 +3,31 @@
  * @file       HsfServerIo.h
  * @brief      服务端工业 IO 门面：多路 485 总线 + 模拟量站的统一编排与查询。
  * @details    [两路 485] 现场两路相互独立的 485 各自采集一侧，模块化拆分：
- *               io/HsfServerBus       —— 一路串口 = 一个 Hub + RTU 客户端
- *               io/HsfServerIoVfd     —— 变频器站（品牌装配 + 通道组 + 设备）
+ *               io/HsfServerBus       —— 一路串口 = 一个 Hub + 客户端（建/停/看门狗）
+ *               io/HsfServerIoVfd     —— 变频器站（链路 + 声明表装配 + 通道组 + 设备）
  *               io/HsfServerIoTempHum —— 温湿度站（FC04 ×2 + 负温解码）
  *               io/HsfServerIoAnalog  —— 模拟量站（TCP 8 路 4-20mA）
  *             本文件只做**编排**：按配置宏决定启哪几路、每路挂哪些站、
- *             装配顺序（open → 各站 mount → start）与反向拆除顺序。
+ *             装配顺序（open → 挂看门狗 → 各站 mount）与反向拆除顺序。
+ *
+ *             [2026-12-06 XIoData 第 4 代] 各站 mount 自带完整装配：
+ *             站内自建 XModbusLink（登记块时自动分配虚拟地址并登记映射段、
+ *             设调度时自动折算总线节拍与轮询区、启动采集时自动
+ *             startPolling）+ XIoDataGroup + 品牌声明表（XIoTable）并
+ *             自启采集。本模块**不再**建映射表、不再提交 Hub 映射/放开
+ *             轮询区/设节拍/启动轮询（旧 HsfServerBus_createMapping/start
+ *             已删除），也不再替各站换算陈旧阈值——门限 =
+ *             max(块声明基线, 实际刷新周期 × 3) 由通道组统一判。
  *
  *             [为什么每路一个 Hub] XModbusHub 内部按「统一虚拟地址空间」
  *             编址。两路若共用一个 Hub，两边的输入寄存器 0x0000 段必然
- *             撞车（XModbusMapping 拒绝重叠段），且单飞轮询互相排队。
+ *             撞车（映射拒绝重叠段），且单飞轮询互相排队。
  *             每路一个 Hub ⇒ 每路一套独立地址空间，同型号站点的装配参数
  *             可以完全镜像。
  *
  *             [单路内多从站] 同一条 485 上变频器（站 2）与温湿度（站 4）
- *             共用该路的 Hub——各自独立的映射段 + 通道组 + 链路，靠站号
- *             与虚拟地址段区分：变频器用品牌恒等映射（0x1000/0x3000/0xF0xx
- *             等段），温湿度用低段 HSF_TEMPHUM_VADDR（0x0100 起），互不重叠。
+ *             共用该路的 Hub——各自独立的链路 + 通道组，一台从站一个
+ *             链路；虚拟地址段由各自的 XModbusLink 自动分配，互不重叠。
  *
  *             线程模型：单线程事件循环；全部 API 须在 XCoreApplication
  *             事件循环内调用。
@@ -62,13 +70,16 @@ typedef enum HsfSide {
 bool HsfServerIo_start(void);
 
 /**
- * @brief 采集节拍配置（各设备轮询/最小发送间隔；单位毫秒）。
+ * @brief 采集节拍配置（各设备采集周期；单位毫秒）。
  * @details 缺省值来自 HsfServerConfig.h 的编译期宏；INI 的 `collect/*` 一旦
  *          存在就覆盖它（`HsfServerIo_collectConfig` 读的就是"当前生效值"）。
+ *          [第 4 代落点] 各站周期/开关由 XIoDataGroup_setSchedule 兑现
+ *          （停用 = 停采，旧"最小发送间隔顶天文数字"的 hack 已删除）；
+ *          周期改了，陈旧门限 = max(块基线, 实际刷新周期 × 3) 随组自动放大。
  */
 typedef struct HsfCollectConfig {
-    int vfdPollMs;         /**< 变频器（站2）最小发送间隔。 */
-    int temphumPollMs;     /**< 温湿度（站4）最小发送间隔。 */
+    int vfdPollMs;         /**< 变频器（站2）各周期采集块的期望周期；0=不限（跟随品牌声明表）。 */
+    int temphumPollMs;     /**< 温湿度（站4）块采集周期。 */
     int turbidityPollMs;   /**< 两台浊度的**缺省**（旧键；逐台键缺省时用它）。 */
     int turbidity1PollMs;  /**< 进水浊度仪（站1）。 */
     int turbidity2PollMs;  /**< 出水浊度仪（站3）。 */
@@ -78,16 +89,14 @@ typedef struct HsfCollectConfig {
     /* [逐台开关 2026-11-10] 两台浊度仪是两台独立设备（站1/站3，型号与
      * 字节序都不同）：现场可能只装一台、或单独停采一台检修。旧的共同开关
      * `collect/turbidityEnabled` 降为缺省：缺逐台键时回落到它。
-     * Hub 的 XModbusHubUnitLimits 没有 enabled 概念 ⇒ 停用通过把该从站的
-     * 最小发送间隔设成天文数字实现（hubUnitDue 永远不到期，静默不读）。 */
+     * 第 4 代停用 = 对该站的块 setSchedule(…, false) 停采（按需读保留）。 */
     bool turbidity1Enabled; /**< 进水浊度仪（站1）。 */
     bool turbidity2Enabled; /**< 出水浊度仪（站3）。 */
     /* [逐设备开关 2026-11-11] Python 服务端一直消费这 5 个开关
      * （app.py start_polling 的 enable_*，远程改后 restart_polling 立即
-     * 生效）；C 端此前只落 INI、无任何运行期消费方 ⇒ 选了不兑现。
-     * 现与浊度同口径：485 三台（变频器/温湿度/流量计）停用=该从站最小
-     * 发送间隔顶天文数字；模拟量/数字量（各独占一个 TCP Hub）停用=
-     * 设备轮询间隔设 0（XModbusHub 口径：0=该设备不轮询）。 */
+     * 生效）。第 4 代口径：485 各站停用 = 该站周期采集块 setSchedule 停采；
+     * 模拟量/数字量（各独占一个 TCP Hub）停用 = 站保留接口 setPollMs(0)
+     * （内部同为组 setSchedule 停采）。 */
     bool vfdEnabled;        /**< 变频器（站2；缺省回落路 A 装配事实）。 */
     bool temphumEnabled;    /**< 温湿度（站4；缺省回落路 A 装配事实）。 */
     bool flowmeterEnabled;  /**< 电磁流量计（站5；缺省回落路 B 装配事实）。 */
@@ -105,22 +114,27 @@ void HsfServerIo_collectConfig(HsfCollectConfig* out);
  * @brief 应用采集节拍（**运行期生效**，不必重启）。
  * @param cfg 目标值；NULL=从 INI 重新读一次。
  * @return 至少应用了一项返回 true。
- * @details 作用点：
- *          · 变频器/温湿度/浊度仪/流量计 —— Hub 的**从站最小发送间隔**
- *            （XModbusHubUnitLimits.m_minPollIntervalMs）；开关关闭 = 间隔
- *            顶天文数字（hubUnitDue 永不到期 ⇒ 静默不采，写回即恢复）；
- *          · 模拟量/数字量 —— TCP 站自己的轮询定时器周期；开关关闭 =
- *            设备轮询间隔 0（XModbusHub 口径：0=该设备不轮询）；
- *          · 该侧设备节拍（Hub 每拍只发一个读组的"扫描拍"）取
- *            **min(本侧用户最紧档, 编译期扫描拍 HSF_BUS_x_SCAN_MS)**——
- *            只允许比编译期更快、绝不因某台慢设备上调（否则一个慢周期
- *            会把同侧全部快设备拖到同一扫描拍，2026-11-11 实测：流量计
- *            设 2000ms ⇒ 路 B 全体 2.4s/帧）。各从站的真实节拍由各自的
- *            最小发送间隔实现，不随用户配置变。
+ * @details 作用点（2026-12-06 XIoData 第 4 代）：
+ *          · 温湿度/浊度仪×2 —— 各站保留的调度入口
+ *            （HsfServerIoTempHum_applyCollect /
+ *            HsfServerIoTurbidity_applyCollect，内部 = 通道组对块的
+ *            XIoDataGroup_setSchedule：周期 + 启停）；
+ *          · 流量计/变频器 —— 直对站通道组的周期采集块调
+ *            XIoDataGroup_setSchedule（薄封装）。变频器遍历品牌声明表
+ *            （XVfdM512_ioTable）里全部周期采集块；只写块与参数块（周期 0）
+ *            永不参与。vfdPollMs<=0 = 不覆盖块周期（跟随声明表，旧
+ *            "0=占满轮转"口径的第 4 代表达）；开关关闭 = 停采（旧
+ *            "最小发送间隔顶天文数字"的 hack 已删除）；
+ *          · 模拟量/数字量 —— TCP 站保留接口 setPollMs（0=停采，内部同为
+ *            组 setSchedule）；
+ *          · 陈旧阈值**不再由本模块换算下发**：门限 =
+ *            max(块声明基线, 实际刷新周期 × 3) 由通道组统一判，周期改了
+ *            门限自动放大（旧 hsfIoStaleMs/hsfIoTurbRoundStaleMs 已删除；
+ *            变频器基线仍经保留的 HsfServerIoVfd_applyStaleMs 随周期刷新）。
  *          [为什么需要这个入口] 此前 `collect/*` 只写 INI、**没有任何消费者**
- *          （装配期只读编译期宏）⇒ 远端设置里改采集时间永远"无效"，连重启
- *          都不生效。现在装配完成后应用一次，CONFIG_SET 时再应用一次。
- * @warning 只改节拍/停采门控，不动接线/映射段；非法值（<=0）按缺省处理。
+ *          ⇒ 远端设置里改采集时间永远"无效"。现在装配完成后应用一次，
+ *          CONFIG_SET 时再应用一次。
+ * @warning 只改节拍/停采门控，不动接线/块声明；非法值（<=0）按缺省处理。
  */
 bool HsfServerIo_applyCollectConfig(const HsfCollectConfig* cfg);
 

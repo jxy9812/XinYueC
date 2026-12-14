@@ -17,6 +17,7 @@
 extern "C" {
 #endif
 #include"CXinYueConfig.h"
+#include <stdbool.h>
 #include "XTestMenu.h"
 #include"XClass.h"
 
@@ -29,6 +30,11 @@ void XTestMenu_XIndustryTest(XTestMenu* root);
 #if XINDUSTRY_ON && XINDUSTRY_CHANNEL_ON && XINDUSTRY_MODBUS_ON
 	int XIndustryModbusTest_run(void);
 	void XIndustryModbusTest(XVariant* data);
+#endif
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+	/* EtherCAT 主站/链路回归（虚拟口 + ZS-DIO 虚拟从站，无硬件）。 */
+	bool XEtherCATTest_runAll(void);
+	void XEtherCATTest(XVariant* data);
 #endif
 #if XINDUSTRY_ON && (XTEMP_HUM_ON || XPRESS_DIFF_ON)
 	int XIndustrySensorTest_run(void);
@@ -66,8 +72,8 @@ void XTestMenu_XIndustryTest(XTestMenu* root);
 #endif
 #if XINDUSTRY_ON && XINDUSTRY_CHANNEL_ON
 	/* 电磁阀组「反馈模块离线」语义单测（纯业务层，不需要 TCP 从站）。
-	 * 锁定 XIoLink::RoleFresh → XIoChannelGroup_isFresh → 阀组按通道新鲜度
-	 * 这条链路的对外行为：离线必须报错，不得退化成"无到位反馈"。 */
+	 * 锁定 链路块事件 → 块质量（XIoDataGroup_quality / isGood）→
+	 * 阀组按通道新鲜度 这条链路的对外行为：离线必须报错，不得退化成"无到位反馈"。 */
 	int XHsfServerIoValveFreshTest_run(void);
 	void XHsfServerIoValveFreshTest(XVariant* data);
 	/* 服务端「模拟设备模式」全链路回归（HsfServer --sim）。

@@ -9,7 +9,8 @@
  *             与 Test/XProtocolTest/xfdv_m512_test.c 的**关键差别**：那份的
  *             「从站」是进程内 TCP 仿真器（xvfd_slave_emu.h）；本探针**不用**
  *             仿真器，从站就是真变频器，设备层闭环照样走
- *             xvfd_harness.h 脚手架（Hub + 通道组 + 语义点 + 从站约束）。
+ *             xvfd_harness.h 脚手架（Hub + 每从站一条 XModbusLink + 通道组 +
+ *             品牌声明表 XVfdM512_ioTable + 从站约束）。
  *
  *             分层：
  *               第 1 层「框架 RTU 栈直连真机」（绕开设备层）：
@@ -72,6 +73,7 @@
 #include "XFileDescriptor.h"
 #include "XVariant.h"
 #include "XString.h"
+#include "XModbus/XModbusLink.h"
 #include "xvfd_harness.h"
 #include "XVfd/XVfdM512.h"
 #include "XVfd/XVfdM512_Rtu.h"
@@ -124,6 +126,7 @@ static char g_port[64] = "COM17";
 static XModbusHub* g_hub = NULL;        /**< 设备层 Hub（诊断用：定时器 fd 归属） */
 static XObject* g_devObj = NULL;        /**< 设备对象（诊断用：定时器 fd 归属） */
 static XModbusLink* g_hubStationLink = NULL; /**< 本站链路（Hub 缓存回读用） */
+static const XIoTable* g_stationTable = NULL; /**< 本站声明表（role → 块/偏移反查用） */
 
 /* 设备层动作落定/错误计数（用于区分「设备层未落定」与「实际值正确」） */
 typedef struct {
@@ -432,17 +435,26 @@ static bool rawWrite(XModbusClient* c, int unit, uint16_t addr, uint16_t value,
  * @return 取到返回 true。
  * @note 走的是**同一条链路**（Hub 轮询回来的缓存），因此它证明的是
  *       「设备层确实看到了这个值」，与原始读互为印证。
+ *       [2026-12-06 第 4 代] 虚拟地址由链路按块分配：role → 声明表点
+ *       （块 id + 块内偏移）→ XModbusLink_queryBlock 拿虚拟区间，
+ *       虚拟寄存器地址 = 区间起点 + 偏移÷2（寄存器每格 2 字节）。
  */
 static bool hubReadRole(XVfdPointRole role, uint16_t* outRaw)
 {
-    XModbusLink* link = NULL;
+    const XIoPointSpec* ps = NULL;
     int area = 0;
-    uint16_t addr = 0;
+    uint16_t vStart = 0;
+    uint16_t count = 0;
+    uint16_t vaddr = 0;
     if (!g_hub || !outRaw) return false;
-    if (g_hubStationLink) link = g_hubStationLink;
-    if (!link) return false;
-    if (!XModbusLink_queryBinding(link, (uint16_t)role, &area, &addr)) return false;
-    return XModbusHub_value(g_hub, XModbusLink_hubAreaType(area), addr, outRaw);
+    if (!g_hubStationLink || !g_stationTable) return false;
+    ps = XIoTable_point(g_stationTable, (uint16_t)role);
+    if (!ps) return false;
+    if (!XModbusLink_queryBlock(g_hubStationLink, ps->m_blockId, &area, &vStart, &count)) {
+        return false;
+    }
+    vaddr = (uint16_t)(vStart + ps->m_offset / 2u);
+    return XModbusHub_value(g_hub, (XModbusRegisterType)area, vaddr, outRaw);
 }
 
 /* ==================== 设备层回调 ==================== */
@@ -554,14 +566,10 @@ int main(int argc, char* argv[])
 {
     XvfdHarness harness;
     XVfdM512* dev = NULL;
-    const XVfdPointSpec* specs = NULL;
-    const XVfdParamDesc* params = NULL;
-    const XVfdCommGroup* groups = NULL;
+    const XIoTable* table = NULL;
     const XVfdUnitProtocol* protocol = NULL;
-    const XVfdBindTable* bind = NULL;
-    int specCount = 0;
+    const XVfdParamDesc* params = NULL;
     int paramCount = 0;
-    int groupCount = 0;
     int devId = -1;
     int idMaxFreq = -1;
     int i;
@@ -740,7 +748,7 @@ int main(int argc, char* argv[])
     g_case = "L2-device";
     printf("-- 第 2 层：设备层闭环（XVfdM512 + Hub + 脚手架，单站）--\n"); fflush(stdout);
 
-    CHECK(xvfdHarnessInit(&harness), "脚手架初始化（Hub + 映射 + 通道组）");
+    CHECK(xvfdHarnessInit(&harness), "脚手架初始化（Hub + 通道组）");
     g_hub = harness.m_hub;
     devId = xvfdHarnessAddStation(&harness, (XModbusClient*)g_client, g_unitId, "m512-real");
     CHECK(devId > 0, "真机从站注入 Hub（RTU 客户端 + 站号映射）");
@@ -750,37 +758,30 @@ int main(int argc, char* argv[])
     CHECK(dev != NULL, "XVfdM512 设备创建");
     if (!dev) goto cleanup;
 
-    CHECK(XVfdDevice_attach((XVfdDevice*)dev,
-                             xvfdHarnessStationGroup(&harness, devId, g_unitId)),
-          "设备挂接本站通道组");
-
-    specs = XVfdM512_pointSpecs(&specCount);
+    /* [2026-12-06 第 4 代] 地址/周期/约束全在品牌声明表（单一事实源）；
+     * XVfdDevice_mount 一次装完（块+点+调度+语义槽绑定+挂接通道组）。 */
+    table = XVfdM512_ioTable();
+    protocol = XVfdM512_unitProtocol();
     params = XVfdM512_paramDescs(&paramCount);
-    bind = XVfdM512_modbusBinding();
-    groups = bind->m_groups;
-    groupCount = bind->m_groupCount;
-    protocol = bind->m_protocol;
-    CHECK(groupCount > 0 && protocol != NULL && specCount > 0,
-          "品牌绑定可取（通信组 / 从站约束 / 点规格）");
-    CHECK(xvfdHarnessMountBrand(&harness, (XVfdDevice*)dev, devId, g_unitId,
-                                groups, groupCount, specs, specCount, protocol, bind),
-          "按通信组装配品牌（组段 + 语义点 + 从站约束）");
+    CHECK(table != NULL && table->m_blockCount > 0 && protocol != NULL,
+          "品牌声明表可取（块 / 从站约束）");
+    CHECK(xvfdHarnessMount(&harness, (XVfdDevice*)dev, devId, g_unitId, table, protocol),
+          "按声明表装配品牌（块 + 语义点 + 从站约束 + 挂接）");
+    CHECK(XVfdDevice_isAttached((XVfdDevice*)dev), "设备挂接本站通道组");
 
-    /* 参数通道：挂 P0.10（最大频率）参数点。**只读不写**——不改动现场参数。
-     * P0.10 落在已建的 0xF008 组内 ⇒ 不新增读组（不增加总线占用）。 */
+    /* 参数通道：P0.10（最大频率）参数点已随声明表**全部预声明**（周期为 0 的
+     * 按需块，role = XVFD_PARAM_ROLE_BASE + paramId），mount 一并绑定，
+     * 不再惰性挂载。本探针对它**只读不写**——不改动现场参数。 */
     {
         idMaxFreq = -1;
         for (i = 0; i < paramCount; ++i) {
-            XVfdParamBinding pb;
-            if (!XVfdBind_findParam(bind, (uint16_t)i, &pb)) continue;
-            if (pb.m_addr == XVfdM512_AddrMaxFreq) { idMaxFreq = i; break; }
+            const char* nm = params[i].m_name;
+            if (nm && strncmp(nm, "P0.10", 5) == 0) { idMaxFreq = i; break; }
         }
         CHECK(idMaxFreq >= 0, "参数描述表含 P0.10 最大频率");
         if (idMaxFreq >= 0) {
-            CHECK(xvfdHarnessMountParamBrand(&harness, (XVfdDevice*)dev, devId, g_unitId,
-                                             groups, groupCount, &params[idMaxFreq],
-                                             (uint16_t)idMaxFreq),
-                  "装配 P0.10 参数点（AO 承载：读走 Hub 缓存）");
+            CHECK(XVfdDevice_paramPoint((XVfdDevice*)dev, (uint16_t)idMaxFreq) != NULL,
+                  "P0.10 参数点已随声明表预挂载（读走块按需读）");
         }
     }
 
@@ -811,9 +812,10 @@ int main(int argc, char* argv[])
                       onParamReadDone);
 
     g_hubStationLink = harness.m_stations[0].m_link;
+    g_stationTable = harness.m_stations[0].m_table;
 
-    xvfdHarnessStart(&harness, 50);
-    tlog("Hub 轮询启动（pollMs=50；M512 读组轮转一圈需数百 ms～秒级）");
+    xvfdHarnessStart(&harness);
+    tlog("通道组采集启动（周期取声明表；M512 块多，读组轮转一圈需数百 ms～秒级）");
 
     /* 等首个快照 */
     pump(4000);
@@ -1072,7 +1074,7 @@ cleanup:
         XClassDelete((XClass*)dev);
         dev = NULL;
     }
-    if (harness.m_group || harness.m_hub) xvfdHarnessDestroy(&harness);
+    if (harness.m_hub) xvfdHarnessDestroy(&harness);
     pump(100);
 
     /* 安全停机（无条件执行：确保变频器一定停机） */

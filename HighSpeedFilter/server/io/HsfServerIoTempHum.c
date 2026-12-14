@@ -1,14 +1,25 @@
 ﻿
 /**
  * @file       HsfServerIoTempHum.c
- * @brief      服务端温湿度站实现。
- * @details    数据流（本站自建，不经 XModbusLink 的直通通路）：
- *               Hub 轮询 FC04 → 缓存块（输入寄存器 vbase..vbase+1）
- *               → valueChanged(type=IR, vStart, count)
- *               → 本站槽：逐地址取值 → 负温折返解码 → 组 feedRole(role, raw)
- *               → XTempHumTransmitter（第二级标度）→ 缓存/信号
- *             负温折返必须在这一层做：XIoAnalogPoint 的线性标度表达不了
- *             「raw>=10000 表示负数」的分段映射。
+ * @brief      服务端温湿度站实现（XIoData 第 4 代契约装配）。
+ * @details    装配顺序（对齐 GUIDE 3.1 调用方装配范本，与变频器站同款）：
+ *               1) 站通道组 + 站链路：XModbusLink_create(Hub, 设备号, 站号)，
+ *                  一台从站一个链路；
+ *               2) 从站协议约束经 XModbusLink_setUnitLimits 交给链路
+ *                  （块读上限 20 / 一帧不跨组 / 只允许单写 / 真实节拍）；
+ *               3) XIoAssembly_mount(group, link, 表)：挂链路 + 登记块与
+ *                  点 + 按声明周期设调度。映射段、虚拟地址、轮询节拍由
+ *                  链路在登记块时自动完成，本模块不再手工建段/建点/绑点。
+ *               4) 设备抽象挂组 + XIoDataGroup_start 启动采集与质量巡检。
+ *             [质量口径] 只问 XIoDataGroup_quality/isGood：门限 =
+ *             max(块声明基线, 链路回报的实际刷新周期 × 3)（下限 200ms），
+ *             组统一判——旧实现里「站级 Hub 数据新鲜度判一遍 + 设备层
+ *             再判一遍」的双层口径收成一层，陈旧阈值随采集周期联动
+ *             （2026-11-10 现场"周期改大后界面抖"）由组天然满足。
+ *             [负温折返必须留在站层] 温度原生字 raw>=10000 表示负温，折返
+ *             是分段映射，数据描述表达不了；值从块的原始字节副本
+ *             （XIoBlock_raw，寄存器区高字节在前）解出后经 decodeTemp
+ *             折返，对外保持 0.1℃ 定点口径。
  */
 #include "HsfServerIoTempHum.h"
 #include "XMemory.h"
@@ -16,13 +27,13 @@
 #include "HsfServerConfig.h"
 #include "HsfServerBus.h"
 
-#include "XModbusHub.h"
-#include "XModbusMapping.h"
-#include "XIoChannelGroup.h"
-#include "XIoPoint.h"
-#include "XIoAnalogPoint.h"
+#include "XModbusHub.h"          /* XModbusRegisterType / XModbusHubUnitLimits。 */
+#include "XModbusLink.h"
+#include "XIoLink.h"
+#include "XIoDataGroup.h"
+#include "XIoBlock.h"
+#include "XIoTable.h"
 #include "XTempHumTransmitter.h"
-#include "XVarList.h"
 #include "XPrintf.h"
 #include <string.h>
 
@@ -41,6 +52,47 @@
 #define HSF_TEMPHUM_OFF_TEMP       0
 #define HSF_TEMPHUM_OFF_HUM        1
 
+/** @brief 本站数据块 id（声明表内唯一；单块表恒 0）。 */
+#define HSF_TEMPHUM_BLOCK_ID       0u
+
+/** @brief 一帧的字节数（2 个寄存器 × 2 字节，高字节在前）。 */
+#define HSF_TEMPHUM_FRAME_BYTES    (HSF_TEMPHUM_REG_COUNT * 2u)
+
+/* ==================== 站声明表（块的原生地址随链路：Modbus） ==================== */
+
+/**
+ * @brief 温湿度块在 Modbus 侧的原生地址（输入寄存器 0x0000 × 2）。
+ * @details 第 4 代里块的原生地址（XIoBlockSpec.m_native）由链路实现解释，
+ *          核心不读；设备导出表里放的是协议无关占位（XTempHumBlockAddr），
+ *          接 Modbus 总线时由装配方换成链路的地址对象（地址只出现在
+ *          声明表与链路实现两处）——这就是那个替换件。
+ */
+static const XModbusBlockAddr kTempHumModbusAddr = {
+    (uint8_t)XModbusInputRegisters,            /* FC04：输入寄存器。 */
+    (uint16_t)HSF_TEMPHUM_REMOTE_START,
+    (uint16_t)HSF_TEMPHUM_REG_COUNT
+};
+
+/**
+ * @brief 温湿度块的站级声明（静态 const，生命周期覆盖通道组）。
+ * @details 骨架与设备导出表（XTempHumTransmitter_ioTable 的 4 字节窗口）
+ *          同款，只有两处装配事实不同：
+ *            - m_periodMs = HSF_TEMPHUM_MIN_POLL_MS（500ms）：该从站的
+ *              真实节拍（旧装配口径；远端改周期由 applyCollect 运行期覆盖）；
+ *            - m_staleMs = HSF_TEMPHUM_STALE_MS（5000ms）：陈旧基线取旧
+ *              设备基线宏（组会按实际刷新周期 × 3 再放大，周期改大不用
+ *              改这里——2026-11-10 口径由组实现）。
+ *          点声明不复制：直接复用设备表的 role 0/1（温度 S16 ÷10、湿度
+ *          U16 ÷10），声明表内块 id（0）与点声明的 m_blockId 对齐。
+ */
+static const XIoBlockSpec kTempHumBusBlocks[] = {
+    { HSF_TEMPHUM_BLOCK_ID, "temphum",
+      (uint16_t)HSF_TEMPHUM_FRAME_BYTES,
+      (uint32_t)HSF_TEMPHUM_MIN_POLL_MS,
+      (uint32_t)HSF_TEMPHUM_STALE_MS,
+      &kTempHumModbusAddr },
+};
+
 /* ==================== 纯解码助手 ==================== */
 
 int32_t HsfServerIoTempHum_decodeTemp(uint16_t raw)
@@ -55,177 +107,68 @@ int32_t HsfServerIoTempHum_decodeHum(uint16_t raw)
     return (int32_t)raw;
 }
 
-/**
- * @brief 本站数据的质量判定（真实数据源口径）。
- * @param st 目标站。
- * @param outTempValid/outHumValid 输出两通道质量（可为 NULL）。
- * @return 至少一路有效返回 true。
- * @details 质量**不能靠设备层的陈旧计时**：房间温湿度长期稳定，组层的
- *          feedRole「值未变则静默」，设备的最近一拍时刻因此停在很久以前，
- *          稳定量会被误判陈旧（2026-11-04 实锅：温度恒读 0.0）。
- *          真正的数据源新鲜度只有 Hub 知道（块级 lastOkMs）——用
- *          XModbusHub_pointValid 按本站两个寄存器判，才是正确口径。
- */
-static bool temphumEvaluateQuality(const HsfServerIoTempHum* st,
-                                   bool* outTempValid, bool* outHumValid)
-{
-    XModbusHub* hub;
-    bool tv = false;
-    bool hv = false;
-
-    if (outTempValid) *outTempValid = false;
-    if (outHumValid) *outHumValid = false;
-    if (!st || !st->m_bus) return false;
-    hub = HsfServerBus_hub(st->m_bus);
-    if (!hub) return false;
-    /* [用本站有效阈值 2026-11-10] 不再用编译期宏：宏是"基线下限"，
-     * 真阈值随采集周期联动（见 m_staleMs 注记）。0 = 不判陈旧。 */
-    tv = XModbusHub_pointValid(hub, XModbusInputRegisters, st->m_vbase,
-                               st->m_staleMs);
-    hv = XModbusHub_pointValid(hub, XModbusInputRegisters,
-                               (uint16_t)(st->m_vbase + HSF_TEMPHUM_OFF_HUM),
-                               st->m_staleMs);
-    if (outTempValid) *outTempValid = tv;
-    if (outHumValid) *outHumValid = hv;
-    return tv || hv;
-}
-
-/* ==================== 采样拍 ==================== */
+/* ==================== 质量与取值（组统一口径） ==================== */
 
 /**
- * @brief 从 Hub 缓存取本站两个字并喂进通道组（一次采样拍）。
- * @param st 目标站；未装配返回 false。
- * @return 喂进了至少一个字返回 true。
- * @note [必须用 feedRoleRefresh] 本函数是心跳拍：房间温湿度长期稳定，
- *       feedRole 会因"值未变"静默，设备的「最近一拍」不再刷新，超过
- *       staleMs 就被判陈旧（与流量计站同一个坑，见其同款注记）。
- *       feedRoleRefresh 值未变也发射，表达"这一拍确实是从链路读回来的"。
+ * @brief 本站是否在线（数据可信）。
+ * @details 三道闸，全部是通道组的口径：
+ *            ① 块在周期采集（scheduled）：逐站停用（applyCollect
+ *               enabled=false）后块停采，旧口径里停用的站数据必然过期
+ *               ⇒ 未在线；组对停采块不按时间判陈旧（质量冻结在最后一拍），
+ *               必须在这里显式排除，否则停用的站会顶着旧值显示"在线"。
+ *            ② m_staleMs == 0 的覆盖语义：不判陈旧，收到过即恒有效
+ *               （与设备层 setStaleMs(0) 同口径，块 lastOkMs 判"收到过"）。
+ *            ③ 其余：XIoDataGroup_isGood（组按块基线与实际刷新周期
+ *               统一判 Good/Stale，离线由链路报 Offline）。
+ * @return 在线 true。
  */
-static bool temphumSampleFromHub(HsfServerIoTempHum* st)
+static bool temphumFresh(const HsfServerIoTempHum* st)
 {
-    XModbusHub* hub;
-    uint16_t raw = 0;
-    bool fed = false;
-
-    if (!st || !st->m_bus || !st->m_group) return false;
-    hub = HsfServerBus_hub(st->m_bus);
-    if (!hub) return false;
-    if (XModbusHub_value(hub, XModbusInputRegisters, st->m_vbase, &raw)) {
-        XIoChannelGroup_feedRoleRefresh(st->m_group, HSF_TEMPHUM_ROLE_TEMP,
-                                        HsfServerIoTempHum_decodeTemp(raw));
-        fed = true;
-    }
-    if (XModbusHub_value(hub, XModbusInputRegisters,
-                         (uint16_t)(st->m_vbase + HSF_TEMPHUM_OFF_HUM), &raw)) {
-        XIoChannelGroup_feedRoleRefresh(st->m_group, HSF_TEMPHUM_ROLE_HUM,
-                                        HsfServerIoTempHum_decodeHum(raw));
-        fed = true;
-    }
-    return fed;
+    XIoBlock* block;
+    if (!st || !st->m_mounted || !st->m_group) return false;
+    block = XIoDataGroup_block(st->m_group, HSF_TEMPHUM_BLOCK_ID);
+    if (!block) return false;
+    if (!XIoBlock_scheduled(block)) return false;
+    if (st->m_staleMs == 0u)
+        return XIoBlock_lastOkMs(block) != 0u;
+    /* 两通道同块，质量一致；按温度 role 问一次即可。 */
+    return XIoDataGroup_isGood(st->m_group, HSF_TEMPHUM_ROLE_TEMP);
 }
 
 /**
- * @brief 周期采样拍（定时器槽）。
- * @details 房间温湿度是**长期稳定量**：Hub 的 valueChanged 只在值变化时
- *          发射，稳定下来之后一帧信号都不发。若只靠信号驱动，两点会因
- *          「太久没有新拍」被判陈旧（valid=0），前端看到的就是 0.0。
- *          故本站自带一个采样定时器，按固定节拍从 Hub 缓存重取当前值——
- *          值不变的拍被组内静默吞掉（不产生无谓信号），但设备的「最近
- *          一拍时刻」会被刷新，陈旧判定因此保持有效。
- *          （2026-11-04 实锅：纯信号驱动时温度/湿度随机一个读成 0。）
+ * @brief 从块的原始字节副本解出本站两个工程值（0.1 单位定点）。
+ * @param st 目标站（已装配）。
+ * @param outTemp/outHum 输出定点值。
+ * @return 块上有完整一帧原始数据返回 true。
+ * @note [为什么走原始字节不走点值] 设备声明表把温度描述成 S16 ×1÷10，
+ *       点的工程值是整℃（整数除丢小数），表达不了本站对外的 0.1 定点
+ *       口径，更表达不了负温折返；块的原始副本（寄存器区高字节在前）是
+ *       权威数据（XIoBlock_raw），decodeTemp/decodeHum 在这里保持旧口径。
  */
-static void VHsfServerIoTempHum_timerEvent(XObject* obj, XTimerEvent* event)
+static bool temphumDecodeFrame(const HsfServerIoTempHum* st,
+                               int32_t* outTemp, int32_t* outHum)
 {
-    HsfServerIoTempHum* st = (HsfServerIoTempHum*)obj;
-    if (!st || !event) return;
-    XEvent_accept(event);
-    if (XTimerEvent_timerId(event) == st->m_sampleTimer) {
-        (void)temphumSampleFromHub(st);
-        return;
-    }
-    /* 未知 id 交父类，不吞。 */
-    XClass_Parent(XObject, EXObject_TimerEvent,
-                  void (*)(XObject*, XTimerEvent*))((XObject*)st, event);
-}
+    XIoBlock* block;
+    const uint8_t* raw;
+    uint32_t len = 0;
+    uint16_t tRaw;
+    uint16_t hRaw;
 
-/* ==================== Hub 信号槽 ==================== */
-
-/**
- * @brief Hub 值变化槽：只认本站那两个字，解码后喂通道组。
- * @param receiver 连接的接收者（即本站对象）；**不是** Hub，禁止直接强转。
- * @param args 信号参数（int type, int virtualStart, int count）。
- * @return 无。
- * @note 逐地址从 Hub 缓存重取（信号只给区间，不给值），与 XModbusLink
- *       同款口径；区间里落在本站之外的地址直接跳过。
- */
-static void VHsfServerIoTempHum_onHubValueChanged(XObject* receiver, XVarList* args)
-{
-    HsfServerIoTempHum* st;
-    int typeInt;
-    int vStart;
-    int count;
-    int i;
-
-    if (!receiver || !args) return;
-    st = (HsfServerIoTempHum*)receiver;
-    if (!st->m_bus || !st->m_group) return;
-
-    /* 宏展开为三条独立声明，变量名不能与形参（type）撞名。 */
-    XVarList_args_3(args, int, regType, int, start, int, cnt);
-    typeInt = regType;
-    vStart = start;
-    count = cnt;
-    if (typeInt != (int)XModbusInputRegisters) return;
-    if (count <= 0) return;
-
-    for (i = 0; i < count; ++i) {
-        const uint32_t addr = (uint32_t)vStart + (uint32_t)i;
-        uint16_t raw = 0;
-        if (addr > 0xFFFFu) break;
-        if (addr < (uint32_t)st->m_vbase) continue;
-        if (addr >= (uint32_t)st->m_vbase + HSF_TEMPHUM_REG_COUNT) continue;
-        if (!XModbusHub_value(HsfServerBus_hub(st->m_bus),
-                              XModbusInputRegisters, (uint16_t)addr, &raw))
-            continue;
-        if (addr == (uint32_t)st->m_vbase + HSF_TEMPHUM_OFF_TEMP) {
-            XIoChannelGroup_feedRole(st->m_group, HSF_TEMPHUM_ROLE_TEMP,
-                                     HsfServerIoTempHum_decodeTemp(raw));
-        } else {
-            XIoChannelGroup_feedRole(st->m_group, HSF_TEMPHUM_ROLE_HUM,
-                                     HsfServerIoTempHum_decodeHum(raw));
-        }
-    }
+    block = XIoDataGroup_block(st->m_group, HSF_TEMPHUM_BLOCK_ID);
+    if (!block) return false;
+    raw = XIoBlock_raw(block, &len);
+    if (!raw || len < HSF_TEMPHUM_FRAME_BYTES) return false;
+    /* Modbus 寄存器区网络序（高字节在前）：字0=温度、字1=湿度。 */
+    tRaw = (uint16_t)(((uint16_t)raw[HSF_TEMPHUM_OFF_TEMP * 2u] << 8) |
+                       (uint16_t)raw[HSF_TEMPHUM_OFF_TEMP * 2u + 1u]);
+    hRaw = (uint16_t)(((uint16_t)raw[HSF_TEMPHUM_OFF_HUM * 2u] << 8) |
+                       (uint16_t)raw[HSF_TEMPHUM_OFF_HUM * 2u + 1u]);
+    *outTemp = HsfServerIoTempHum_decodeTemp(tRaw);
+    *outHum = HsfServerIoTempHum_decodeHum(hRaw);
+    return true;
 }
 
 /* ==================== 生命周期 ==================== */
-
-/**
- * @brief 建一个模拟量输入点并登记进组（失败自行清理）。
- * @return 成功 true。
- */
-static bool temphumMakePoint(XIoChannelGroup* group, uint16_t role,
-                             const char* tag)
-{
-    XIoAnalogPoint* apt = XIoAnalogPoint_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
-    XIoPoint* pt;
-    if (!apt) return false;
-    pt = &apt->m_base;
-    if (!XIoPoint_setRole(pt, role)) {
-        XClassDelete((XClass*)apt);
-        return false;
-    }
-    XIoPoint_setType(pt, XIoPoint_AnalogInput);
-    XIoPoint_setTag(pt, tag);
-    XIoPoint_setUseHolding(pt, false);        /* 输入寄存器（FC04）。 */
-    XIoPoint_setSigned(pt, true);             /* 负温为负值。 */
-    /* 通道层标度直通：保留原生 0.1 单位（219 = 21.9℃）。 */
-    XIoAnalogPoint_setScale(apt, 1, 1, 0, 0);
-    if (!XIoChannelGroup_addPoint(group, pt, true)) {
-        XClassDelete((XClass*)apt);
-        return false;
-    }
-    return true;
-}
 
 static void VHsfServerIoTempHum_deinit(XObject* obj);
 
@@ -233,7 +176,6 @@ XVtable* HsfServerIoTempHum_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(HsfServerIoTempHum)
     XVTABLE_INHERIT_XCLASS(XObject);
-    XVTABLE_OVERLOAD_DEFAULT(EXObject_TimerEvent, VHsfServerIoTempHum_timerEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VHsfServerIoTempHum_deinit);
     XCLASS_SHOW_SIZE_DEFAULT(HsfServerIoTempHum);
     return XVTABLE_DEFAULT;
@@ -247,12 +189,10 @@ void HsfServerIoTempHum_init(HsfServerIoTempHum* st)
     XClassGetVtable(st) = HsfServerIoTempHum_class_init();
     st->m_bus = NULL;
     st->m_group = NULL;
+    st->m_link = NULL;
     st->m_dev = NULL;
-    st->m_map = NULL;
-    st->m_conn = NULL;
-    st->m_sampleTimer = XTIMER_INVALID_ID;
     st->m_unitId = -1;
-    st->m_vbase = 0;
+    st->m_staleMs = 0;
     st->m_mounted = false;
 }
 
@@ -274,11 +214,17 @@ bool HsfServerIoTempHum_mount(HsfServerIoTempHum* st, HsfServerBus* bus,
                               uint16_t vbase, uint32_t staleMs)
 {
     XModbusHub* hub;
-    XModbusHubUnitLimits limits;
     int devId;
+    XModbusHubUnitLimits lim;
+    const XIoTable* devTable;
+    XIoTable busTable;
+    /* 第 4 代：映射段/虚拟地址由链路在登记块时自动完成，两个形参仅为
+     * 兼容签名保留（编排层调用点零改动）。 */
+    (void)map;
+    (void)vbase;
 
     if (!st || st->m_mounted) return false;
-    if (!bus || !map) return false;
+    if (!bus) return false;
     hub = HsfServerBus_hub(bus);
     devId = HsfServerBus_deviceId(bus);
     if (!hub || devId < 0) {
@@ -287,79 +233,67 @@ bool HsfServerIoTempHum_mount(HsfServerIoTempHum* st, HsfServerBus* bus,
     }
 
     st->m_bus = bus;
-    st->m_map = map;
     st->m_unitId = unitId;
-    st->m_vbase = vbase;
 
-    /* ① 映射段：输入寄存器 vbase..vbase+1 ↔ 远端 0x0000..0x0001。 */
-    if (!XModbusMapping_addRangeEx(map, XModbusInputRegisters, vbase,
-                                   HSF_TEMPHUM_REG_COUNT, devId, unitId,
-                                   HSF_TEMPHUM_REMOTE_START, 0, 0)) {
-        XPrintf("HsfServerIoTempHum: 映射段登记失败（站 %d v=0x%04X）\n",
-                unitId, (unsigned)vbase);
+    /* ① 站组 + 站链路（一台从站一个链路）。 */
+    st->m_group = XIoDataGroup_create();
+    st->m_link = XModbusLink_create(hub, devId, (uint8_t)unitId);
+    if (!st->m_group || !st->m_link) {
+        XPrintf("HsfServerIoTempHum: 站组/链路装配失败（站 %d）\n", unitId);
         goto fail;
     }
-    /* ② 从站协议约束（作用域=从站）：块读上限 20 + 只 FC06 写 + 分级节拍。 */
-    XMemset(&limits, 0, sizeof(limits));
-    limits.m_maxReadRegisters = (uint16_t)HSF_TEMPHUM_MAX_READ_REGS;
-    limits.m_rangeBarrier = true;      /* 一帧不跨通信组边界。 */
-    limits.m_singleWriteOnly = true;   /* 不支持 FC10。 */
-    limits.m_minPollIntervalMs = HSF_TEMPHUM_MIN_POLL_MS;   /* 本从站真实节拍。 */
-    if (!XModbusHub_setUnitLimits(hub, devId, unitId, &limits)) {
-        XPrintf("HsfServerIoTempHum: 从站约束登记失败（站 %d）\n", unitId);
+    /* ② 从站协议约束（作用域=从站，第 4 代挂在链路上）：块读上限 20 +
+     *    一帧不跨通信组边界 + 只允许单寄存器写（本站无写路径）+ 真实节拍。
+     *    [必须 memset] 栈上结构体交给框架前一律清零（m_preTxQuietMs 留
+     *    栈垃圾会把静默闸顶成天文数字，分级轮询整站哑掉，2026-11-10 实锅）。 */
+    XMemset(&lim, 0, sizeof(lim));
+    lim.m_maxReadRegisters = (uint16_t)HSF_TEMPHUM_MAX_READ_REGS;
+    lim.m_rangeBarrier = true;
+    lim.m_singleWriteOnly = true;
+    lim.m_minPollIntervalMs = HSF_TEMPHUM_MIN_POLL_MS;
+    XModbusLink_setUnitLimits(st->m_link, &lim);
+    /* ③ 声明表装配：块声明用本站的 Modbus 地址（设备导出表里是协议无关
+     *    占位），点声明复用设备表（role 0=温度、role 1=湿度）。挂链路 +
+     *    登记块与点 + 按声明周期设调度一次完成。 */
+    devTable = XTempHumTransmitter_ioTable();
+    busTable.m_name = "温湿度(485)";
+    busTable.m_blocks = kTempHumBusBlocks;
+    busTable.m_blockCount = (int)(sizeof(kTempHumBusBlocks) /
+                                  sizeof(kTempHumBusBlocks[0]));
+    busTable.m_points = devTable ? devTable->m_points : NULL;
+    busTable.m_pointCount = devTable ? devTable->m_pointCount : 0;
+    if (!XIoAssembly_mount(st->m_group, (XIoLink*)st->m_link, &busTable)) {
+        XPrintf("HsfServerIoTempHum: 声明表装配失败（站 %d）\n", unitId);
+
         goto fail;
     }
-    /* ③ 通道组 + 两个模拟量输入点。 */
-    st->m_group = XIoChannelGroup_create();
-    if (!st->m_group) goto fail;
-    if (!temphumMakePoint(st->m_group, HSF_TEMPHUM_ROLE_TEMP, "TEMP") ||
-        !temphumMakePoint(st->m_group, HSF_TEMPHUM_ROLE_HUM, "HUM")) {
-        XPrintf("HsfServerIoTempHum: 输入点装配失败\n");
-        goto fail;
-    }
-    /* ④ 设备抽象（第二级标度直通：工程值即 0.1 单位定点）。 */
+    /* ④ 设备抽象（第二级标度直通）。staleMs 先于 attach 设置：>0 由
+     *    attach 转发为所在块的组级基线（基线只能抬长）。 */
     st->m_dev = XTempHumTransmitter_create();
     if (!st->m_dev) goto fail;
     XTempHumTransmitter_setStaleMs(st->m_dev, staleMs);
-    /* [站点层也记住阈值 2026-11-10] 质量判定走 Hub 块级新鲜度，必须比
-     * **采集周期**而不是编译期基线（否则周期 > 阈值时两拍之间必判陈旧 ⇒
-     * 界面 "--"/"数据过期" 来回抖）。 */
     st->m_staleMs = staleMs;
     if (!XTempHumTransmitter_attach(st->m_dev, st->m_group,
-                                    XIoChannelGroup_pointAt(st->m_group,
+                                    XIoDataGroup_pointAt(st->m_group,
                                                             HSF_TEMPHUM_ROLE_TEMP),
-                                    XIoChannelGroup_pointAt(st->m_group,
+                                    XIoDataGroup_pointAt(st->m_group,
                                                             HSF_TEMPHUM_ROLE_HUM))) {
-        XPrintf("HsfServerIoTempHum: 设备挂组失败\n");
+        XPrintf("HsfServerIoTempHum: 设备挂组失败（站 %d）\n", unitId);
         goto fail;
     }
-    /* ⑤ 订阅 Hub 值变化（唯一一条；负温解码在槽内完成）。
-     *    **必须在 HsfServerBus_start 之前订阅**：Hub 的 valueChanged 是
-     *    「变化才发」，温湿度在房间里长期稳定（219/645 不变），首拍之后就
-     *    再也不发——订阅晚于首拍就永远拿不到初值（2026-11-04 实锅：
-     *    订阅移到 start 后温湿度恒 valid=0，而变频器因为状态字每拍都变
-     *    而侥幸正常）。 */
-    st->m_conn = XObject_connect((XObject*)hub,
-                                   XSignal(XModbusHub_valueChanged_signal),
-                                   (XObject*)st,
-                                   VHsfServerIoTempHum_onHubValueChanged,
-                                   XConnectionType_Auto);
-    if (!st->m_conn) {
-        XPrintf("HsfServerIoTempHum: Hub 信号订阅失败（站 %d）\n", unitId);
-        goto fail;
-    }
-    /* ⑥ 采样定时器：稳定量的「拍」靠它刷新（见槽函数说明）。 */
-    st->m_sampleTimer = XObject_startTimer((XObject*)st,
-                                              (int)HSF_TEMPHUM_SAMPLE_MS,
-                                              XTimerType_CoarseTimer);
-    if (st->m_sampleTimer == XTIMER_INVALID_ID) {
-        XPrintf("HsfServerIoTempHum: 采样定时器启动失败（站 %d）\n", unitId);
+    /* ⑤ 启动采集 + 质量巡检（取代旧实现里"链路订阅 Hub + 采样定时器"
+     *    那两步；链路与 Hub 的订阅在 XModbusLink_create/Start 建立，仍
+     *    先于 HsfServerBus_start——首拍初值口径不变）。 */
+    if (!XIoDataGroup_start(st->m_group)) {
+        XPrintf("HsfServerIoTempHum: 通道组启动失败（站 %d）\n", unitId);
         goto fail;
     }
     st->m_mounted = true;
-    XPrintf("HsfServerIoTempHum: 站 %d 装配完成（IR v=0x%04X × %u，"
-            "陈旧 %ums）\n", unitId, (unsigned)vbase,
-            (unsigned)HSF_TEMPHUM_REG_COUNT, (unsigned)staleMs);
+    XPrintf("HsfServerIoTempHum: 站 %d 装配完成（IR 远端 0x%04X × %u，"
+            "周期 %ums，陈旧基线 %ums）\n",
+            unitId, (unsigned)HSF_TEMPHUM_REMOTE_START,
+            (unsigned)HSF_TEMPHUM_REG_COUNT,
+            (unsigned)HSF_TEMPHUM_MIN_POLL_MS, (unsigned)staleMs);
     return true;
 
 fail:
@@ -370,30 +304,27 @@ fail:
 void HsfServerIoTempHum_unmount(HsfServerIoTempHum* st)
 {
     if (!st) return;
-    /* ① 先停采样定时器（「触发≠注销」纪律：触发点不注销就泄漏槽位）。 */
-    if (st->m_sampleTimer != XTIMER_INVALID_ID) {
-        XObject_killTimer((XObject*)st, st->m_sampleTimer);
-        st->m_sampleTimer = XTIMER_INVALID_ID;
-    }
-    /* ② 退订 Hub 信号（订阅挂在 Hub 上；Hub 须仍存活）。 */
-    if (st->m_conn) {
-        if (st->m_bus && HsfServerBus_hub(st->m_bus))
-            XObject_disconnect_2(st->m_conn);
-        st->m_conn = NULL;
-    }
-    /* ③ 删设备：析构里停质量巡检定时器并退订组信号。 */
+    /* ① 先删设备（detach 退订组信号 + 清点槽），组随后删，悬垂窗口内
+     *    无人发事件。 */
     if (st->m_dev) {
+        (void)XTempHumTransmitter_detach(st->m_dev);
         XClassDelete((XClass*)st->m_dev);
         st->m_dev = NULL;
     }
-    /* ④ 删组：点随 autoDelete 一并释放。 */
+    /* ② 契约要求组析构前先解组与链路的借用（setLink(group, NULL)）。 */
     if (st->m_group) {
+        (void)XIoDataGroup_setLink(st->m_group, NULL);
         XClassDelete((XClass*)st->m_group);
         st->m_group = NULL;
     }
+    /* ③ 链路最后删（订阅 Hub 信号；本函数须在 HsfServerBus_stop 之前被调）。 */
+    if (st->m_link) {
+        XClassDelete((XClass*)st->m_link);
+        st->m_link = NULL;
+    }
     st->m_bus = NULL;
-    st->m_map = NULL;
     st->m_unitId = -1;
+    st->m_staleMs = 0;
     st->m_mounted = false;
 }
 
@@ -403,6 +334,49 @@ static void VHsfServerIoTempHum_deinit(XObject* obj)
     if (!st) return;
     HsfServerIoTempHum_unmount(st);
     XClass_Deinit_Parent(XObject, obj);
+}
+
+/* ==================== 运行期调度 ==================== */
+
+bool HsfServerIoTempHum_applyCollect(HsfServerIoTempHum* st, uint32_t periodMs,
+                                     bool enabled)
+{
+    bool ok;
+    if (!st || !st->m_mounted || !st->m_group) return false;
+    ok = XIoDataGroup_setSchedule(st->m_group, HSF_TEMPHUM_BLOCK_ID,
+                                     periodMs, enabled);
+    /* [陈旧阈值随采集周期联动 2026-11-10 口径] 站级阈值 = max(基线,
+     * 周期×HSF_STALE_FROM_POLL_MULT, 轮转×2)：轮转取链路回报的实际刷新
+     * 周期（=拍长×组数）。组层只按 max(块基线, 实际周期×3) 判，站级镜像
+     * 值（质量闸与诊断读 HsfServerIoTempHum_staleMs）必须跟着周期重算，
+     * 否则远端把周期改大后站层还按装配期基线报「在线」（本站无静默闸，
+     * 无第三档）。停采不改阈值。 */
+    if (ok && enabled) {
+        uint32_t round;
+        uint32_t want;
+        round = XIoDataGroup_periodMs(st->m_group, HSF_TEMPHUM_BLOCK_ID);
+        round *= 2u;
+        want = periodMs * HSF_STALE_FROM_POLL_MULT;
+        if ((uint32_t)HSF_TEMPHUM_STALE_MS > want) {
+            want = (uint32_t)HSF_TEMPHUM_STALE_MS;
+        }
+        if (round > want) {
+            want = round;
+        }
+        (void)HsfServerIoTempHum_setStaleMs(st, want);
+    }
+    return ok;
+}
+
+bool HsfServerIoTempHum_setStaleMs(HsfServerIoTempHum* st, uint32_t staleMs)
+{
+    if (!st || !st->m_mounted) return false;
+    st->m_staleMs = staleMs;
+    /* 经设备转发为所在块的组级基线（>0 抬长；0=设备层"不判陈旧"覆盖，
+     * 不动组基线——设备类实现里的口径）。 */
+    if (st->m_dev)
+        (void)XTempHumTransmitter_setStaleMs(st->m_dev, staleMs);
+    return true;
 }
 
 /* ==================== 查询 ==================== */
@@ -418,41 +392,24 @@ bool HsfServerIoTempHum_values(const HsfServerIoTempHum* st,
 {
     int32_t t = 0;
     int32_t h = 0;
-    bool tv = false;
-    bool hv = false;
-    XModbusHub* hub;
+    bool ok;
 
     if (outTempC10) *outTempC10 = 0;
     if (outHumPct10) *outHumPct10 = 0;
     if (outTempValid) *outTempValid = false;
     if (outHumValid) *outHumValid = false;
-    if (!st || !st->m_mounted || !st->m_bus) return false;
+    if (!st || !st->m_mounted) return false;
 
-    /* 质量：Hub 数据源新鲜度（见 temphumEvaluateQuality 说明）。 */
-    (void)temphumEvaluateQuality(st, &tv, &hv);
-    /* 值：直接取 Hub 缓存并解码（与采样拍同口径，避免经过设备层的
-     * 「陈旧判 0」——稳定量在设备层会被判陈旧而返回 0）。 */
-    hub = HsfServerBus_hub(st->m_bus);
-    if (hub && tv) {
-        uint16_t raw = 0;
-        if (XModbusHub_value(hub, XModbusInputRegisters, st->m_vbase, &raw))
-            t = HsfServerIoTempHum_decodeTemp(raw);
-        else
-            tv = false;
-    }
-    if (hub && hv) {
-        uint16_t raw = 0;
-        if (XModbusHub_value(hub, XModbusInputRegisters,
-                             (uint16_t)(st->m_vbase + HSF_TEMPHUM_OFF_HUM), &raw))
-            h = HsfServerIoTempHum_decodeHum(raw);
-        else
-            hv = false;
-    }
-    if (outTempC10) *outTempC10 = tv ? t : 0;
-    if (outHumPct10) *outHumPct10 = hv ? h : 0;
-    if (outTempValid) *outTempValid = tv;
-    if (outHumValid) *outHumValid = hv;
-    return tv || hv;
+    /* 质量：通道组统一口径（停采/陈旧/离线 ⇒ 不在线）。 */
+    ok = temphumFresh(st);
+    if (!ok) return false;
+    /* 值：块原始字节副本解码（负温折返在站层，见文件头）。 */
+    if (!temphumDecodeFrame(st, &t, &h)) return false;
+    if (outTempC10) *outTempC10 = t;
+    if (outHumPct10) *outHumPct10 = h;
+    if (outTempValid) *outTempValid = true;
+    if (outHumValid) *outHumValid = true;
+    return true;
 }
 
 bool HsfServerIoTempHum_isMounted(const HsfServerIoTempHum* st)

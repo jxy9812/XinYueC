@@ -2,13 +2,14 @@
 /**
  * @file       XTempHumTransmitter.c
  * @brief      温湿度变送器设备抽象实现。
- * @details    完全对齐 XSolenoidValve.c 的形态：组信号槽经 connect_1 订阅
- *             （receiver=设备，槽内按 role 过滤本设备关注点）、XObject
- *             自带定时器做质量巡检（**周期型**：与电磁阀在途监督的单发型
- *             不同，挂接期间常驻，detach/deinit 才 kill——「触发≠注销」
- *             教训在此形态下天然规避）、解挂与 deinit 共用内部路径。
- *             数据流：组 inputChanged(role, chEng) → 第二级标度 → 缓存/
- *             信号；质量 = 已收拍 && 未陈旧，翻转沿发 qualityChanged。
+ * @details    [2026-12-06 XIoData 第 4 代] 组信号槽经 connect 订阅（receiver=
+ *             设备，槽内按块过滤本设备关注点）：块数据到达 → blockUpdated，
+ *             槽里过滤块 id 后把该块里属于本设备的点读一遍（点里已是工程值，
+ *             XIoDataGroup_valueInt32 纯内存读）→ 设备级标度（缺省直通）
+ *             → 缓存/信号。质量只在通道组判：设备经 quality/isGood 问所在
+ *             块的质量，订阅 qualityChanged 主动感知掉线/停采；旧的质量巡检
+ *             定时器删除（判陈旧的定时器一律不留）。数据流：
+ *             blockUpdated(blockId) → 过滤 → valueInt32 → 标度 → 缓存/信号。
  */
 #include "XTempHumTransmitter.h"
 
@@ -18,13 +19,37 @@
 #include "XMemory.h"
 #include "XDateTime.h"
 
+/* ==================== 型号声明表 ==================== */
+
+/* 块原生地址：协议无关占位（接真实总线时由装配方按所用链路替换）。 */
+static const XTempHumBlockAddr kTempHumIoAddr = { 0u, 2u };
+
+static const XIoBlockSpec kTempHumBlocks[] = {
+    /* 4 字节窗口（温度 S16 + 湿度 U16），周期 1s，陈旧基线 5s（=旧设备缺省）。 */
+    { 0, "temphum", 4, 1000u, 5000u, &kTempHumIoAddr },
+};
+
+static const XIoPointSpec kTempHumPoints[] = {
+    { 0u, 0u, 0u, XIoAccess_Read, XIO_DESC_NUMDEN(XIoFormat_S16, 1, 10, 0), "temperature" },
+    { 1u, 0u, 2u, XIoAccess_Read, XIO_DESC_NUMDEN(XIoFormat_U16, 1, 10, 0), "humidity" },
+};
+
+static const XIoTable kTempHumTable = {
+    "温湿度变送器", kTempHumBlocks, 1, kTempHumPoints, 2
+};
+
+const XIoTable* XTempHumTransmitter_ioTable(void)
+{
+    return &kTempHumTable;
+}
+
 /* ==================== 内部辅助 ==================== */
 
 #define XTEMPHUM_DEFAULT_STALE_MS 5000u
-#define XTEMPHUM_QUALITY_PERIOD_MS 1000u   /**< 质量巡检周期（毫秒）。 */
 
 /** @brief 订阅槽前向声明：解挂的断开坐标需要引用。 */
-static void VXTempHumTransmitter_onInputChanged(XObject* receiver, XVarList* args);
+static void VXTempHumTransmitter_onBlockUpdated(XObject* receiver, XVarList* args);
+static void VXTempHumTransmitter_onQualityChanged(XObject* receiver, XVarList* args);
 
 /** @brief 通道号合法化（越界一律按温度处理并返回 false）。 */
 static bool temphumChannelOk(int channel)
@@ -34,11 +59,13 @@ static bool temphumChannelOk(int channel)
 }
 
 /**
- * @brief 第二级标度换算：eng = chEng * num / den + offset（int64 中间量）。
+ * @brief 设备级标度换算：eng = ptEng * num / den + offset（int64 中间量）。
+ * @note 第 4 代里点的工程值由声明表数据描述解出；本标度缺省 1/1/0 直通，
+ *       仅既有「设备层分级」调用方非直通。对外数值口径与旧版一致。
  */
-static int32_t temphumApplyScale(const XTempHumTransmitter* self, int ch, int32_t chEng)
+static int32_t temphumApplyScale(const XTempHumTransmitter* self, int ch, int32_t ptEng)
 {
-    int64_t v = (int64_t)chEng * (int64_t)self->m_scaleNum[ch];
+    int64_t v = (int64_t)ptEng * (int64_t)self->m_scaleNum[ch];
     if (self->m_scaleDen[ch] != 0)
         v /= (int64_t)self->m_scaleDen[ch];
     v += (int64_t)self->m_scaleOffset[ch];
@@ -46,19 +73,20 @@ static int32_t temphumApplyScale(const XTempHumTransmitter* self, int ch, int32_
 }
 
 /**
- * @brief 通道质量评估：已收到 && 未陈旧。
+ * @brief 通道质量评估：已收到 &&（staleMs=0 覆盖 || 组判 Good）。
+ * @note  陈旧判定本体在通道组（质量按块判、门限 max(块基线, 实际周期×3)）；
+ *        设备层不自判时间，只保留旧口径「0=不判陈旧」的覆盖。
  */
 static bool temphumEvaluateQuality(const XTempHumTransmitter* self, int ch)
 {
-    uint64_t now;
     if (!self->m_pts[ch] || !self->m_received[ch]) return false;
     if (self->m_staleMs == 0u) return true;
-    now = XDateTime_currentMSecsSinceEpoch();
-    return (now - self->m_lastChangeMs[ch]) <= (uint64_t)self->m_staleMs;
+    if (!self->m_group) return false;
+    return XIoDataGroup_isGood(self->m_group, XIoPoint_role(self->m_pts[ch]));
 }
 
 /**
- * @brief 质量发布：翻转沿发 qualityChanged（数据拍与巡检共用）。
+ * @brief 质量发布：翻转沿发 qualityChanged（数据拍与组质量变化共用）。
  */
 static void temphumPublishQuality(XTempHumTransmitter* self, int ch)
 {
@@ -69,22 +97,25 @@ static void temphumPublishQuality(XTempHumTransmitter* self, int ch)
 }
 
 /**
- * @brief 单点播种/更新路径：取点缓存值 → 标度 → 变化才发 valueChanged。
+ * @brief 单点吸收路径：取点工程值快照 → 标度 → 首次收到或值变化才发 valueChanged。
  * @return 点有有效数据返回 true。
+ * @note  第 4 代里块每拍都发 blockUpdated（无通道层去重），本设备按值去重：
+ *        值未变时只置「已收到」，时刻不推进——与旧「通道层去重使设备层
+ *        收不到事件」的对外语义一致（lastUpdateMs = 最近值变化时刻）。
  */
 static bool temphumAbsorbPoint(XTempHumTransmitter* self, int ch)
 {
-    int32_t chEng = 0;
+    int32_t ptEng = 0;
     int32_t eng;
     if (!self->m_group || !self->m_pts[ch]) return false;
-    if (!XIoChannelGroup_readAnalogInput(self->m_group,
-                                         XIoPoint_role(self->m_pts[ch]), &chEng))
+    if (!XIoDataGroup_valueInt32(self->m_group,
+                                    XIoPoint_role(self->m_pts[ch]), &ptEng))
         return false;
-    eng = temphumApplyScale(self, ch, chEng);
-    self->m_lastChangeMs[ch] = XDateTime_currentMSecsSinceEpoch();
+    eng = temphumApplyScale(self, ch, ptEng);
     if (!self->m_received[ch] || self->m_value[ch] != eng) {
         self->m_received[ch] = true;
         self->m_value[ch] = eng;
+        self->m_lastChangeMs[ch] = XDateTime_currentMSecsSinceEpoch();
         XTempHumTransmitter_valueChanged_signal(self, ch, eng);
     } else {
         self->m_received[ch] = true;
@@ -93,25 +124,27 @@ static bool temphumAbsorbPoint(XTempHumTransmitter* self, int ch)
     return true;
 }
 
-/* ==================== 定时器与生命周期 ==================== */
-
-static void temphumStopQualityTimer(XTempHumTransmitter* self)
+/**
+ * @brief 把非零陈旧阈值抬到所在块的组级基线（陈旧判定只在通道组）。
+ * @note  0 是设备层「永不陈旧」覆盖，不下发——组里 0 = 恢复声明值，语义
+ *        不同；组侧基线只能抬长、抬不短，实际门限以组为准。
+ */
+static void temphumRaiseGroupStale(XTempHumTransmitter* self)
 {
-    if (self->m_qualityTimer != XTIMER_INVALID_ID) {
-        XObject_killTimer((XObject*)self, self->m_qualityTimer);
-        self->m_qualityTimer = XTIMER_INVALID_ID;
-    }
-}
-
-static void temphumStartQualityTimer(XTempHumTransmitter* self)
-{
-    if (self->m_qualityTimer != XTIMER_INVALID_ID) return;
-    self->m_qualityTimer = XObject_startTimer((XObject*)self,
-                                                 XTEMPHUM_QUALITY_PERIOD_MS,
-                                                 XTimerType_CoarseTimer);
-    if (self->m_qualityTimer == XTIMER_INVALID_ID) {
-        /* 巡检资源启动失败：陈旧翻转将无法主动发布，按工业可见性侧报错 */
-        XTempHumTransmitter_errorOccurred_signal(self, XTempHumError_Internal);
+    uint16_t done[2];
+    int doneCount = 0;
+    int ch;
+    if (!self->m_group || self->m_staleMs == 0u) return;
+    for (ch = 0; ch < 2; ++ch) {
+        uint16_t blockId;
+        int i;
+        if (!self->m_pts[ch]) continue;
+        blockId = XIoPoint_blockId(self->m_pts[ch]);
+        for (i = 0; i < doneCount; ++i)
+            if (done[i] == blockId) break;
+        if (i < doneCount) continue;            /* 同块只抬一次 */
+        done[doneCount++] = blockId;
+        XIoDataGroup_setStaleMs(self->m_group, blockId, self->m_staleMs);
     }
 }
 
@@ -130,8 +163,11 @@ static void temphumDetachInternal(XTempHumTransmitter* self)
     }
     if (self->m_signalAttached) {
         XObject_disconnect((XObject*)self->m_group,
-                             XSignal(XIoChannelGroup_inputChanged_signal),
-                             (XObject*)self, VXTempHumTransmitter_onInputChanged);
+                             XSignal(XIoDataGroup_blockUpdated_signal),
+                             (XObject*)self, VXTempHumTransmitter_onBlockUpdated);
+        XObject_disconnect((XObject*)self->m_group,
+                             XSignal(XIoDataGroup_qualityChanged_signal),
+                             (XObject*)self, VXTempHumTransmitter_onQualityChanged);
         self->m_signalAttached = false;
     }
     for (ch = 0; ch < 2; ++ch) {
@@ -144,64 +180,59 @@ static void temphumDetachInternal(XTempHumTransmitter* self)
             }
         }
     }
-    temphumStopQualityTimer(self);
     self->m_group = NULL;
 }
 
-/* ==================== 组信号槽（经 connect_1 连接，receiver=设备） ==================== */
+/* ==================== 组信号槽（经 connect 连接，receiver=设备） ==================== */
 
 /**
- * @brief 组输入变化槽：按输入点 role 过滤本设备，标度后更新缓存。
+ * @brief 组块更新槽：按块 id 过滤本设备，把该块里属于本设备的点各读一遍。
  * @param receiver 连接的接收者（即本设备）；**不是**组，禁止直接强转。
- * @param args 信号参数（uint16_t role, int32_t chEng）。
+ * @param args 信号参数（uint16_t blockId）。
  * @return 无。
  */
-static void VXTempHumTransmitter_onInputChanged(XObject* receiver, XVarList* args)
+static void VXTempHumTransmitter_onBlockUpdated(XObject* receiver, XVarList* args)
 {
     XTempHumTransmitter* self;
     int ch;
+    uint16_t blockId;
 
     if (!receiver || !args) return;
     self = (XTempHumTransmitter*)receiver;
-    XVarList_args_2(args, uint16_t, role, int32_t, chEng);
+    /* 不用 XVarList_args_1：宏展开是「const type const name」，MSVC 报 C4114。 */
+    XVarList_start(args);
+    blockId = XVarList_arg(args, uint16_t);
     for (ch = 0; ch < 2; ++ch) {
-        if (!self->m_pts[ch] || role != XIoPoint_role(self->m_pts[ch])) continue;
-        {
-            int32_t eng = temphumApplyScale(self, ch, chEng);
-            self->m_lastChangeMs[ch] = XDateTime_currentMSecsSinceEpoch();
-            if (!self->m_received[ch] || self->m_value[ch] != eng) {
-                self->m_received[ch] = true;
-                self->m_value[ch] = eng;
-                XTempHumTransmitter_valueChanged_signal(self, ch, eng);
-            } else {
-                self->m_received[ch] = true;
-            }
-            temphumPublishQuality(self, ch);
-        }
+        if (!self->m_pts[ch]) continue;
+        if (XIoPoint_blockId(self->m_pts[ch]) != blockId) continue;
+        temphumAbsorbPoint(self, ch);
     }
 }
 
 /**
- * @brief 质量巡检拍（周期型；挂接期间常驻）：陈旧翻转沿发布。
+ * @brief 组质量变化槽：掉线/停采/恢复的主动感知（旧巡检定时器的替代）。
+ * @param receiver 连接的接收者（即本设备）。
+ * @param args 信号参数（uint16_t blockId, int quality）。
+ * @return 无。质量值不直接用：统一走组查询评估 + 翻转沿发布。
  */
-static void VXTempHumTransmitter_timerEvent(XObject* obj, XTimerEvent* event)
+static void VXTempHumTransmitter_onQualityChanged(XObject* receiver, XVarList* args)
 {
-    XTempHumTransmitter* self = (XTempHumTransmitter*)obj;
-    XTimerId id;
+    XTempHumTransmitter* self;
+    int ch;
+    uint16_t blockId;
+    int quality;
 
-    if (!self || !event) return;
-    id = XTimerEvent_timerId(event);
-    XEvent_accept(event);
-    if (id == self->m_qualityTimer) {
-        int ch;
-        for (ch = 0; ch < 2; ++ch)
-            if (self->m_pts[ch])
-                temphumPublishQuality(self, ch);
-        return;
+    if (!receiver || !args) return;
+    self = (XTempHumTransmitter*)receiver;
+    XVarList_start(args);
+    blockId = XVarList_arg(args, uint16_t);
+    quality = XVarList_arg(args, int);
+    (void)quality;              /* 质量值不直接用：统一走组查询评估 + 翻转沿发布 */
+    for (ch = 0; ch < 2; ++ch) {
+        if (!self->m_pts[ch]) continue;
+        if (XIoPoint_blockId(self->m_pts[ch]) != blockId) continue;
+        temphumPublishQuality(self, ch);
     }
-    /* 未知 id 交父类，不吞 */
-    XClass_Parent(XObject, EXObject_TimerEvent,
-                  void (*)(XObject*, XTimerEvent*))((XObject*)self, event);
 }
 
 static void VXTempHumTransmitter_deinit(XObject* obj)
@@ -209,7 +240,6 @@ static void VXTempHumTransmitter_deinit(XObject* obj)
     XTempHumTransmitter* self = (XTempHumTransmitter*)obj;
 
     if (!self) return;
-    temphumStopQualityTimer(self);
     temphumDetachInternal(self);
     XClass_Deinit_Parent(XObject, obj);
 }
@@ -220,7 +250,6 @@ XVtable* XTempHumTransmitter_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XTempHumTransmitter)
     XVTABLE_INHERIT_XCLASS(XObject);
-    XVTABLE_OVERLOAD_DEFAULT(EXObject_TimerEvent, VXTempHumTransmitter_timerEvent);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXTempHumTransmitter_deinit);
     return XVTABLE_DEFAULT;
 }
@@ -247,7 +276,6 @@ void XTempHumTransmitter_init(XTempHumTransmitter* obj)
     }
     obj->m_staleMs = XTEMPHUM_DEFAULT_STALE_MS;
     obj->m_signalAttached = false;
-    obj->m_qualityTimer = XTIMER_INVALID_ID;
 }
 
 XTempHumTransmitter* XTempHumTransmitter_create(void)
@@ -262,11 +290,10 @@ XTempHumTransmitter* XTempHumTransmitter_create(void)
 
 /* ==================== 装配 ==================== */
 
-bool XTempHumTransmitter_attach(XTempHumTransmitter* self, XIoChannelGroup* group,
+bool XTempHumTransmitter_attach(XTempHumTransmitter* self, XIoDataGroup* group,
                                 XIoPoint* tempPt, XIoPoint* humPt)
 {
     XConnection* conn;
-    bool planted = false;
 
     if (ISNULL(self, "XTempHumTransmitter")) return false;
     if (!group || (!tempPt && !humPt)) return false;
@@ -278,8 +305,8 @@ bool XTempHumTransmitter_attach(XTempHumTransmitter* self, XIoChannelGroup* grou
     self->m_pts[0] = tempPt;
     self->m_pts[1] = humPt;
     conn = XObject_connect((XObject*)group,
-                             XSignal(XIoChannelGroup_inputChanged_signal),
-                             (XObject*)self, VXTempHumTransmitter_onInputChanged,
+                             XSignal(XIoDataGroup_blockUpdated_signal),
+                             (XObject*)self, VXTempHumTransmitter_onBlockUpdated,
                              XConnectionType_Auto);
     if (!conn) {
         self->m_group = NULL;
@@ -287,17 +314,31 @@ bool XTempHumTransmitter_attach(XTempHumTransmitter* self, XIoChannelGroup* grou
         self->m_pts[1] = NULL;
         return false;
     }
+    conn = XObject_connect((XObject*)group,
+                             XSignal(XIoDataGroup_qualityChanged_signal),
+                             (XObject*)self, VXTempHumTransmitter_onQualityChanged,
+                             XConnectionType_Auto);
+    if (!conn) {
+        XObject_disconnect((XObject*)group,
+                             XSignal(XIoDataGroup_blockUpdated_signal),
+                             (XObject*)self, VXTempHumTransmitter_onBlockUpdated);
+        self->m_group = NULL;
+        self->m_pts[0] = NULL;
+        self->m_pts[1] = NULL;
+        return false;
+    }
     self->m_signalAttached = true;
-    /* 播种：同步读各点当前缓存值落初始快照（电磁阀 attachFeedback 同款）。 */
+    /* 播种：同步读各点当前缓存值落初始快照（纯内存读，无副作用）。 */
     {
         int ch;
         for (ch = 0; ch < 2; ++ch)
             if (self->m_pts[ch])
-                planted = temphumAbsorbPoint(self, ch) || planted;
+                temphumAbsorbPoint(self, ch);
     }
-    /* 质量巡检常驻（挂接期间）；启动失败仅报错不回滚装配。 */
-    temphumStartQualityTimer(self);
-    (void)planted;
+    /* [注意] 挂接时**不**把设备缺省阈值抬到组级基线：组侧基线只能抬长、
+     * 抬不短，缺省 5000 一旦抬进去，后续显式 setStaleMs(较小值) 将无法
+     * 生效。部署期的基线由声明表 m_staleMs 承担；运行期以显式
+     * setStaleMs 为准（见 temphumRaiseGroupStale）。 */
     return true;
 }
 
@@ -327,14 +368,13 @@ bool XTempHumTransmitter_setScale(XTempHumTransmitter* self, XTempHumChannel cha
     self->m_scaleNum[ch] = num;
     self->m_scaleDen[ch] = den;
     self->m_scaleOffset[ch] = offset;
-    /* 立即生效：重算缓存值，变化则重发（调用方可感知标度变更）。 */
+    /* 立即生效：按点当前工程值重算缓存，变化则重发（调用方可感知标度变更）。 */
     old = self->m_value[ch];
-    if (self->m_pts[ch] && self->m_received[ch]) {
-        int32_t chEng = 0;
-        if (self->m_group &&
-            XIoChannelGroup_readAnalogInput(self->m_group,
-                                            XIoPoint_role(self->m_pts[ch]), &chEng)) {
-            self->m_value[ch] = temphumApplyScale(self, ch, chEng);
+    if (self->m_pts[ch] && self->m_received[ch] && self->m_group) {
+        int32_t ptEng = 0;
+        if (XIoDataGroup_valueInt32(self->m_group,
+                                       XIoPoint_role(self->m_pts[ch]), &ptEng)) {
+            self->m_value[ch] = temphumApplyScale(self, ch, ptEng);
             if (self->m_value[ch] != old)
                 XTempHumTransmitter_valueChanged_signal(self, ch, self->m_value[ch]);
         }
@@ -359,6 +399,7 @@ bool XTempHumTransmitter_setStaleMs(XTempHumTransmitter* self, uint32_t staleMs)
 {
     if (ISNULL(self, "XTempHumTransmitter")) return false;
     self->m_staleMs = staleMs;
+    temphumRaiseGroupStale(self);
     return true;
 }
 

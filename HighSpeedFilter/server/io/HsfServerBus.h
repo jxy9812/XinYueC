@@ -8,14 +8,21 @@
  *             会直接撞车（XModbusMapping 拒绝重叠段），且单飞轮询会互相
  *             排队。
  *
- *             [本模块职责]
- *             只做「一条 485 物理链路」的建、启、停、查：
- *               - 建：创建 Hub + RTU 客户端 + 串口参数 + 超时/重试；
- *               - 启：Hub 接映射表 → 放开轮询区 → 设节拍 →
- *                 connectAll → startPolling；
- *               - 停：停轮询 → 断开 → 释放 Hub（客户端所有权在 Hub）。
- *             它**不认任何设备语义**：变频器/温湿度/浊度仪都由上层模块
- *             往这个 Hub 里挂映射段与通道组（见 HsfServerIoTempHum 等）。
+ *             [本模块职责（2026-12-06 XIoData 第 4 代收窄）]
+ *             只保留三件事：
+ *               - 建：创建 Hub + RTU 客户端（或接收注入客户端）+ 串口参数
+ *                 + 超时/重试 + XModbusHub_addDevice 入编；
+ *               - 停：断开 → 释放 Hub（客户端所有权在 Hub）；
+ *               - 看门狗自愈：注入/模拟链路的失联重连与兜底（见
+ *                 HsfServerBusHeal）。
+ *             **装配期的映射/轮询编排已移交 XModbusLink**（各站在自己的
+ *             mount 里建链路：登记块时自动分配虚拟地址并登记映射段、设
+ *             调度时自动折算总线节拍与轮询区掩码、启动采集时自动
+ *             startPolling）——本模块不再有 setMapping / setPollAreas /
+ *             setPollInterval / startPolling 的入口（旧的 createMapping /
+ *             start 已删除）。自愈重连成功后也**不需要**本模块做任何
+ *             恢复动作：各站的链路调度一直挂着，客户端一回来读组自然
+ *             继续提交，块数据经通道组照常上报。
  *
  *             [虚拟地址空间隔离] 每路一个 Hub ⇒ 每路一套 0..0xFFFF 独立
  *             地址空间，两路的 0x0000 各不相干。因此同一型号设备在 A/B
@@ -49,7 +56,6 @@ extern "C" {
 #include <stdint.h>
 
 struct XModbusHub;
-struct XModbusMapping;
 struct XModbusRtuSerialClient;
 /* 函数原型 HsfServerBus_openWithClient 用 struct XModbusClient*：缺此前向
  * 声明时该 tag 的作用域仅限原型（prototype scope），与实现侧 include
@@ -80,13 +86,17 @@ typedef struct HsfServerBusHeal {
     bool m_on;                 /**< 已启用（**仅注入/模拟路径**置 true）。 */
     bool m_lost;               /**< 当前判定"链路失联"（跃迁沿日志用）。 */
     bool m_stalled;            /**< 当前判定"在线但数据停滞"（同上）。 */
-    int m_pollMs;              /**< 本链路轮询节拍（重挂定时器的参数）。 */
+    int m_pollMs;              /**< 节拍基准（停滞阈值估算与重挂兜底；装配期扫描拍）。 */
     uint32_t m_attempts;       /**< 连续自愈尝试次数（退避档位）。 */
     uint64_t m_armedMs;        /**< 启用时刻（"从未成功过"时的宽限基准）。 */
     uint64_t m_sinceMs;        /**< 本次异常起点毫秒（0=当前正常）。 */
     uint64_t m_nextTryMs;      /**< 下次允许动作的时刻（退避闸）。 */
     uint64_t m_lastLogMs;      /**< 上次"重试中"日志时刻（限频）。 */
     uint32_t m_suppressed;     /**< 上次日志以来被限频折叠掉的失败次数。 */
+    uint32_t m_lastPollCount;  /**< [2026-12-08] 上次动作时的轮询收口总数
+                                *   （pollOk+pollErr；判"定时器真死"用）。 */
+    uint64_t m_lastRearmMs;    /**< [2026-12-08] 上次重挂轮询定时器的时刻
+                                *   （慢节拍站的重挂最小间隔；0=从未）。 */
 } HsfServerBusHeal;
 
 /**
@@ -98,10 +108,8 @@ typedef struct HsfServerBus {
     const char* m_name;                 /**< 总线显示名（静态常量借用；如 "485-A"）。 */
     const char* m_port;                 /**< 串口名（静态常量借用；如 "COM17"）。 */
     struct XModbusHub* m_hub;           /**< Modbus 聚合设备（本路独占；NULL=未建）。 */
-    struct XModbusMapping* m_map;       /**< 映射表（提交给 Hub 后置 NULL）。 */
-    struct XModbusRtuSerialClient* m_client; /**< RTU 客户端（所有权在 Hub）。 */
+    struct XModbusClient* m_client;     /**< 本路客户端（RTU 或注入；所有权在 Hub）。 */
     int m_devId;                        /**< 该串口在 Hub 里的设备句柄；<0=未挂。 */
-    bool m_started;                     /**< 映射已提交且轮询已拉起。 */
     bool m_injected;                    /**< 客户端由 openWithClient 注入（模拟/单测）。 */
     HsfServerBusHeal m_heal;            /**< 注入客户端的自愈看门狗（物理串口不用）。 */
 } HsfServerBus;
@@ -117,6 +125,8 @@ typedef struct HsfServerBus {
  * @return 串口成功打开并挂上 Hub 返回 true；失败返回 false（bus 已清理）。
  * @note 失败时不留半成品：Hub/客户端都已释放，bus->m_hub 为 NULL。
  *       串口打不开（适配器缺失）是最常见的失败，调用方据此整路跳过。
+ *       轮询不在这里启动：各站 mount 时由 XModbusLink 在启动采集时自动
+ *       startPolling（第 4 代装配编排归链路，见文件头）。
  */
 bool HsfServerBus_open(HsfServerBus* bus, const char* name, const char* port,
                        int baud, int timeoutMs, int retries);
@@ -145,43 +155,36 @@ bool HsfServerBus_openWithClient(HsfServerBus* bus, const char* name,
                                  int timeoutMs, int retries);
 
 /**
- * @brief 取本路 Hub（借用；建映射段/挂通道组链路的都经它）。
+ * @brief 取本路 Hub（借用；各站建 XModbusLink、诊断读缓存的都经它）。
  * @param bus 目标总线；NULL 或未建返回 NULL。
  */
 struct XModbusHub* HsfServerBus_hub(const HsfServerBus* bus);
 
 /**
- * @brief 新建一张空映射表供各站登记映射段。
- * @return 新映射表（调用方持有，start 时移交 Hub）；失败返回 NULL。
- * @note 各站模块的 mount 在 start 之前调用，届时本函数返回的表已在
- *       编排层创建（HsfServerIo 编排顺序：open → 各站 mount → start）。
- */
-struct XModbusMapping* HsfServerBus_createMapping(const HsfServerBus* bus);
-
-/**
- * @brief 本路 Hub 里该串口设备的句柄（建映射段用）。
+ * @brief 本路 Hub 里该串口设备的句柄（各站建 XModbusLink 的构造参数）。
  * @param bus 目标总线；未打开返回 -1。
  */
 int HsfServerBus_deviceId(const HsfServerBus* bus);
 
 /**
- * @brief 提交映射表并启动本路轮询。
- * @param bus 目标总线；未打开返回 false。
- * @param map 映射表（**所有权转移**给本路 Hub；无论成败调用方都不得再引用）。
- * @param pollMs 本路轮询节拍（毫秒/读组）。
- * @return 启动成功返回 true。
- * @note 轮询区放开四区全开（DI/Coils/IR/HR）——本服务端的映射表里只
- *       登记了真正要读的段，不需要按区裁剪；只写段由段标志排除。
+ * @brief 启用注入链路的自愈看门狗（第 4 代起取代旧 start 内的挂载点）。
+ * @param bus 目标总线；未打开/物理串口（m_injected=false）为空操作。
+ * @param pollMs 节拍基准（毫秒；停滞阈值估算与定时器重挂的兜底值；
+ *               <=0 按 200 处理。第 4 代总线真实节拍由 XModbusLink 折算，
+ *               本值只是装配期的参考基准）。
+ * @param nowMs 当前单调毫秒（XDateTime_currentMSecsSinceEpoch）。
+ * @return 实际启用了看门狗返回 true。
+ * @note 由编排层在总线 open 之后、各站 mount 之前调用（旧实现挂在
+ *       start 里，start 已随装配编排移交而删除）。
  */
-bool HsfServerBus_start(HsfServerBus* bus, struct XModbusMapping* map,
-                        int pollMs);
+bool HsfServerBus_armWatchdog(HsfServerBus* bus, int pollMs, uint64_t nowMs);
 
 /**
  * @brief 停一条总线并释放（幂等；之后可重新 open）。
  * @param bus 目标总线；可为未初始化。
- * @note 顺序：停轮询 → 断开全部设备 → 释放 Hub（客户端随 Hub 释放）。
- *       **映射段归属的通道组/链路必须先于本函数释放**（组持有链路、
- *       链路订阅 Hub 信号），否则链路析构会撞上已释放的 Hub。
+ * @note 顺序：关看门狗 → 停轮询 → 断开全部设备 → 释放 Hub（客户端随 Hub
+ *       释放）。**挂在链路/通道组上的各站必须先于本函数释放**（组持有
+ *       链路、链路订阅 Hub 信号），否则链路析构会撞上已释放的 Hub。
  */
 void HsfServerBus_stop(HsfServerBus* bus);
 
@@ -198,10 +201,10 @@ bool HsfServerBus_isOpen(const HsfServerBus* bus);
  */
 
 /**
- * @brief 启用一条链路的自愈看门狗（在设备已挂 Hub 且轮询参数已知后调用）。
+ * @brief 启用一条链路的自愈看门狗（在设备已挂 Hub 后调用）。
  * @param heal 看门狗状态（宿主容器成员；内部先清零）。
  * @param client 该链路客户端（借用；同时给它打开 autoReconnect）。
- * @param pollMs 轮询节拍（毫秒；重挂设备定时器用；<=0 按 200 处理）。
+ * @param pollMs 节拍基准（毫秒；<=0 按 200 处理）。
  * @param nowMs 当前单调毫秒（XDateTime_currentMSecsSinceEpoch）。
  *
  * @details [为什么同时开 autoReconnect] 注入的客户端不一定是虚拟客户端
@@ -225,11 +228,13 @@ void HsfServerBusHeal_arm(HsfServerBusHeal* heal, struct XModbusClient* client,
  *
  * @details [动作阶梯] 由轻到重，全部幂等：
  *            ① Hub 轮询总闸不在 ⇒ startPolling（最便宜，无副作用）；
- *            ② 设备非 Connected ⇒ connectDevice（带指数退避）；
+ *            ② 设备非 Connected ⇒ connectDevice（带指数退避）；连上后
+ *               各站链路的调度一直挂着，读组自然恢复（各站自己恢复，
+ *               总线层无需逐站重建任何东西）；
  *            ③ 设备 Connected 但最后一次成功应答超过停滞阈值 ⇒
  *               重挂该设备的轮询定时器（setPollInterval 内部只 kill+start
- *               定时器，**不动块表、不动在途事务**，因此不会与在途应答的
- *               块下标回填打架）；
+ *               定时器，**不动块表、不动在途事务**）。第 4 代起重挂值取
+ *               Hub 当前节拍（链路折算的所有物），本看门狗不覆盖它；
  *            ④ 连续失败 4 次 ⇒ 断链再连：强制一次状态跃迁，让 Hub 的
  *               "上线续泵/补写"路径重跑。
  */

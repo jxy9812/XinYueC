@@ -2,8 +2,11 @@
  * @file       xgui_demo_page_atv61.c
  * @brief      XGuiDemo 扩展页 21：施耐德 ATV61 变频器（XVfd 抽象层 + Modbus RTU）。
  * @details    把 XModbusRtuSerialClient（总线主站）+ XModbusHub（聚合轮询）+
- *             通道点（XModbusPoint）+ XIoChannelGroup + XVfdAtv61 设备层接入 GUI
- *             （2026-11-01 通道化重构：设备层只依赖 Industry/XChannel，页面负责装配）：
+ *             XModbusLink（第 4 代：一台从站一条链路）+ XIoDataGroup +
+ *             XVfdAtv61 设备层接入 GUI
+ *             （2026-11-01 通道化重构：设备层只依赖 Industry/XIoData，页面负责装配；
+ *               2026-12-06 第 4 代：地址知识全部进品牌声明表 XVfdAtv61_ioTable()，
+ *               装配收窄为 xvfd_harness 五步，页面不再触碰映射/轮询配置）：
  *
  *   ① 通信配置行：串口名下拉（每次弹出重枚举本机串口）+ 波特率下拉
  *      （4800/9600/19200/38400，默认 38400）+ 从站地址 +【连接/断开】；
@@ -12,9 +15,9 @@
  *   ③ 调速行：频率给定文本框（Hz）+【下发】；
  *   ④ 监视区：ETA 状态字、输出频率、给定、电流、转矩、电网电压、热态；
  *   ⑤ 报警区：故障码 + 字母码 + 中文说明；
- *   ⑥ 轮询由链路计划表统一排拍（页内无定时器）：轮询开关/周期直接映射
- *      设备轮询配置（Hub 每设备周期），动作优先于轮询
- *      （轮询在途时动作自动挂起补发）。
+ *   ⑥ 轮询开关/周期映射「块采集调度」（XIoDataGroup_setSchedule：周期为
+ *      0 的只写命令块不参与），节拍仍由 XModbusLink 自动换算成 Hub 设备
+ *      周期；动作优先于轮询（轮询在途时动作自动挂起补发）。
  *
  *   线程口径：全部同线程直连（XConnectionType_Direct），槽内只触碰控件与
  *   设备对象，不做阻塞等待；Modbus 事务异步，结果经设备信号回填。
@@ -100,7 +103,7 @@ typedef struct Atv61Page {
     /* 调速与轮询 */
     XLineEdit* m_freqEdit;       /**< 频率给定（Hz 文本）。 */
     XPushButton* m_freqBtn;      /**< 下发频率。 */
-    XCheckBox* m_pollChk;        /**< 轮询开关（映射设备轮询配置）。 */
+    XCheckBox* m_pollChk;        /**< 轮询开关（映射块采集调度）。 */
     XSpinBox* m_pollMs;          /**< 轮询周期（ms）。 */
 
     /* 监视与报警 */
@@ -110,7 +113,7 @@ typedef struct Atv61Page {
 
     /* 引擎 */
     XModbusRtuSerialClient* m_client; /**< RTU 主站客户端（总线主站）。 */
-    XvfdHarness m_harness;       /**< 装配脚手架（Hub + 映射 + 通道组 + 点）。 */
+    XvfdHarness m_harness;       /**< 装配脚手架（Hub + 各站链路/通道组）。 */
     bool m_assembled;            /**< 脚手架是否已装配。 */
     XVfdAtv61* m_drive;          /**< ATV61 品牌子类。 */
     XVfdDevice* m_dev;           /**< 设备基类视图（= &m_drive->m_base.m_base）。 */
@@ -156,7 +159,7 @@ static XPushButton* atv_addButton(XBoxLayout* row, const char* text, int width)
     return btn;
 }
 
-/** @brief 当前轮询配置（开关+周期）换算成设备轮询周期。 */
+/** @brief 当前轮询配置（开关+周期）换算成读块的期望采集周期。 */
 static uint32_t atv_pollIntervalFromUi(void)
 {
     int ms;
@@ -166,15 +169,29 @@ static uint32_t atv_pollIntervalFromUi(void)
     return (uint32_t)ms;
 }
 
-/** @brief 把 UI 轮询配置下发到 Hub（每设备周期）与设备快照周期。 */
+/** @brief 把 UI 轮询配置下发到通道组的块采集调度与设备快照周期。
+ *  @details [2026-12-06 第 4 代] Hub 每设备周期改由 XModbusLink 按块声明
+ *           自动换算（min 周期 ÷ 启用块数），页面不再直接 setPollInterval：
+ *           UI 的「轮询周期」映射为各读块的期望周期
+ *           （XIoDataGroup_setSchedule；周期为 0 的只写命令块不参与轮询，
+ *             保持声明态不动）。开关未勾选沿用旧口径的缺省 500ms
+ *           （旧实现关掉开关也是落 500ms 周期，行为保持不变）。 */
 static void atv_applyPollConfig(void)
 {
     uint32_t ms = atv_pollIntervalFromUi();
+    XvfdHarnessStation* st;
     if (!s_atv.m_harness.m_hub || !s_atv.m_dev) return;
-    if (s_atv.m_harness.m_devCount > 0) {
-        XModbusHub_setPollInterval(s_atv.m_harness.m_hub,
-                                   s_atv.m_harness.m_devIds[0],
-                                   ms ? ms : 500);
+    if (s_atv.m_harness.m_stationCount > 0) {
+        st = &s_atv.m_harness.m_stations[0];
+        if (st->m_group && st->m_table) {
+            int i;
+            for (i = 0; i < st->m_table->m_blockCount; ++i) {
+                const XIoBlockSpec* b = &st->m_table->m_blocks[i];
+                if (b->m_periodMs == 0) continue;   /* 只写命令块：不参与轮询。 */
+                (void)XIoDataGroup_setSchedule(st->m_group, b->m_id,
+                                                  ms ? ms : 500, true);
+            }
+        }
     }
     XVfdDevice_setStatusInterval(s_atv.m_dev, (ms && ms < 200) ? ms : 200);
 }
@@ -371,15 +388,15 @@ static void atv_onConnClicked(XObject* receiver, XVarList* args)
         atv_refreshConnState();
         return;
     }
-    /* 串口已通：装配（Hub 注入 → 通道组 → 点 → 语义槽绑定 → 启动轮询） */
+    /* 串口已通：装配（Hub 注入 → 链路 → 声明表 → 语义槽绑定 → 启动采集）。
+     * [2026-12-06 第 4 代] XVfdDevice_mount 一次装完（块+点+调度+语义槽绑定
+     * +挂接订阅）；映射/轮询由 XModbusLink 在登记块与设调度时自动完成。 */
     if (s_atv.m_drive) {
         int unit = s_atv.m_unit ? XSpinBox_value(s_atv.m_unit) : 1;
-        const XVfdPointSpec* specs = NULL;
-        int specCount = 0;
         int devId;
         if (unit < 1 || unit > 247) unit = 1;
         if (!xvfdHarnessInit(&s_atv.m_harness)) {
-            atv_status("装配失败（Hub/映射/通道组）");
+            atv_status("装配失败（Hub/通道组）");
             XModbusDevice_disconnectDevice(dev);
             atv_refreshConnState();
             return;
@@ -387,10 +404,9 @@ static void atv_onConnClicked(XObject* receiver, XVarList* args)
         s_atv.m_assembled = true;
         devId = xvfdHarnessAddStation(&s_atv.m_harness, (XModbusClient*)s_atv.m_client,
                                       unit, "atv61");
-        specs = XVfdAtv61_pointSpecs(&specCount);
-        if (devId <= 0 || !XVfdDevice_attach(s_atv.m_dev, s_atv.m_harness.m_group) ||
+        if (devId <= 0 ||
             !xvfdHarnessMount(&s_atv.m_harness, s_atv.m_dev, devId, unit,
-                              specs, specCount, XVfdAtv61_modbusBinding())) {
+                              XVfdAtv61_ioTable(), XVfdAtv61_unitProtocol())) {
             atv_status("装配失败（设备/点绑定）");
             xvfdHarnessDestroy(&s_atv.m_harness);
             XMemset(&s_atv.m_harness, 0, sizeof(s_atv.m_harness));
@@ -399,7 +415,7 @@ static void atv_onConnClicked(XObject* receiver, XVarList* args)
             atv_refreshConnState();
             return;
         }
-        xvfdHarnessStart(&s_atv.m_harness, atv_pollIntervalFromUi() ? atv_pollIntervalFromUi() : 500);
+        xvfdHarnessStart(&s_atv.m_harness);
         atv_applyPollConfig();
     }
     s_atv.m_connected = true;
@@ -673,7 +689,9 @@ XWidget* demo_page_atv61_build(XWidget* parent,
     }
     s_atv.m_drive = XVfdAtv61_create();
     if (s_atv.m_drive) {
-        s_atv.m_dev = &s_atv.m_drive->m_base;
+        /* 基类视图取对象指针直转（XVfdAtv61→XVfdCiA402→XVfdDevice 首成员链，
+         * 地址与 &m_drive->m_base.m_base 相同）；跨两级取 m_base 会报 C4133。 */
+        s_atv.m_dev = (XVfdDevice*)s_atv.m_drive;
         XObject_setParent((XObject*)s_atv.m_drive, (XObject*)root);
         XObject_connect((XObject*)s_atv.m_drive,
                           XSignal(XVfdDevice_statusUpdated_signal),

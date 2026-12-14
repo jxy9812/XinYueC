@@ -42,7 +42,7 @@
 |---|---|---|
 | 绑定 | `XVfdDevice_bindRole(dev, role, point)` | 声明「这个点是我的第 N 号语义槽」 |
 | 入向 | `inputChanged(role, value)` 信号 | 第 N 号槽有值了 |
-| 出向 | `XIoChannelGroup_writeAnalogOutput(group, role, value)` | 我要写第 N 号槽 |
+| 出向 | `XIoDataGroup_writeAnalogOutput(group, role, value)` | 我要写第 N 号槽 |
 
 **没有一处传地址、传链路、传协议。** 设备层的 `m_slots[role]` 是一张按语义角色编号的表，`role` 是连续枚举（0..67），下标直达。
 
@@ -156,7 +156,7 @@ void XVfdXxx_init(XVfdXxx* dev)
 }
 ```
 
-**不需要写**：任何地址、任何总线、任何轮询。这些都在 XChannel 层。
+**不需要写**：任何地址、任何总线、任何轮询。这些都在 XIoData 层。
 
 ---
 
@@ -205,7 +205,7 @@ int m_boundCount;   /* bind/unbind 时增减 */
 
 ---
 
-## 6. 与 XChannel 的接口
+## 6. 与 XIoData 的接口
 
 ### 6.1 挂接
 
@@ -230,7 +230,7 @@ bool XVfdDevice_bindPoint(dev, spec, point);             /* 旧签名，委托�
 XVfdDevice_readRole(dev, role, &value);
 
 /* 写：经组的 role 口径写，标度与符号由 XIoAnalogPoint_toRaw 处理
- *   （2026-11-03 拆分后标度换算在模拟量子类，见 XChannel.md §2.1） */
+ *   （2026-11-03 拆分后标度换算在模拟量子类，见 XIoData.md §2.1） */
 XVfdDevice_writeRole(dev, role, nativeValue);
 ```
 

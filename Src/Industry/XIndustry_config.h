@@ -3,10 +3,11 @@
  * @brief      工业设备层（Industry 目录）总配置：模块总开关与各子模块开关。
  * @details    产品适配口径与 Src/XDevice/XDevice_config.h 一致：
  *              - **XINDUSTRY_ON** 是工业设备层总开关；不需要工业设备的产品
- *                置 0，整层（通道接口 XChannel、电磁阀 XSolenoidValve 等）连同
+ *                置 0，整层（数据接口 XIoData、电磁阀 XSolenoidValve 等）连同
  *                各适配器一并裁掉；
- *              - **XINDUSTRY_CHANNEL_ON** 是通道接口子模块开关（XChannel：
- *                XIoChannel + 四接口）；适配器开关再由各自依赖的底层模块
+ *              - **XINDUSTRY_CHANNEL_ON** 是数据接口子模块开关（XIoData：
+ *                XIoLink + XIoDataGroup，第 4 代；宏名沿用历史 CHANNEL 字样）；
+ *                适配器开关再由各自依赖的底层模块
  *                开关派生（如 Modbus 适配器默认跟随 XProtocol_config.h 的
  *                XMODBUS_ON），底层被裁掉时适配器一并裁掉，不产生未定义
  *                符号；
@@ -29,9 +30,18 @@
 #define XINDUSTRY_ON 1
 #endif
 
-/** @brief 通道接口子模块（XChannel：XIoChannel + 四接口）；工业设备的"插座标准"。 */
+/** @brief 数据接口子模块（XIoData：XIoLink + XIoDataGroup；宏名沿用历史 CHANNEL 字样）；工业设备的"插座标准"。 */
 #ifndef XINDUSTRY_CHANNEL_ON
 #define XINDUSTRY_CHANNEL_ON 1
+#endif
+
+/** @brief EtherCAT 主站协议（XEtherCAT：帧/状态机/CoE/周期过程数据 + ESI 解析）。
+ *  @note  **协议核心独立运行**：只依赖 XObject/XDevice 等框架底座，不依赖
+ *         XIoData。XIoData 是 XEtherCAT 的上层消费者；EtherCAT 的 XIoLink 适配器/
+ *         XIoTable 声明表放在 `Src/Industry/XEtherCATAdapter/`，单独用
+ *         XINDUSTRY_CHANNEL_ON 门控。 */
+#ifndef XINDUSTRY_ETHERCAT_ON
+#define XINDUSTRY_ETHERCAT_ON XINDUSTRY_ON
 #endif
 
 /** @brief 变频器设备层（XVfd）子模块开关；随工业设备层与通道接口派生。
@@ -50,7 +60,7 @@
 #define XVFD_ON (XINDUSTRY_ON && XINDUSTRY_CHANNEL_ON)
 #endif
 
-/** @brief 电磁阀设备（XSolenoidValve）；依赖 XINDUSTRY_CHANNEL_ON（经 XChannel 通道接口）。 */
+/** @brief 电磁阀设备（XSolenoidValve）；依赖 XINDUSTRY_CHANNEL_ON（经 XIoData 通道接口）。 */
 #ifndef XSOLENOID_VALVE_ON
 #define XSOLENOID_VALVE_ON 1
 #endif

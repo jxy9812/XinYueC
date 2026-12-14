@@ -1,16 +1,27 @@
 /**
  * @file       HsfVfdDemoSim.c
- * @brief      变频器模拟源实现：XIoLink 子类（进程内假从站）+ ATV61 装配。
- * @details    [链路职责] XIoLink 子类只做两件事：
- *               1) BindRole：记录 role → 内部遥测槽（本实现无真实地址）；
- *               2) 数据生成：tick 时按 ATV61 品牌语义更新仿真值，经
- *                  XIoChannelGroup_feedRole 推入通道组（设备层照常解码）。
- *             [同步链路口径] 写意图（CMD/LFR1/...）在 WriteRole 内直接生效
- *             并 completeWrite，IsAsync 返回 false —— 设备层不 arm 监督
- *             定时器，动作立即完成（XIoLink.h 的同步链路契约）。
+ * @brief      变频器模拟源实现：XMemoryLink（进程内假链路）+ ATV61 装配。
+ * @details    [链路职责] 2026-12-06 XIoData 第 4 代：手写的 XIoLink 子类
+ *               （整套按 role 的链路虚槽）删除，改用
+ *               框架的 XMemoryLink——进程内假链路是「往里 push 一块字节就等于
+ *               设备上报了一帧」的参考实现，演示与测试共用一份。演示侧只剩
+ *               两件事：
+ *               1) 上报：每拍把剧本推进出的遥测寄存器按 ATV61 声明表
+ *                  （XVfdAtv61_ioTable）的块/字节偏移摆成大端 16 位，
+ *                  XMemoryLink_pushBlock 逐块上报——内存链路没有后台节拍，
+ *                  数据由演示逻辑主动 push，采集启动走 XIoDataGroup_start
+ *                  （起链路服务 + 质量巡检）；
+ *               2) 收写：从写记录（XMemoryLink_writeAt，按绝对序号回放）里
+ *                  取设备发来的写（命令字/频率给定/转速给定/加减速），更新
+ *                  虚拟从站的给定寄存器；setWriteEcho(true) 让写入同时拷进
+ *                  块缓冲，显式读能读回（模拟真设备把给定存进寄存器）。
+ *               设备装配一行：XVfdDevice_mount(dev, group, link, 表)——声明表
+ *               校验、块/点登记、语义槽绑定、组信号订阅全部由它完成。
+ *               全异步契约：写受理与落定分离（落定经 writeFinished 信号回到
+ *               设备层，且永远晚于写调用返回），不再有「同步链路」特判。
  *
- *             [剧本状态机] STOPPED（停机待命 2s）→ RAMP_UP（0→50Hz 斜坡）
- *             → RUN（恒速 + 遥测摆动 6s）→ RAMP_DOWN（减速回 0）→ 循环；
+ *             [剧本状态机] STOPPED（停机待命 0.8s）→ RAMP_UP（0→50Hz 斜坡 5s）
+ *             → RUN（恒速 + 遥测摆动 6s）→ RAMP_DOWN（减速回 0 4s）→ 循环；
  *             每第 3 圈在恒速段注入故障 OCF(9) 3s 后自动复位（演示故障
  *             横幅与复位交互）。
  *
@@ -23,44 +34,39 @@
 
 #if XVFD_ON
 
-#include "XIoChannelGroup.h"
+#include "XIoDataGroup.h"
 #include "XIoLink.h"
-#include "XIoAnalogPoint.h"
+#include "XIoTypes.h"
+#include "XMemoryLink.h"
 #include "XVfdAtv61.h"
 #include "XObject.h"
 #include "XMemory.h"
+#include "XSystem.h"
 #include "XDateTime.h"
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
 
-/* ==================== 类定义：XIoLink 子类 ==================== */
-
-typedef struct HsfVfdDemoSim HsfVfdDemoSim;
+/* ==================== 模拟源完整类型 ==================== */
 
 /**
- * @brief 假从站链路（XIoLink 子类）：进程内遥测生成器。
+ * @brief 变频器模拟源：通道组 + 内存链路 + ATV61 设备 + 剧本状态机。
  */
-typedef struct HsfVfdSimLink {
-    XIoLink m_base;                     /**< 基类子对象（第一成员）。 */
-    HsfVfdDemoSim* m_sim;               /**< 回属模拟源（tick 生成遥测）。 */
-    uint32_t m_boundMask[(XVfdRole_Count + 31) / 32]; /**< role 绑定位图。 */
-} HsfVfdSimLink;
-
-/* 模拟源完整类型（链路前置声明后才可内嵌）。 */
 struct HsfVfdDemoSim {
-    XIoChannelGroup* m_group;           /**< 通道组（点托管）。 */
-    HsfVfdSimLink* m_link;              /**< 假从站链路（组挂接）。 */
+    XIoDataGroup* m_group;           /**< 通道组（块/点托管；解码与质量在组）。 */
+    XMemoryLink* m_link;                /**< 进程内内存链路（演示用假从站）。 */
     XVfdAtv61* m_drive;                 /**< ATV61 设备（继承 XVfdDevice）。 */
     /* ---- 通知桥 ---- */
     HsfVfdNotifyFn m_cb;                /**< 页面回调（单页注册即覆盖）。 */
     void* m_page;                       /**< 页面令牌。 */
+    /* ---- 写回放 ---- */
+    int m_writeCursor;                  /**< 已消费的写记录绝对序号（链路侧累计计数）。 */
     /* ---- 仿真剧本 ---- */
     int m_phase;                        /**< 剧本阶段（Phase 枚举）。 */
     int64_t m_phaseMs;                  /**< 当前阶段已推进毫秒。 */
     int m_cycle;                        /**< 已完成圈数。 */
     int m_faultMs;                      /**< 故障剩余毫秒（0=无故障）。 */
-    /* ---- 遥测槽（原生口径，ATV61 定点） ---- */
+    /* ---- 遥测槽（原生口径，ATV61 定点；每拍按声明表 push 成块） ---- */
     uint16_t m_eta;                     /**< 3201 状态字。 */
     uint16_t m_eti;                     /**< 3206 辅助状态字。 */
     uint16_t m_lft;                     /**< 7121 故障码。 */
@@ -74,9 +80,9 @@ struct HsfVfdDemoSim {
     uint16_t m_vbus;                    /**< 3243 母线电压 0.1V。 */
     uint16_t m_rfrd;                    /**< 8604 输出转速 rpm。 */
     uint16_t m_thr;                     /**< 9630 电机热状态 %。 */
-    /* ---- 给定（WriteRole 回写） ---- */
+    /* ---- 给定寄存器（从内存链路的写记录回放） ---- */
     uint16_t m_cmd;                     /**< 8501 命令字。 */
-    uint16_t m_lfr1;                    /**< 8521 频率给定 0.1Hz（有符号语义）。 */
+    uint16_t m_lfr1;                    /**< 8521 频率给定 0.1Hz。 */
     uint16_t m_lfrd;                    /**< 8602 转速给定 rpm。 */
     uint16_t m_acc;                     /**< 9001 加速时间 0.01s。 */
     uint16_t m_dec;                     /**< 9002 减速时间 0.01s。 */
@@ -95,110 +101,7 @@ enum { Phase_RampUp = 0, Phase_Run = 1, Phase_RampDown = 2, Phase_Stopped = 3, P
 #define SIM_FAULT_MS     3000    /**< 故障持续时间。 */
 #define SIM_TARGET_HZ10  500     /**< 目标频率 50.0Hz（0.1Hz 定点）。 */
 
-/* ==================== vtable 覆写 ==================== */
-
-static bool VSimLink_bindRole(XIoLink* link, uint16_t role, uint32_t nativeAddr, uint32_t aux)
-{
-    HsfVfdSimLink* self = (HsfVfdSimLink*)link;
-    (void)nativeAddr; (void)aux;    /* 假从站无真实地址，role 即槽号。 */
-    if (!self || role >= XVfdRole_Count) return false;
-    self->m_boundMask[role >> 5] |= (1u << (role & 31));
-    return true;
-}
-
-static bool VSimLink_readRole(XIoLink* link, uint16_t role, int32_t* outRaw)
-{
-    (void)link; (void)role;
-    /* 本链路数据全走 feedRole 推送，不支持拉取（返回 false = 无缓存值）。 */
-    if (outRaw) *outRaw = 0;
-    return false;
-}
-
-/** @brief 写意图落定：按 role 回写仿真给定槽（同步完成）。 */
-static bool VSimLink_writeRole(XIoLink* link, uint16_t role, int32_t raw)
-{
-    HsfVfdSimLink* self = (HsfVfdSimLink*)link;
-    HsfVfdDemoSim* sim;
-    if (!self || !self->m_sim || !self->m_sim->m_group) return false;
-    sim = self->m_sim;
-    switch (role) {
-    case XVfdRole_CommandWord:
-        sim->m_cmd = (uint16_t)raw;
-        sim->m_reverse = ((raw >> 11) & 1) != 0;
-        break;
-    case XVfdRole_FreqSet:   sim->m_lfr1 = (uint16_t)(int16_t)raw; break;
-    case XVfdRole_SpeedSet:  sim->m_lfrd = (uint16_t)raw; break;
-    case XVfdRole_AccelTime: sim->m_acc = (uint16_t)raw; break;
-    case XVfdRole_DecelTime: sim->m_dec = (uint16_t)raw; break;
-    default: return false;          /* 未仿真给定写：拒绝（组层报失败沿）。 */
-    }
-    /* 同步链路：返回前完成写落定（不 arm 设备层监督定时器）。 */
-    XIoChannelGroup_completeWrite(sim->m_group, role, true);
-    return true;
-}
-
-static bool VSimLink_isAsync(const XIoLink* link)
-{
-    (void)link;
-    return false;                   /* 同步链路：写意图返回前已落定。 */
-}
-
-static bool VSimLink_start(XIoLink* link)
-{
-    (void)link;                     /* 假从站无资源需启停。 */
-    return true;
-}
-
-static void VSimLink_stop(XIoLink* link)
-{
-    (void)link;
-}
-
-/* 假从站链路类（XIoLink 直派生；重载全部链路槽）。 */
-XCLASS_DEFINE_BEGING(HsfVfdSimLink)
-XCLASS_DEFINE_EXTEND_END(HsfVfdSimLink, XIoLink)
-
-XVtable* HsfVfdSimLink_class_init(void)
-{
-    XVTABLE_INIT_DEFAULT(HsfVfdSimLink)
-    XVTABLE_INHERIT_XCLASS(XIoLink);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_BindRole, VSimLink_bindRole);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_ReadRole, VSimLink_readRole);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_WriteRole, VSimLink_writeRole);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_IsAsync, VSimLink_isAsync);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_Start, VSimLink_start);
-    XVTABLE_OVERLOAD_DEFAULT(EXIoLink_Stop, VSimLink_stop);
-    XCLASS_SHOW_SIZE_DEFAULT(HsfVfdSimLink);
-    return XVTABLE_DEFAULT;
-}
-
 /* ==================== 遥测生成（ATV61 品牌语义） ==================== */
-
-/** @brief CiA402 命令字状态机（语义对齐 Test/xvfd_slave_emu.h 同款）。 */
-static void simApplyCmd(HsfVfdDemoSim* sim, uint16_t cmd)
-{
-    int bit7 = (cmd >> 7) & 1;
-    int bit3 = (cmd >> 3) & 1;
-    int bit1 = (cmd >> 1) & 1;
-    int bit0 = cmd & 1;
-    sim->m_reverse = ((cmd >> 11) & 1) != 0;
-    if (sim->m_lft && !bit7) return;            /* 故障中命令被抑制。 */
-    if (bit7) {                                 /* Fault reset 上升沿。 */
-        sim->m_lft = 0;
-        sim->m_phase = Phase_Stopped;           /* 复位后回停机待命。 */
-        sim->m_phaseMs = 0;
-        return;
-    }
-    if (!bit1 && !bit0) {                       /* Disable voltage → 状态 2。 */
-        sim->m_phase = Phase_Stopped;
-        sim->m_phaseMs = 0;
-    } else if (!bit3) {                         /* Shutdown/Switch on/Disable op。 */
-        /* 就绪态：回到待命但不停机剧情（由剧本主导运行）。 */
-        sim->m_phase = Phase_Stopped;
-        sim->m_phaseMs = 0;
-    }
-    /* Enable operation（bit3=1）：剧本已处于运行相位，自然衔接。 */
-}
 
 /** @brief 依当前剧本相位推进全部遥测槽（原生口径）。 */
 static void simGenerateTelemetry(HsfVfdDemoSim* sim, int64_t nowMs)
@@ -318,24 +221,136 @@ static void simGenerateTelemetry(HsfVfdDemoSim* sim, int64_t nowMs)
     }
 }
 
-/** @brief 全部遥测槽 feedRole 推进通道组（值未变时组层静默）。 */
-static void simFeedAll(HsfVfdDemoSim* sim)
+/* ==================== 上报（按声明表摆字节，push 进内存链路） ==================== */
+
+/**
+ * @brief 取某语义槽的遥测原生码（ATV61 定点口径）。
+ * @param sim 模拟源。
+ * @param role 语义槽号。
+ * @param outRaw 输出 16 位原生码。
+ * @return 本仿真建了该槽返回 true；未建模返回 false（对应字节保持 0）。
+ */
+static bool simRoleRaw(HsfVfdDemoSim* sim, uint16_t role, uint16_t* outRaw)
 {
-    XIoChannelGroup* g = sim->m_group;
-    if (!g) return;
-    XIoChannelGroup_feedRole(g, XVfdRole_StatusWord,     (int32_t)sim->m_eta);
-    XIoChannelGroup_feedRole(g, XVfdRole_AuxStateWord,   (int32_t)sim->m_eti);
-    XIoChannelGroup_feedRole(g, XVfdRole_FaultCode,      (int32_t)sim->m_lft);
-    XIoChannelGroup_feedRole(g, XVfdRole_OutputFreq,     (int32_t)sim->m_rfr);
-    XIoChannelGroup_feedRole(g, XVfdRole_SetFreq,        (int32_t)sim->m_frh);
-    XIoChannelGroup_feedRole(g, XVfdRole_OutputCurrent,  (int32_t)sim->m_lcr);
-    XIoChannelGroup_feedRole(g, XVfdRole_OutputVoltage,  (int32_t)sim->m_uop);
-    XIoChannelGroup_feedRole(g, XVfdRole_MainsVoltage,   (int32_t)sim->m_uln);
-    XIoChannelGroup_feedRole(g, XVfdRole_BusVoltage,     (int32_t)sim->m_vbus);
-    XIoChannelGroup_feedRole(g, XVfdRole_Torque,         (int32_t)sim->m_otr);
-    XIoChannelGroup_feedRole(g, XVfdRole_SpeedRpm,       (int32_t)sim->m_rfrd);
-    XIoChannelGroup_feedRole(g, XVfdRole_DriveThermal,   (int32_t)sim->m_thd);
-    XIoChannelGroup_feedRole(g, XVfdRole_MotorThermal,   (int32_t)sim->m_thr);
+    switch (role) {
+    case XVfdRole_StatusWord:    *outRaw = sim->m_eta;  return true;
+    case XVfdRole_AuxStateWord:  *outRaw = sim->m_eti;  return true;
+    case XVfdRole_FaultCode:     *outRaw = sim->m_lft;  return true;
+    case XVfdRole_OutputFreq:    *outRaw = sim->m_rfr;  return true;
+    case XVfdRole_SetFreq:       *outRaw = sim->m_frh;  return true;
+    case XVfdRole_OutputCurrent: *outRaw = sim->m_lcr;  return true;
+    case XVfdRole_OutputVoltage: *outRaw = sim->m_uop;  return true;
+    case XVfdRole_MainsVoltage:  *outRaw = sim->m_uln;  return true;
+    case XVfdRole_BusVoltage:    *outRaw = sim->m_vbus; return true;
+    case XVfdRole_Torque:        *outRaw = sim->m_otr;  return true;
+    case XVfdRole_SpeedRpm:      *outRaw = sim->m_rfrd; return true;
+    case XVfdRole_DriveThermal:  *outRaw = sim->m_thd;  return true;
+    case XVfdRole_MotorThermal:  *outRaw = sim->m_thr;  return true;
+    default: return false;
+    }
+}
+
+/**
+ * @brief 每拍上报：把遥测槽按 ATV61 声明表的块/偏移摆成大端 16 位后逐块 push。
+ * @details 块 id、字节偏移、块字节数全部从 XVfdAtv61_ioTable() 读——不在演示
+ *          里手抄地址（声明表是唯一事实源）。只写块（周期 0，命令/给定区）
+ *          从站不上报，跳过。内存链路无后台节拍：push 就是设备的「一帧」。
+ */
+static void simPushAll(HsfVfdDemoSim* sim)
+{
+    const XIoTable* table = XVfdAtv61_ioTable();
+    uint8_t buf[XMEMORYLINK_MAX_BLOCK_BYTES];
+    int bi;
+
+    if (!sim || !sim->m_link) return;
+    for (bi = 0; bi < table->m_blockCount; ++bi) {
+        const XIoBlockSpec* bs = &table->m_blocks[bi];
+        int pi;
+        if (bs->m_periodMs == 0u) continue;     /* 只写块：从站不上报。 */
+        memset(buf, 0, sizeof(buf));            /* 未建模槽的字节保持 0。 */
+        for (pi = 0; pi < table->m_pointCount; ++pi) {
+            const XIoPointSpec* ps = &table->m_points[pi];
+            uint16_t raw;
+            if (ps->m_blockId != bs->m_id) continue;
+            if (ps->m_access != XIoAccess_Read) continue;
+            /* 本仿真只建 16 位寄存器（ATV61 表全部点即此口径）。 */
+            if (ps->m_desc.m_format != (uint8_t)XIoFormat_U16) continue;
+            if (!simRoleRaw(sim, ps->m_role, &raw)) continue;
+            buf[ps->m_offset] = (uint8_t)(raw >> 8);            /* 大端：高字节在前 */
+            buf[ps->m_offset + 1] = (uint8_t)(raw & 0xFFu);
+        }
+        (void)XMemoryLink_pushBlock(sim->m_link, bs->m_id, buf, bs->m_byteLen);
+    }
+}
+
+/* ==================== 收写（从内存链路写记录回放给定） ==================== */
+
+/**
+ * @brief 按写单元头找声明表里对应的可写点声明。
+ * @param table 声明表。
+ * @param head 写单元头（块 id + 位偏移）。
+ * @return 点声明；没有可写点落在此位偏移返回 NULL。
+ */
+static const XIoPointSpec* simWritePointAt(const XIoTable* table, const XIoWriteData* head)
+{
+    int i;
+    for (i = 0; i < table->m_pointCount; ++i) {
+        const XIoPointSpec* ps = &table->m_points[i];
+        if (ps->m_blockId != head->m_blockId) continue;
+        if (ps->m_access != XIoAccess_Write && ps->m_access != XIoAccess_ReadWrite) continue;
+        if ((uint32_t)ps->m_offset * 8u != head->m_bitOffset) continue;
+        return ps;
+    }
+    return NULL;
+}
+
+/**
+ * @brief 回放链路收到的写：更新虚拟从站的给定寄存器（命令字带方向位）。
+ * @details 写记录按绝对序号保存（环形覆盖，只留最近 XMEMORYLINK_WRITE_RECORDS
+ *          条）：演示用游标 m_writeCursor 记「消费到哪」，落后出窗口只能跳到
+ *          窗口头（更旧的记录已被覆盖取不到）。写回放与旧 WriteRole 槽同语义：
+ *          命令字只记账（值 + bit11 方向位），剧本相位不受远程命令驱动——
+ *          演示页的曲线由剧本主导，与历史行为一致。
+ */
+static void simConsumeWrites(HsfVfdDemoSim* sim)
+{
+    const XIoTable* table = XVfdAtv61_ioTable();
+    int total;
+
+    if (!sim || !sim->m_link) return;
+    total = XMemoryLink_writeCount(sim->m_link);
+    if (sim->m_writeCursor + XMEMORYLINK_WRITE_RECORDS < total)
+        sim->m_writeCursor = total - XMEMORYLINK_WRITE_RECORDS;
+    while (sim->m_writeCursor < total) {
+        XIoWriteData head;
+        uint8_t buf[8];
+        const XIoPointSpec* ps;
+        uint32_t byteOff;
+        uint16_t raw;
+        if (!XMemoryLink_writeAt(sim->m_link, sim->m_writeCursor, &head,
+                                 buf, (uint32_t)sizeof(buf))) {
+            ++sim->m_writeCursor;       /* 记录已被覆盖取不到：跳过并推进游标。 */
+            continue;
+        }
+        ++sim->m_writeCursor;
+        ps = simWritePointAt(table, &head);
+        if (!ps) continue;
+        if ((head.m_bitOffset % 8u) != 0u) continue;
+        byteOff = head.m_bitOffset / 8u;
+        if (byteOff + 2u > (uint32_t)sizeof(buf) || byteOff + 2u > head.m_len) continue;
+        raw = (uint16_t)(((uint16_t)buf[byteOff] << 8) | (uint16_t)buf[byteOff + 1u]);
+        switch (ps->m_role) {
+        case XVfdRole_CommandWord:
+            sim->m_cmd = raw;
+            sim->m_reverse = ((raw >> 11) & 1) != 0;
+            break;
+        case XVfdRole_FreqSet:   sim->m_lfr1 = raw; break;
+        case XVfdRole_SpeedSet:  sim->m_lfrd = raw; break;
+        case XVfdRole_AccelTime: sim->m_acc = raw; break;
+        case XVfdRole_DecelTime: sim->m_dec = raw; break;
+        default: break;                 /* 读点没有写路径。 */
+        }
+    }
 }
 
 /* ==================== 设备信号桥 ==================== */
@@ -387,9 +402,12 @@ void hsfVfdSimTick(HsfVfdDemoSim* sim)
 {
     if (!sim) sim = g_simInstance;      /* NULL=推进模块单例。 */
     if (!sim) return;
+    simConsumeWrites(sim);              /* 虚拟从站收写：回放给定寄存器。 */
     simGenerateTelemetry(sim, XDateTime_currentMSecsSinceEpoch());
-    simFeedAll(sim);
-}bool hsfVfdSimSubscribe(HsfVfdDemoSim* sim, HsfVfdNotifyFn cb, void* page)
+    simPushAll(sim);                    /* 按声明表逐块上报（设备层照常解码）。 */
+}
+
+bool hsfVfdSimSubscribe(HsfVfdDemoSim* sim, HsfVfdNotifyFn cb, void* page)
 {
     if (!sim || !cb) return false;
     g_simNotifyCb = cb;
@@ -413,9 +431,6 @@ void hsfVfdSimUnsubscribe(HsfVfdDemoSim* sim, void* page)
 HsfVfdDemoSim* hsfVfdSimCreate(void)
 {
     HsfVfdDemoSim* sim;
-    const XVfdPointSpec* specs;
-    int specCount = 0;
-    int i;
 
     sim = (HsfVfdDemoSim*)XMemory_malloc(sizeof(HsfVfdDemoSim),
                                          XCLASS_DEFAULT_MEMORY_TYPE);
@@ -433,64 +448,36 @@ HsfVfdDemoSim* hsfVfdSimCreate(void)
     sim->m_thd = 45;
     sim->m_thr = 40;
 
-    /* ---- 通道组 + 假从站链路 ---- */
-    sim->m_group = XIoChannelGroup_create();
-    sim->m_link = (HsfVfdSimLink*)XMemory_malloc(sizeof(HsfVfdSimLink),
-                                                 XCLASS_DEFAULT_MEMORY_TYPE);
+    /* ---- 通道组 + 进程内内存链路（演示与测试共用的假从站） ---- */
+    sim->m_group = XIoDataGroup_create();
+    sim->m_link = XMemoryLink_create();
     if (!sim->m_group || !sim->m_link) goto fail;
-    XMemset(sim->m_link, 0, sizeof(HsfVfdSimLink));
-    XIoLink_init(&sim->m_link->m_base);
-    XClassGetVtable(sim->m_link) = HsfVfdSimLink_class_init();
-    sim->m_link->m_sim = sim;
-    if (!XIoChannelGroup_setLink(sim->m_group, &sim->m_link->m_base)) goto fail;
-    if (!XIoLink_start_base(&sim->m_link->m_base)) goto fail;
 
-    /* ---- ATV61 设备装配（点规格逐条建点绑定；标度不在通道层） ---- */
+    /* ---- ATV61 设备装配：mount = 表校验 + 块/点登记 + 语义槽绑定 + 订阅 ---- */
     sim->m_drive = XVfdAtv61_create();
     if (!sim->m_drive) goto fail;
-    if (!XVfdDevice_attach((XVfdDevice*)sim->m_drive, sim->m_group)) goto fail;
-    specs = XVfdAtv61_pointSpecs(&specCount);
-    for (i = 0; i < specCount; ++i) {
-        /* [2026-11-03 数字/模拟拆分] AI/AO 用 XIoAnalogPoint 子类（承载
-         * 标度四件套；本工程语义点标度恒 1/1，但类型要求模拟量走子类）。 */
-        XIoPoint* pt = (specs[i].m_type == (uint8_t)XIoPoint_AnalogInput ||
-                        specs[i].m_type == (uint8_t)XIoPoint_AnalogOutput)
-                           ? (XIoPoint*)XIoAnalogPoint_create_ex(XCLASS_DEFAULT_MEMORY_TYPE)
-                           : XIoPoint_create_ex(XCLASS_DEFAULT_MEMORY_TYPE);
-        if (!pt) goto fail;
-        XIoPoint_setRole(pt, specs[i].m_role);
-        XIoPoint_setType(pt, (XIoPointType)specs[i].m_type);
-        XIoPoint_setTag(pt, specs[i].m_tag);
-        XIoPoint_setSigned(pt, specs[i].m_signed != 0);
-        if (specs[i].m_type == (uint8_t)XIoPoint_AnalogInput ||
-            specs[i].m_type == (uint8_t)XIoPoint_AnalogOutput) {
-            XIoAnalogPoint_setScale((XIoAnalogPoint*)pt, 1, 1, 0, 0);
-            if (specs[i].m_type == (uint8_t)XIoPoint_AnalogInput)
-                XIoPoint_setUseHolding(pt, true);   /* ATV61 全 HR 区。 */
-        }
-        if (!XIoChannelGroup_addPoint(sim->m_group, pt, true)) {
-            XClassDelete((XClass*)pt);
-            goto fail;
-        }
-        if (!XVfdDevice_bindPoint((XVfdDevice*)sim->m_drive, &specs[i], pt)) {
-            (void)XIoChannelGroup_removeRole(sim->m_group, specs[i].m_role);
-            goto fail;
-        }
-        (void)XIoLink_bindRole_base(&sim->m_link->m_base, specs[i].m_role, 0, 0);
-    }
+    if (!XVfdDevice_mount((XVfdDevice*)sim->m_drive, sim->m_group,
+                          (XIoLink*)sim->m_link, XVfdAtv61_ioTable())) goto fail;
+    /* 写回读拷贝：模拟真设备把给定写进寄存器（显式读能读回）。 */
+    XMemoryLink_setWriteEcho(sim->m_link, true);
     XVfdDevice_setStatusInterval((XVfdDevice*)sim->m_drive, 100);
     XObject_connect_2((XObject*)sim->m_drive,
                       XSignal(XVfdDevice_statusUpdated_signal),
                       simOnStatusUpdated);
+    /* 内存链路没有后台节拍：start 只起链路服务与质量巡检，
+     * 数据由页面定时器 hsfVfdSimTick 每拍 push 上报。 */
+    if (!XIoDataGroup_start(sim->m_group)) goto fail;
     return sim;
 
 fail:
+    /* 析构顺序：设备先解挂（退订组信号），再删组（组析构只注销链路 sink、
+     * 不删链路），最后删链路——链路生命周期须覆盖借用它的组。 */
     if (sim->m_drive) {
         XVfdDevice_detach((XVfdDevice*)sim->m_drive);
         XClassDelete((XClass*)sim->m_drive);
     }
-    if (sim->m_link) XMemory_free(sim->m_link, XCLASS_DEFAULT_MEMORY_TYPE);
     if (sim->m_group) XClassDelete((XClass*)sim->m_group);
+    if (sim->m_link) XClassDelete((XClass*)sim->m_link);
     XMemory_free(sim, XCLASS_DEFAULT_MEMORY_TYPE);
     return NULL;
 }

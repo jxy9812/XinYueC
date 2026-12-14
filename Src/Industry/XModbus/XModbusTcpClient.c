@@ -857,7 +857,7 @@ static void XModbusTcpClient_onReadyRead(XObject* receiver, XVarList* args)
     if (!io) return;
     
     XIODevice_readAll_2(io, client->m_receiveBuffer, true);
-    
+
     //XByteArray_clear_base(client->m_receiveBuffer);
     //XPrintf("收到数据:%d\n",XContainerSize(client->m_receiveBuffer));
     processReceivedFrame(client);

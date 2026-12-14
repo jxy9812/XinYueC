@@ -370,7 +370,7 @@ static XBsonDocument* xvfdCodecJsonToDoc(const uint8_t* data, size_t size)
     XBsonDocument* doc = NULL;
     bytes = XByteArray_create();
     if (!bytes) return NULL;
-    if (!XByteArray_push_back_2(bytes, data, size)) {
+    if (!XByteArray_push_back_2((XVector*)bytes, data, size)) { /* 显式基类转换：隐式报 C4133 */
         XClassDelete((XClass*)bytes);
         return NULL;
     }
@@ -572,7 +572,7 @@ bool XVfdCodec_applyControl(XVfdDevice* dev, const XVfdControlRequest* req)
     case XVfdOperation_Jog:         return XVfdDevice_jog(dev, req->m_reverse);
     case XVfdOperation_ResetFault:  return XVfdDevice_resetFault(dev);
     case XVfdOperation_SetFrequency: return XVfdDevice_setFrequency(dev, req->m_valueHz);
-    case XVfdOperation_SetSpeed:    return XVfdDevice_setSpeedRpm(dev, req->m_valueRpm);
+    case XVfdOperation_SetSpeed:    return XVfdDevice_setSpeedRpm(dev, (int)req->m_valueRpm); /* 显式取整：接口收整数 rpm */
     case XVfdOperation_SetPidTarget: return XVfdDevice_setPidTarget(dev, req->m_value);
     case XVfdOperation_SelectPresetSpeed: return XVfdDevice_selectPresetSpeed(dev, req->m_index);
     default:

@@ -1,42 +1,46 @@
 /**
  * @file       HsfServerIoTurbidity.h
- * @brief      服务端浊度仪站：从站约束 + 映射段 + 通道组 + XTurbidityMeter 设备。
+ * @brief      服务端浊度仪站：站链路 + 站通道组 + 声明表装配 + XTurbidityMeter。
  * @details    在线浊度仪（上仪 WZT-701A 一类）挂在**路 B** 的 485 总线上，
  *             与电磁流量计同一条线、不同站号（现场：流量计 5、浊度仪 1/3）。
  *             做成独立模块而不是塞进 HsfServerIo，因为它的装配知识与其它站
- *             不同：
+ *             不同。
  *
  *             [协议口径来自真机手册 + 2026-11-09 板端实测]
  *               - FC03（**读保持寄存器**）读 0x0000 起每台各自的寄存器数
  *                 （站 1 WZT-701A=×2 仅浊度；第二台 ZHEYI-5100ZDY=×4 浊度+温度
  *                 同刻，实测文档 §5.2/§5.4）；
- *               - 浊度 32 位量按**逐台配置的字序**拼装：站 1=CDAB（低字在前，
+ *               - 浊度 32 位量的字序**逐台不同**：站 1=CDAB（低字在前，
  *                 手册 4.3.10.2）、第二台=DCBA（整字节反序=小端 float32，
- *                 实测文档 §5.3——旧口径按 CDAB 解该表会得出 1.1e-5 的假数
- *                 且不报错）。字序/寄存器数都是 mount 参数（来自
- *                 HSF_TURBIDITYx_WORD_ORDER / HSF_TURBIDITYx_REG_COUNT）；
+ *                 实测文档 §5.3——按 CDAB 解该表会得出 1.1e-5 的假数且不
+ *                 报错）。第 4 代起字序不再是设备层的运行期解码代码，而是
+ *                 **声明表里的一条数据描述**：设备类导出两张实测口径表
+ *                 （XTurbidityMeter_ioTableStation1 / ioTableStation3），
+ *                 本站按台选表装配（换口径=换表，站与设备零改动）。
  *               - 值即 NTU（两位小数），不再除 100。
  *             见 WZT-701A 说明书 4.3.10.2 的可复现帧：
  *                 发送 01 03 00 00 00 02 C4 0B
  *                 回复 01 03 04 D7 0A 41 1F 92 1D  →  9.99 NTU
  *             [与流量计的差别] 流量计是 FC04 + 高字在前（ABCD）+ float/long
  *             混合；浊度仪是 FC03 + 逐台字序 + 纯 float32。**两者不能
- *             共用同一套点装配参数**，故各成一个模块。
+ *             共用同一张声明表**，故各成一个模块。
  *
- *             [32 位量的拼装归属] 拼装与换算由 **XTurbidityMeter 设备层**完成
- *             （字序/格式/除数都是它的配置项）。本站只负责：
- *                 role 0/1 ↔ 虚拟地址 vbase+0 / vbase+1
- *             两个点**必须恒等标度**（1/1/0、无符号），否则标度运算会破坏
- *             IEEE754 位模式——这是本站装配的硬约束。
+ *             [2026-12-06 XIoData 第 4 代] 装配与变频器站同款（一台从站
+ *             一个链路）：
+ *               XModbusLink_create(Hub, 设备号, 站号) + XIoDataGroup
+ *               + 设备导出表经 XIoAssembly_mount 一次装完。映射段、虚拟
+ *               地址、轮询节拍由链路自动完成——本站不再手工往映射表加段、
+ *               不再订阅 Hub 值变化、不再自带采样定时器与陈旧判定。
+ *               两台浊度仪是两台独立设备：各自的站对象各建各的组与链路，
+ *               逐台开关/逐台周期走 HsfServerIoTurbidity_applyCollect
+ *               （XIoDataGroup_setSchedule；旧的天文数字停采 hack
+ *               删除）。
  *
- *             [为什么一次喂两个字] 32 位量由相邻两字拼成。若只喂"变化的那个"，
- *             高字到达时低字仍是上一帧值，会解出错误的中间态。故任何一次
- *             Hub 区间信号都触发**整段重喂**（与流量计站同款）。
- *
- *             [质量口径] 与流量计站同款：不用设备层的陈旧计时（水样浊度
- *             长期稳定，feedRole「值未变则静默」，设备的最近一拍会停在很久
- *             以前而被误判陈旧），而取 Hub 块级新鲜度
- *             （XModbusHub_pointValid）——这才是"这一拍确实从链路读回来了"。
+ *             [质量口径] 只问 XIoDataGroup_quality/isGood：门限 =
+ *             max(块声明基线, 实际刷新周期 × 3)，组统一判。2026-11-11
+ *             「轮转 + 发帧前静默期」的抬升口径由编排层按装配事实算好后
+ *             经 HsfServerIoTurbidity_setStaleMs 下发（基线只能抬长、
+ *             抬不短）；站层与设备层都不再自设陈旧定时器。
  *
  *             [只读设备] 本站无控制面：仪表的标定/偏移量/清洗触发/报警限值
  *             都在仪表面板上做（手册 4.3.3 / 4.3.5 / 4.3.8），对外通讯只
@@ -59,9 +63,10 @@ extern "C" {
 #include "XObject.h"
 
 struct HsfServerBus;
-struct XIoChannelGroup;
+struct XIoDataGroup;
 struct XTurbidityMeter;
 struct XModbusMapping;
+struct XModbusLink;
 
 /* ==================== 虚函数表定义（继承 XObject，不新增虚槽） ==================== */
 XCLASS_DEFINE_BEGING(HsfServerIoTurbidity)
@@ -71,31 +76,22 @@ XCLASS_DEFINE_EXTEND_END(HsfServerIoTurbidity, XObject)
  * @brief 一台浊度仪站（本模块拥有其内部资源）。
  * @details 成员禁止直接访问，一律经 API 操作。总线为借用：调用方保证
  *          其生命周期覆盖本站，并在总线销毁前先 unmount/析构本站。
+ *          m_group / m_link 两个成员名保留：测试会直接访问。
  */
 typedef struct HsfServerIoTurbidity {
-    XObject m_class;                    /**< 第一成员：基类 XObject（信号接收者身份）。 */
+    XObject m_class;                    /**< 第一成员：基类 XObject。 */
     struct HsfServerBus* m_bus;         /**< 所属总线（借用；NULL=未挂）。 */
-    struct XIoChannelGroup* m_group;    /**< 本站通道组（自有；点随组 autoDelete）。 */
+    struct XIoDataGroup* m_group;    /**< 站通道组（自有）。 */
+    struct XModbusLink* m_link;         /**< 站链路（自有；一台从站一个链路）。 */
     struct XTurbidityMeter* m_dev;      /**< 浊度仪设备抽象（自有）。 */
-    struct XModbusMapping* m_map;       /**< 装配中的映射表（借用，提交给总线后作废）。 */
-    XConnection* m_conn;                /**< Hub valueChanged 订阅（唯一一条）。 */
-    XTimerId m_sampleTimer;             /**< 采样定时器（周期拍；静止量刷新用）。 */
+    XConnection* m_conn;                /**< 组 blockUpdated 订阅（温度首拍日志用）。 */
     int m_unitId;                       /**< 从站号（仪表"机号"）。 */
     int m_index;                        /**< 台号（0/1；名字与显示顺序用）。 */
-    uint16_t m_vbase;                   /**< 本站寄存器在总线虚拟空间的起点。 */
-    /** @brief 陈旧阈值（毫秒；装配/应用时按**当前采集周期**算出的有效值）。
-     *  @details [为什么必须记住装配值 2026-11-10 现场实锅] 质量判定原先直接用
-     *           编译期宏（5000）。采集周期一旦被用户调大，就会出现「阈值 < 周期
-     *           ⇒ 两拍之间必判陈旧 ⇒ 界面 "--"/"数据过期"，下一拍又恢复」的
-     *           **来回抖动**（温湿度站 10000ms 周期上必然发生）。
-     *           口径（HsfServerIo.c 装配/应用时算好传入）：
-     *           有效阈值 = max(宏基线,
-     *                          采集周期 × 3,
-     *                          (总线轮转周期 + 本站发帧前静默期) × 2)。
-     *           第三项 [2026-11-11 浊度偶发过期根修]：站 1 有发帧前静默闸，
-     *           被闸挡住时的真实刷新节拍是**逃逸节拍**（静默闸连续挡
-     *           XMODBUS_HUB_QUIET_ESCAPE_MS 放行一帧），轮转/周期口径盖不住
-     *           逃逸+静默的合成窗口 ⇒ 阈值再抬一档。 */
+    /** @brief 生效的陈旧基线（毫秒；记录口径用）。
+     *  @details 判定本体在通道组（门限 = max(本基线, 实际刷新周期 × 3)，
+     *           基线只能抬长抬不短）。0 = 不判陈旧（收到过即恒有效的覆盖
+     *           语义）。站 1 的「轮转 + 发帧前静默期」抬升项由编排层按
+     *           装配事实算好后经 setStaleMs 写入（2026-11-11 口径）。 */
     uint32_t m_staleMs;
     int m_regCount;                     /**< 本站一条帧的寄存器数（2=仅浊度；4=浊度+温度）。 */
     bool m_tempLogged;                  /**< 温度首拍是否已记日志（一次性事件，防刷屏）。 */
@@ -125,34 +121,34 @@ HsfServerIoTurbidity* HsfServerIoTurbidity_create(void);
 /* ==================== 装配 ==================== */
 
 /**
- * @brief 装配一台浊度仪站并启动采样。
+ * @brief 装配一台浊度仪站（链路 + 声明表 + 设备 + 启动采集）。
  * @param st 目标站；不能为 NULL。
  * @param bus 所属总线；借用，不能为 NULL。
- * @param map 映射表（装配期提交给总线）；借用，不能为 NULL。
+ * @param map 映射表（**兼容签名保留**——第 4 代映射段由链路在登记块时
+ *            自动登记，本站不再往映射表手工加段，传 NULL 也不构成装配
+ *            失败）。
  * @param unitId 从站号（仪表"机号设置"里那个值）。
  * @param index 台号（0/1；用于显示名与诊断）。
- * @param vbase 本站寄存器在本路虚拟空间的起点（两台不能重叠，逐台按
- *              各自 HSF_TURBIDITYx_REG_COUNT 顺排）。
- * @param staleMs 陈旧判定阈值（毫秒）。
- * @param regCount 本站一条帧读的寄存器数（浊度台=2 仅浊度；第二台=4 浊度+温度
- *                 同刻，HSF_TURBIDITYx_REG_COUNT）。
+ * @param vbase 兼容签名保留（旧虚拟地址口径；链路自动分配后的实际登记
+ *              区间在装配日志里经 XModbusLink_queryBlock 打出）。
+ * @param staleMs 陈旧判定基线（毫秒；0=不判陈旧；>0 经设备转发为所在块
+ *                的组级基线）。
+ * @param regCount 本站一条帧读的寄存器数（2=仅浊度 → 站 1 表；4=浊度+温度
+ *                 同刻 → 站 3 表。字序/寄存器数都在表里）。
  * @param wordOrder 32 位量字序（XTurbidityMeterWordOrder 枚举值：0=CDAB、
- *                   1=ABCD、2=DCBA 整字节反序；逐台配 HSF_TURBIDITYx_WORD_ORDER
- *                   ——2026-11-09 实测两台表字节序不同，站 1=CDAB、第二台=DCBA）。
- * @param txQuietMs 发帧前总线静默期（毫秒；0=不设闸；配
- *                  HSF_TURBIDITYx_TX_QUIET_MS——站 1 在流量计 49 字节长帧后
- *                  需 ≥200ms 恢复期，ttyS4 实测 §8；经 Hub 从站约束
- *                  m_preTxQuietMs 生效）。
+ *                  1=ABCD、2=DCBA；第 4 代起仅作设备层的口径记录与装配
+ *                  校验，解码由所选声明表决定）。
+ * @param txQuietMs 发帧前总线静默期（毫秒；0=不设闸；经链路从站约束
+ *                  m_preTxQuietMs 生效——站 1 在流量计 49 字节长帧后
+ *                  需 ≥200ms 恢复期，ttyS4 实测 §8）。
  * @return 装配成功返回 true。
- *
- * @details [装配顺序] 映射段 → 从站约束 → 通道组 + regCount 个点 → 设备
- *          （先配字序）→ Hub 订阅 → 采样定时器。**订阅必须在
- *          HsfServerBus_start 之前**：Hub 的 valueChanged 是"变化才发"，
- *          静态值在首拍之后不再发——订阅晚于首拍就拿不到初值（流量计站
- *          同一个坑）。
+ * @note 必须在 HsfServerBus_start **之前**调用（链路订阅 Hub 信号须先于
+ *       总线启动建立：Hub 的 valueChanged 是「变化才发」，首拍之后稳定量
+ *       不再发——订阅晚一拍就拿不到初值）。
  * @note 幂等：已装配时返回 false（不重复装配）。
- * @note regCount 合法域 [2,4]；越界按装配失败处理（映射段是按它登记的，
- *       乱值会静默改写从站约束，宁可早失败）。
+ * @note regCount 合法域 {2,4}：两张导出表各对应一种帧形（2 字/4 字），
+ *       3 字帧没有对应表 ⇒ 装配早失败（映射段按表登记，乱值会静默改写
+ *       协议口径，宁可早失败）。
  */
 bool HsfServerIoTurbidity_mount(HsfServerIoTurbidity* st, struct HsfServerBus* bus,
                                 struct XModbusMapping* map, int unitId,
@@ -162,8 +158,34 @@ bool HsfServerIoTurbidity_mount(HsfServerIoTurbidity* st, struct HsfServerBus* b
 /**
  * @brief 拆除并释放全部内部资源（幂等；之后可重新 mount）。
  * @param st 目标站；NULL 安全。
+ * @note **必须在总线释放之前调用**（链路订阅 Hub 信号）。
  */
 void HsfServerIoTurbidity_unmount(HsfServerIoTurbidity* st);
+
+/* ==================== 运行期调度（逐台开关/周期/阈值） ==================== */
+
+/**
+ * @brief 应用本台采集调度（周期采集启停 + 节拍；逐台独立）。
+ * @param st 目标站；不能为 NULL。
+ * @param periodMs 目标采集周期（毫秒）；0 等价于停采。
+ * @param enabled false = 停采（旧实现"把从站最小发送间隔顶成天文数字"
+ *                hack 的替代口径；停用后本台按「未在线」判定，另一台照常）。
+ * @return 应用成功 true；未装配或链路拒绝返回 false。
+ * @note 两台浊度仪是两台独立设备：各站对象各调各的，互不拖累
+ *       （站 1 有静默闸、站 3 没有，周期天然逐台）。
+ */
+bool HsfServerIoTurbidity_applyCollect(HsfServerIoTurbidity* st, uint32_t periodMs,
+                                       bool enabled);
+
+/**
+ * @brief 运行期抬高本台的陈旧基线（毫秒；0=不判陈旧覆盖）。
+ * @param st 目标站；不能为 NULL。
+ * @param staleMs 基线；>0 经设备转发为所在块的组级基线（只能抬长）。
+ * @return 应用成功 true；未装配返回 false。
+ * @note 编排层按装配事实（轮转 + 本台静默期）算出的抬升项经此下发，
+ *       与设备层 XTurbidityMeter_setStaleMs 同口径。
+ */
+bool HsfServerIoTurbidity_setStaleMs(HsfServerIoTurbidity* st, uint32_t staleMs);
 
 /* ==================== 查询 ==================== */
 
@@ -171,18 +193,19 @@ void HsfServerIoTurbidity_unmount(HsfServerIoTurbidity* st);
  * @brief 读当前浊度（NTU）。
  * @param st 目标站；NULL/未装配返回 false。
  * @param outNtu 输出浊度（调用方提供；可为 NULL——此时仅作有效判定）。
- * @return 数据有效返回 true 并写 outNtu；否则 false（outNtu 写 0）。
+ * @return 数据有效返回 true 并写 outNtu；否则 false（outNtu 带出设备层
+ *         最后一次有效值——可能是最后一次成功读数，调用方按返回值判定）。
  */
 bool HsfServerIoTurbidity_ntu(const HsfServerIoTurbidity* st, double* outNtu);
 
 /**
- * @brief 读当前水温（℃；仅带温度的机型，当前=站 2 ZHEYI-5100ZDY）。
+ * @brief 读当前水温（℃；仅带温度的机型，当前=站 3 ZHEYI-5100ZDY）。
  * @param st 目标站；NULL/未装配/机型无温度返回 false（outC 写 0）。
  * @param outC 输出温度（调用方提供；可为 NULL——此时仅作有无判定）。
- * @return 该站新鲜（Hub 块级口径，与 ntu 同一闸）且设备解出过温度返回
+ * @return 该站在线（组质量口径，与 ntu 同一闸）且设备解出过温度返回
  *         true 并写 outC。
- * @note [与浊度同刻] 站 2 按 0x0000×4 一帧读浊度+温度（实测文档 §5.2），
- *       两者的缓存来自同一帧回填。
+ * @note [与浊度同刻] 带温度机型按 0x0000×4 一帧读浊度+温度（实测文档
+ *       §5.2），两者的缓存来自同一帧回填。
  * @note [只进设备层/日志] 温度**不进**遥测推送帧与历史行（0x00010009
  *       形状与列集是铁律）；本接口供日志/诊断/将来按需扩展用。
  */
@@ -197,7 +220,7 @@ bool HsfServerIoTurbidity_tempC(const HsfServerIoTurbidity* st, double* outC);
 bool HsfServerIoTurbidity_raw(const HsfServerIoTurbidity* st, uint32_t* outBits);
 
 /**
- * @brief 该台当前是否在线（已读到 且 链路未陈旧）。
+ * @brief 该台当前是否在线（在周期采集 且 组判 Good）。
  * @param st 目标站；NULL/未装配返回 false。
  */
 bool HsfServerIoTurbidity_isOnline(const HsfServerIoTurbidity* st);
@@ -211,11 +234,10 @@ bool HsfServerIoTurbidity_isMounted(const HsfServerIoTurbidity* st);
 int HsfServerIoTurbidity_unitId(const HsfServerIoTurbidity* st);
 
 /**
- * @brief 本站生效的陈旧阈值（毫秒）。
+ * @brief 本台生效的陈旧基线（毫秒）。
  * @param st 目标站；NULL 返回 0。
- * @return 质量/在线判定实际使用的阈值（装配/应用采集配置时算好写入）。
- * @note 诊断与回归锁用：阈值按当前采集周期与总线轮转口径联动（见
- *       m_staleMs 字段说明），读回即可核对「阈值确实跟着节拍走了」。
+ * @return 装配/运行期下发到组级基线的记录值（最终门限 = max(本值,
+ *         实际刷新周期 × 3)，由组统一判）。诊断与回归锁用。
  */
 uint32_t HsfServerIoTurbidity_staleMs(const HsfServerIoTurbidity* st);
 
@@ -223,7 +245,7 @@ uint32_t HsfServerIoTurbidity_staleMs(const HsfServerIoTurbidity* st);
 int HsfServerIoTurbidity_index(const HsfServerIoTurbidity* st);
 
 /** @brief 取通道组（借用；诊断用）。@warning 禁释放。 */
-struct XIoChannelGroup* HsfServerIoTurbidity_group(const HsfServerIoTurbidity* st);
+struct XIoDataGroup* HsfServerIoTurbidity_group(const HsfServerIoTurbidity* st);
 
 /** @brief 取设备对象（借用；诊断/装实验旋钮用）。@warning 禁释放。 */
 struct XTurbidityMeter* HsfServerIoTurbidity_device(const HsfServerIoTurbidity* st);

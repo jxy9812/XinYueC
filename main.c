@@ -257,10 +257,10 @@ static int main_run_test_dispatch(const char* testPath, int subArgc, char** subA
        进程内假从站载体，**不依赖传输层**（无 socket/pty），返回码=失败数。 */
     if (strcmp(testPath, "xvfd-hub-limits") == 0)
         return XVfdHubLimitsTest_run() == 0 ? 0 : 1;
-    /* XChannel 通道层专项单元测试（点容器/链路虚槽/地址映射边界/
+    /* XIoData 数据层专项单元测试（点容器/链路虚槽/地址映射边界/
        装配失败路径）：进程内假链路载体，不依赖传输层。 */
-    if (strcmp(testPath, "xchannel") == 0)
-        return XChannelTest_run() == 0 ? 0 : 1;
+    if (strcmp(testPath, "xiodata") == 0)
+        return XIoDataTest_run() == 0 ? 0 : 1;
 #endif
 #if XPROTOCOL_ON && XMODBUS_ON
     /* Modbus 服务端 FC 全量覆盖（含读事件信号口径回归）：进程内自跑，
@@ -451,6 +451,11 @@ static int main_run_test_dispatch(const char* testPath, int subArgc, char** subA
     if (strcmp(testPath, "xcanio") == 0)
         return XCanIoModuleTest_runAll() ? 0 : 1;
 #endif
+#if DEMOTEST_ON && XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+    /* EtherCAT 主站/链路回归（虚拟口 + ZS-DIO 虚拟从站，无硬件）。 */
+    if (strcmp(testPath, "xethercat") == 0)
+        return XEtherCATTest_runAll() ? 0 : 1;
+#endif
     if (strcmp(testPath, "all") == 0) {
         bool esp8266 = XESP8266WifiTest_runUnit() == 0;
         bool deviceFile = XDeviceFileTest_runAll();
@@ -479,6 +484,10 @@ static int main_run_test_dispatch(const char* testPath, int subArgc, char** subA
         /* 中盛 CAN IO 模块回归并入全量闸门（无适配器自动 SKIP 不计失败）。 */
         ok = ok && XCanIoModuleTest_runAll();
 #endif
+#if DEMOTEST_ON && XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+        /* EtherCAT 主站/链路回归并入全量闸门（虚拟从站，无硬件）。 */
+        ok = ok && XEtherCATTest_runAll();
+#endif
         return ok ? 0 : 1;
     }
     XPrintf("未知测试命令: %s\n", testPath);
@@ -502,6 +511,9 @@ static void main_print_test_list(void)
 #endif
 #if DEMOTEST_ON && XPROTOCOL_ON && XCAN_ON && XCAN_DEVICE_ON
     XPrintf("  --test xcanio (中盛 IO 模块：位图值类型 + loopback 自环)\n");
+#endif
+#if DEMOTEST_ON && XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+    XPrintf("  --test xethercat (EtherCAT 主站/链路回归：虚拟口 + ZS-DIO 虚拟从站)\n");
 #endif
     XPrintf("  Test all\n");
     XPrintf("  --test esp8266-unit\n");

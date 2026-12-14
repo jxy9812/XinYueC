@@ -27,6 +27,15 @@
 #include <UIAutomation.h>
 #include <stddef.h>
 #include <string.h>
+#include "XStringUtils.h"   /* XStrlen 原型（size_t 返回，别靠隐式 int）。 */
+
+/* [本机 SDK 兼容 2026-12-14] SDK 10.0.26100 的 UIAutomationCore.h 对这三个
+ * 名字只有 enum/struct 标签、没有 typedef（C 模式下裸名字不可用，编译报
+ * C2081「形参表中的名称非法」）；带 typedef 的 SDK 上这三个 typedef 会在
+ * C11 下合法（重复 typedef 仅 C99 报错），届时可删。 */
+typedef enum ProviderOptions ProviderOptions;
+typedef enum NavigateDirection NavigateDirection;
+typedef struct UiaRect UiaRect;
 
 typedef struct XPlatformAccessibilityWin32
 {
@@ -179,7 +188,47 @@ static HRESULT STDMETHODCALLTYPE xwua_get_SelectionContainer(
     ISelectionItemProvider* self, IRawElementProviderSimple** pRetVal);
 
 /* IRawElementProviderFragmentRootVtbl = IUnknown + Simple + Fragment + Root。 */
-static const IRawElementProviderFragmentRootVtbl g_xwuaRootVtbl = {
+/* [本机 SDK 兼容 2026-12-14] SDK 10.0.26100 的 IRawElementProviderFragmentRootVtbl
+ * 只声明 IUnknown(3) + 本接口新增(2) 共 5 个成员，**不含** Simple/Fragment 的
+ * 10 个继承成员；而 UIAutomationCore.dll 运行时按「完整扁平 15 项」ABI 调用
+ * （与 C++ 继承顺序一致）。C 模式下按 15 项初始化 SDK 类型必报 C2078，故
+ * 这里自带一份同 ABI 的私有 vtbl 类型；赋给 ifaceRoot.lpVtbl 时收窄转换
+ * （见 xwua_create）。若未来 SDK 恢复全量成员声明，可删掉本类型并还原。 */
+typedef struct XWUARootVtblFull {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(
+        IRawElementProviderFragmentRoot* self, REFIID riid, void** ppv);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IRawElementProviderFragmentRoot* self);
+    ULONG (STDMETHODCALLTYPE *Release)(IRawElementProviderFragmentRoot* self);
+    HRESULT (STDMETHODCALLTYPE *get_ProviderOptions)(
+        IRawElementProviderSimple* self, ProviderOptions* pRetVal);
+    HRESULT (STDMETHODCALLTYPE *GetPatternProvider)(
+        IRawElementProviderSimple* self, PATTERNID idPattern, IUnknown** pRetVal);
+    HRESULT (STDMETHODCALLTYPE *GetPropertyValue)(
+        IRawElementProviderSimple* self, PROPERTYID idProp, VARIANT* pRetVal);
+    HRESULT (STDMETHODCALLTYPE *get_HostRawElementProvider)(
+        IRawElementProviderSimple* self, IRawElementProviderSimple** pRetVal);
+    HRESULT (STDMETHODCALLTYPE *Navigate)(
+        IRawElementProviderFragment* self, NavigateDirection direction,
+        IRawElementProviderFragment** pRetVal);
+    HRESULT (STDMETHODCALLTYPE *GetRuntimeId)(
+        IRawElementProviderFragment* self, SAFEARRAY** pRetVal);
+    HRESULT (STDMETHODCALLTYPE *get_BoundingRectangle)(
+        IRawElementProviderFragment* self, UiaRect* pRetVal);
+    HRESULT (STDMETHODCALLTYPE *GetEmbeddedFragmentRoots)(
+        IRawElementProviderFragment* self, SAFEARRAY** pRetVal);
+    HRESULT (STDMETHODCALLTYPE *SetFocus)(IRawElementProviderFragment* self);
+    HRESULT (STDMETHODCALLTYPE *get_FragmentRoot)(
+        IRawElementProviderFragment* self,
+        IRawElementProviderFragmentRoot** pRetVal);
+    HRESULT (STDMETHODCALLTYPE *ElementProviderFromPoint)(
+        IRawElementProviderFragmentRoot* self, double x, double y,
+        IRawElementProviderFragment** pRetVal);
+    HRESULT (STDMETHODCALLTYPE *GetFocus)(
+        IRawElementProviderFragmentRoot* self,
+        IRawElementProviderFragment** pRetVal);
+} XWUARootVtblFull;
+
+static const XWUARootVtblFull g_xwuaRootVtbl = {
     xwua_QueryInterface,
     xwua_AddRef,
     xwua_Release,
@@ -557,54 +606,45 @@ static HRESULT STDMETHODCALLTYPE xwua_GetPropertyValue(
     VariantInit(pRetVal);
     if (!p) return UIA_E_ELEMENTNOTAVAILABLE;
     state = xwua_state(p);
-    switch (idProp) {
-    case UIA_ProcessIdPropertyId:
+    /* [本机 SDK 兼容 2026-12-14] UIA_*PropertyId 在 SDK 里是 extern const
+     * 全局变量（不是宏），C 模式不能作 case 标签（C2051「case 表达式不是
+     * 常量」），改 if/else 链；语义与原 switch 逐一对应。 */
+    if (idProp == UIA_ProcessIdPropertyId) {
         pRetVal->vt = VT_I4;
         pRetVal->lVal = (LONG)GetCurrentProcessId();
-        break;
-    case UIA_ControlTypePropertyId:
+    } else if (idProp == UIA_ControlTypePropertyId) {
         pRetVal->vt = VT_I4;
         pRetVal->lVal = xwua_controlType(p);
-        break;
-    case UIA_NamePropertyId:
+    } else if (idProp == UIA_NamePropertyId) {
         xwua_nameUtf8(p, name, sizeof(name));
         pRetVal->vt = VT_BSTR;
         pRetVal->bstrVal = xwua_bstr(name);
         if (!pRetVal->bstrVal) pRetVal->vt = VT_EMPTY;
-        break;
-    case UIA_IsEnabledPropertyId:
+    } else if (idProp == UIA_IsEnabledPropertyId) {
         pRetVal->vt = VT_BOOL;
         pRetVal->boolVal = (state & XACCESSIBLE_STATE_ENABLED) ? VARIANT_TRUE
                                                               : VARIANT_FALSE;
-        break;
-    case UIA_IsKeyboardFocusablePropertyId:
+    } else if (idProp == UIA_IsKeyboardFocusablePropertyId) {
         pRetVal->vt = VT_BOOL;
         pRetVal->boolVal = (state & XACCESSIBLE_STATE_FOCUSABLE)
                                ? VARIANT_TRUE : VARIANT_FALSE;
-        break;
-    case UIA_HasKeyboardFocusPropertyId:
+    } else if (idProp == UIA_HasKeyboardFocusPropertyId) {
         pRetVal->vt = VT_BOOL;
         pRetVal->boolVal = (state & XACCESSIBLE_STATE_FOCUSED)
                                ? VARIANT_TRUE : VARIANT_FALSE;
-        break;
-    case UIA_IsOffscreenPropertyId:
+    } else if (idProp == UIA_IsOffscreenPropertyId) {
         pRetVal->vt = VT_BOOL;
         pRetVal->boolVal = (state & (XACCESSIBLE_STATE_VISIBLE |
                                      XACCESSIBLE_STATE_SHOWING))
                                ? VARIANT_FALSE : VARIANT_TRUE;
-        break;
-    case UIA_IsControlElementPropertyId:
-    case UIA_IsContentElementPropertyId:
+    } else if (idProp == UIA_IsControlElementPropertyId ||
+               idProp == UIA_IsContentElementPropertyId) {
         pRetVal->vt = VT_BOOL;
         pRetVal->boolVal = VARIANT_TRUE;
-        break;
-    case UIA_SelectionItemIsSelectedPropertyId:
+    } else if (idProp == UIA_SelectionItemIsSelectedPropertyId) {
         pRetVal->vt = VT_BOOL;
         pRetVal->boolVal = (state & XACCESSIBLE_STATE_SELECTED)
                                ? VARIANT_TRUE : VARIANT_FALSE;
-        break;
-    default:
-        break;
     }
     return S_OK;
 }
@@ -630,7 +670,7 @@ static XWinUiaProvider* xwua_create(XPlatformAccessibilityWin32* state,
     p = (XWinUiaProvider*)XMalloc_System(sizeof(*p));
     if (!p) return NULL;
     XMemset(p, 0, sizeof(*p));
-    p->ifaceRoot.lpVtbl = &g_xwuaRootVtbl;
+    p->ifaceRoot.lpVtbl = (IRawElementProviderFragmentRootVtbl*)&g_xwuaRootVtbl;
     p->ifaceInvoke.lpVtbl = &g_xwuaInvokeVtbl;
     p->ifaceSelection.lpVtbl = &g_xwuaSelectionVtbl;
     p->ref = 1;

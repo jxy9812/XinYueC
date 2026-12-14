@@ -3,7 +3,7 @@
  * @file       main_server.c
  * @brief      高速过滤器服务端入口：XCoreApplication 控制台事件循环。
  * @details    装配顺序：设置（XSettings 落程序根目录）→ 工业 IO
- *             （HsfServerIo：XIoChannelGroup + XModbusHub 自动管理变频器
+ *             （HsfServerIo：XIoDataGroup + XModbusHub 自动管理变频器
  *             与模拟量）→ XLink 服务端（HsfServerApp：登录鉴权 + 命令
  *             路由 + 遥测推送）→ 事件循环。用法：
  *               HsfServer [端口]        端口缺省取配置文件 cfg/hsf_server.ini

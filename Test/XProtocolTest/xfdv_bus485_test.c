@@ -2,12 +2,15 @@
  * @file       xfdv_bus485_test.c
  * @brief      虚拟 RS485 总线（多从站）XVfd 通道化设备层端到端测试。
  * @details    [2026-11-01 通道化重构] 拓扑：
- *               Python 虚拟总线 hub（mbtest_bus485_hub.py：1 master pty +
- *               2 slave pty，复刻广播/站号过滤/应答串行化/冲突检测）
- *               + 两个独立从站进程（mbtest_m512_slave.py --unit 1/2）
- *               → XModbusRtuSerialClient（总线主站）
- *               → XModbusHub（两站映射段，站号经 unitId 表达）
- *               → XModbusPoint → XIoChannelGroup → XVfdM512 × 2。
+ *               进程内 TCP 双从站模拟器（xvfd_slave_emu.h，每站独立
+ *               server/client 对，站号经 unitId 表达）
+ *               → XModbusTcpClient × 2
+ *               → XModbusHub（两站各自设备）
+ *               → XModbusLink × 2 → XIoDataGroup × 2 → XVfdM512 × 2。
+ *             [2026-12-06 XIoData 第 4 代] 装配改按品牌声明表
+ *               （XVfdM512_ioTable），XVfdDevice_mount 一次装完；从站约束
+ *               经 XModbusLink_setUnitLimits 下发（块边界=手册功能码组边界，
+ *               主站读帧规划不跨组，见声明表分块）。
  *             这是**真多从站共享总线**形态（与单 pty 双站号模拟不同）。
  *             用例：
  *               ①主站上线，两站各自轮询出快照（站号过滤：不匹配站保持静默）；
@@ -30,6 +33,7 @@
 #include "XModbusDevice.h"
 #include "XVariant.h"
 #include "XString.h"
+#include "XModbus/XModbusLink.h"
 #include "xvfd_harness.h"
 #include "xvfd_slave_emu.h"
 #include "XVfd/XVfdM512.h"
@@ -92,12 +96,8 @@ int XVfdBus485Test_runEx(const char* masterPathOverride)
     XvfdHarness harness;
     XVfdM512* d1 = NULL;
     XVfdM512* d2 = NULL;
-    const XVfdPointSpec* specs = NULL;
-    const XVfdCommGroup* groups = NULL;
+    const XIoTable* table = NULL;
     const XVfdUnitProtocol* protocol = NULL;
-    const XVfdBindTable* bind = NULL;
-    int specCount = 0;
-    int groupCount = 0;
     int devId[2] = { -1, -1 };
     uint16_t port[2] = { 0, 0 };
     int i;
@@ -140,30 +140,29 @@ int XVfdBus485Test_runEx(const char* masterPathOverride)
     d2 = XVfdM512_create();
     CHECK(d1 != NULL && d2 != NULL, "两台 XVfdM512 创建");
     if (!d1 || !d2) goto cleanup;
+    /* [2026-12-06 第 4 代] 地址/周期/约束全在品牌声明表（单一事实源）；
+     * XVfdDevice_mount 一次装完（块+点+调度+语义槽绑定+挂接通道组）。 */
+    table = XVfdM512_ioTable();
+    protocol = XVfdM512_unitProtocol();
+    CHECK(table != NULL && table->m_blockCount > 0 && protocol != NULL,
+          "品牌声明表与从站约束可取");
+    /* [2026-11-02] 从站约束必须下发：M512 从站模拟器按手册附录 1 强制
+     * 「一帧读不得跨功能码组 / 单帧 ≤ 12 字 / 只 FC06」，主站读帧规划
+     * 若跨块合并就会发出跨组读帧 → 从站回 83H/02。 */
+    CHECK(xvfdHarnessMount(&harness, (XVfdDevice*)d1, devId[0], 1, table, protocol),
+          "站1 按声明表装配（块+点+从站约束）");
+    CHECK(xvfdHarnessMount(&harness, (XVfdDevice*)d2, devId[1], 2, table, protocol),
+          "站2 按声明表装配（虚拟地址隔离）");
     /* [2026-11-02 多站] 每台设备挂自己的通道组。 */
-    CHECK(XVfdDevice_attach((XVfdDevice*)d1, xvfdHarnessStationGroup(&harness, devId[0], 1)) &&
-          XVfdDevice_attach((XVfdDevice*)d2, xvfdHarnessStationGroup(&harness, devId[1], 2)),
+    CHECK(harness.m_stations[0].m_group != NULL &&
+          harness.m_stations[1].m_group != NULL &&
+          harness.m_stations[0].m_group != harness.m_stations[1].m_group,
           "两设备各自挂接独立通道组");
-    specs = XVfdM512_pointSpecs(&specCount);
-    bind = XVfdM512_modbusBinding();
-    groups = bind->m_groups;
-    groupCount = bind->m_groupCount;
-    protocol = bind->m_protocol;
-    /* [2026-11-02] 按**通信组**装配（组段惰性建 + 从站约束）：M512 从站模拟器
-     * 按手册附录 1 强制「一帧读不得跨功能码组 / 单帧 ≤ 12 字 / 只 FC06」，
-     * 主站若按「点地址相邻」合并映射段就会发出跨组读帧 → 从站回 83H/02。
-     * 故此处与 xvfd-m512 闭环一致，改用按组切段的品牌装配入口。 */
-    CHECK(xvfdHarnessMountBrand(&harness, (XVfdDevice*)d1, devId[0], 1, groups, groupCount,
-                                specs, specCount, protocol, bind),
-          "站1 按通信组装配（组段+点+从站约束）");
-    CHECK(xvfdHarnessMountBrand(&harness, (XVfdDevice*)d2, devId[1], 2, groups, groupCount,
-                                specs, specCount, protocol, bind),
-          "站2 按通信组装配（虚拟地址隔离）");
     XVfdDevice_setStatusInterval((XVfdDevice*)d1, 100);
     XVfdDevice_setStatusInterval((XVfdDevice*)d2, 100);
 
-    xvfdHarnessStart(&harness, 100);
-    tlog("总线轮询启动");
+    xvfdHarnessStart(&harness);
+    tlog("总线采集启动");
 
     /* ---------- ① 双站上线：站号过滤正确 ---------- */
     g_case = "pollBoth";
@@ -211,7 +210,7 @@ cleanup:
     if (d2) XVfdDevice_detach((XVfdDevice*)d2);
     if (d1) XClassDelete((XClass*)d1);
     if (d2) XClassDelete((XClass*)d2);
-    if (harness.m_group || harness.m_hub) xvfdHarnessDestroy(&harness);
+    if (harness.m_hub) xvfdHarnessDestroy(&harness);
     for (i = 0; i < 2; ++i) {
         if (mdev[i]) XModbusDevice_disconnectDevice(mdev[i]);
         if (client[i]) XClassDelete((XClass*)client[i]);

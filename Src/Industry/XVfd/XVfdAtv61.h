@@ -35,6 +35,7 @@ extern "C" {
 #include <stdbool.h>
 #include "XVfdCiA402.h"
 #include "XVfdBind.h"
+#include "XIoTable.h"
 
 /* ========================================================================== */
 /*                寄存器逻辑地址（= Modbus PDU 地址，不减 1）                  */
@@ -157,10 +158,19 @@ void XVfdAtv61_init(XVfdAtv61* dev);
 const XVfdPointSpec* XVfdAtv61_pointSpecs(int* count);
 
 /**
- * @brief 取 ATV61 的 Modbus 绑定表（地址知识，定义在 XVfdAtv61_Modbus.c）。
- * @return 静态常量绑定表指针；不可释放。
+ * @brief 取 ATV61 走 Modbus 的声明表（地址知识，定义在 XVfdAtv61_Modbus.c）。
+ * @return 静态常量声明表指针；不可释放。
+ * @details [2026-12-06 XIoData 第 4 代] 取代旧的 XVfdBindTable：块 = 一帧能读的
+ *          连续寄存器段（含原生地址与采集周期），点 = role → 块内偏移 + 数据
+ *          描述。只写的命令字区是周期为 0 的块。
  */
-const XVfdBindTable* XVfdAtv61_modbusBinding(void);
+const XIoTable* XVfdAtv61_ioTable(void);
+
+/**
+ * @brief 取 ATV61 从站约束（单帧读上限、是否只支持单寄存器写）。
+ * @return 静态常量；不可释放。
+ */
+const XVfdUnitProtocol* XVfdAtv61_unitProtocol(void);
 
 /* ==================== 配置 ==================== */
 

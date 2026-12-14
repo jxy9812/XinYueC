@@ -895,16 +895,16 @@ endif()
 
 # ==================== Industry（工业设备层）====================
 # 以子目录静态库方式集成，详见 Src/Industry/CMakeLists.txt
-# 通道接口（XChannel：XIoChannel + DI/DO/AI/AO + 适配器）与工业设备
+# 数据接口（XIoData：XIoLink + XIoDataGroup + 声明表/编码，第 4 代）与工业设备
 # （XSolenoidValve 电磁阀）；测试可执行 XIndustryValve_Test 随子目录注册。
 add_subdirectory(Src/Industry)
-# 抬升落地：Industry 模块自持的头目录清单（XChannel/XSolenoidValve 供
+# 抬升落地：Industry 模块自持的头目录清单（XIoData/XSolenoidValve 供
 # 裸名 include）。[2026-11-01 模块化拆分收口] 落地点必须早于
 # add_subdirectory(Test)（目录属性是 add_subdirectory 时刻的快照，先注册
 # 的目标拿不到后落的根清单）：Test 模块的 XinYueC_Dynamic 链共享库
 # ${EXPORT_NAME}，而共享库对本库是 PRIVATE 链接（不能改 PUBLIC：会把未
 # 导出的 XinYueIndustry 带进 install(EXPORT) 导出集），故其消费者拿不到
-# 本库 PUBLIC 头目录 → Test/XIndustryTest/*.c 的 #include "XIoChannel.h"
+# 本库 PUBLIC 头目录 → Test/XIndustryTest/*.c 的 #include "XIoTypes.h"
 # 解析失败。判据详见 Src/Industry/CMakeLists.txt 头注。
 include_directories(${INCLUDE_INDUSTRY_LIST_LIFT})
 

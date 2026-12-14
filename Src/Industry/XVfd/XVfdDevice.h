@@ -2,7 +2,7 @@
  * @file       XVfdDevice.h
  * @brief      变频器抽象父类公开 API（工业设备层，通道点驱动）。
  * @details    [2026-11-01 通道化重构] 本类从"协议子系统"升格为"工业设备"，
- *             底层**只依赖 Industry/XChannel**（XIoChannelGroup + XIoPoint），
+ *             底层**只依赖 Industry/XIoData**（XIoDataGroup + XIoPoint），
  *             不再持有总线链路、不 include 任何 XModbus 头、不自建轮询与编帧：
  *               - 数据进：装配期把"语义槽点"（XVfdPointSpec）与调用方创建的
  *                 通道点绑定（bindPoint，借用不拥有）；点值变化经组信号
@@ -16,7 +16,7 @@
  *               - 节拍：只有一个状态快照发布定时器与一个动作监督定时器，
  *                 均为 XObject 自带定时器（不内嵌独立 XTimer 实例）。
  *             **通用性/扩展性**：换传输（Modbus RTU/TCP、GPIO、CAN、虚拟从站）
- *             只换点的实现（XChannel 侧）与装配，本层与品牌子类零改动；
+ *             只换点的实现（XIoData 侧）与装配，本层与品牌子类零改动；
  *             新增品牌=新子类 + 一张点规格表 + 一张故障表 + 命令编解码。
  *             全部动作异步：接口返回 true 仅代表请求受理，结果经信号通知
  *             （statusUpdated / commandCompleted / paramReadDone /
@@ -41,11 +41,17 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 #include "XObject.h"
-#include "XIoChannelGroup.h"
+#include "XIoDataGroup.h"
 #include "XIoPoint.h"
+#include "XIoTable.h"
 
-/** @brief 参数点绑定表容量（同时可读写的参数点上限）。 */
-#define XVFD_PARAM_BIND_CAP 64
+/**
+ * @brief 参数点的语义槽号基址：第 paramId 个参数的点 role = 本值 + paramId。
+ * @details [2026-12-06 XIoData 第 4 代] 参数点在品牌声明表里**全部预声明**，
+ *          各自落在周期为 0 的按需块里（不参与轮询，零采集开销）；读参数 = 对
+ *          所在块发一次异步读，写参数 = 写该点。不再惰性挂载。
+ */
+#define XVFD_PARAM_ROLE_BASE 128
 /** @brief 语义槽数组容量（须 >= XVfdRole_Count）。 */
 #define XVFD_ROLE_CAP 96
 
@@ -445,34 +451,29 @@ typedef enum XVfdPointRole {
 } XVfdPointRole;
 
 /**
- * @brief 语义槽点规格：品牌点表一行 = "语义名 → 品牌原生地址 + 原生单位"。
- * @details 本结构是"品牌知识"的唯一载体：装配期由调用方读取 m_type/m_address/
- *          m_tag 以创建通道点；绑定后由设备层读取 m_role/m_div/m_caps 做解码。
- *          **语义层不解析地址**——地址只是给装配期的说明，换传输不影响语义。
+ * @brief 语义槽点规格：品牌点表一行 = "语义角色 → 展示名 + 能力位"。
+ * @details [2026-12-06 XIoData 第 4 代] 本结构只承载**语义**：角色、点名、
+ *          能力位，以及给界面换算用的除率说明。原生编码（类型、符号、除率）
+ *          与地址都在品牌声明表（XIoTable，见各品牌的 *_Modbus.c）的数据描述
+ *          里；设备层从通道点读到的已经是工程值，不再自己做解码。
+ *          **语义层不解析地址**——换传输只需换一张声明表，本结构一行不改。
  */
 typedef struct XVfdPointSpec {
     uint16_t m_role;            /**< 语义角色（XVfdPointRole） */
-    uint8_t m_type;             /**< 建议点类型（XIoPointType；装配期建点用） */
-    int32_t m_div;              /**< 原生单位除率：工程值 = 原生值 / div（0 视为 1） */
-    const char* m_tag;          /**< 点名（借用，静态常量；装配期建点用） */
+    int32_t m_div;              /**< 原生单位除率说明（工程值 = 原生值 / div；仅供界面提示） */
+    const char* m_tag;          /**< 点名（借用，静态常量） */
     uint32_t m_caps;            /**< 绑定该点即置位的能力位（XVfdCapability 位或；0=无） */
-    uint8_t m_signed;           /**< 原生量为 16 位有符号（补码）：1=负值写通道前
-                                 *   按 0xFFFF 归一（否则无符号通道会把负值钳成 0） */
 } XVfdPointSpec;
 
 
 /**
- * @brief 语义槽登记项（设备内部：点 + 规格高频字段内联）。
- * @details [2026-11-02 零遍历] 旧实现只存 spec 指针，每次解码都要经指针再取
- *          div/signed（多一次缓存访问）。现在把解码路径真正用到的两个字段
- *          内联进槽；完整的 spec 仍保留指针，仅在品牌自定义 DecodePoint
- *          需要读其它字段时经 XVfdDevice_spec(dev, role) 取。
+ * @brief 语义槽登记项（设备内部：规格 + 通道点）。
+ * @details 点值由通道组解码进点，本槽只记「这个语义角色用的是哪个通道点」；
+ *          完整的 spec 保留指针，供品牌自定义 DecodePoint 读取规格。
  */
 typedef struct XVfdSlot {
     const XVfdPointSpec* m_spec; /**< 规格（静态 const，借用）；NULL=该槽无规格 */
     XIoPoint* m_point;           /**< 通道点（借用，不拥有）；NULL=该槽未绑定 */
-    int32_t m_div;               /**< 规格内联：原生单位除率（0 视为 1） */
-    uint8_t m_signed;            /**< 规格内联：16 位补码标记 */
 } XVfdSlot;
 
 /* ========================================================================== */
@@ -520,10 +521,8 @@ XCLASS_DEFINE_END(XVfdDevice)
  */
 typedef struct XVfdDevice {
     XObject m_class;                /**< 基类（第一成员，由 XClass 管理，禁止手工修改） */
-    XIoChannelGroup* m_group;       /**< 挂接的通道组（借用；NULL=未挂接） */
+    XIoDataGroup* m_group;       /**< 挂接的通道组（借用；NULL=未挂接） */
     XVfdSlot m_slots[XVFD_ROLE_CAP];/**< 语义槽表（按角色下标；未绑定为 NULL） */
-    XIoPoint** m_paramPoints;       /**< 参数点表：paramId 直接作下标（O(1)；
-                                     *   长度 = m_paramCount，由 setParamTable 分配）。 */
     int m_boundCount;               /**< 已绑定语义槽数（计数器，免 O(96) 扫描）。 */
     const XVfdParamDesc* m_params;  /**< 品牌参数描述表（const，借用；品牌 init 设置） */
     int m_paramCount;               /**< 描述表条目数（0=无参数通道） */
@@ -618,7 +617,7 @@ void XVfdDevice_init(XVfdDevice* dev);
  * @return 挂接并订阅组信号成功返回 true；参数非法或订阅失败返回 false。
  * @note 重复挂接先自动解挂旧组。挂接后启动快照发布定时器。
  */
-bool XVfdDevice_attach(XVfdDevice* dev, XIoChannelGroup* group);
+bool XVfdDevice_attach(XVfdDevice* dev, XIoDataGroup* group);
 
 /**
  * @brief 解挂通道组（退订组信号、停定时器；语义槽清空，点本身不释放）。
@@ -639,40 +638,24 @@ bool XVfdDevice_isAttached(const XVfdDevice* dev);
  * @param dev 设备实例；NULL 返回 NULL。
  * @return 通道组指针；未挂接返回 NULL。
  */
-XIoChannelGroup* XVfdDevice_channelGroup(const XVfdDevice* dev);
+XIoDataGroup* XVfdDevice_channelGroup(const XVfdDevice* dev);
 
 /**
- * @brief 绑定一个语义槽点（角色 ← 通道点）。
+ * @brief 把一张品牌声明表装到通道组并绑定全部语义槽（装配期一次性调用）。
  * @param dev 设备实例；不能为 NULL。
- * @param spec 点规格（品牌静态常量，借用，生命周期须覆盖设备）；不能为 NULL。
- * @param point 通道点（借用，不拥有；须已登记于挂接的通道组）；不能为 NULL。
- * @return 绑定成功返回 true；未挂接组/角色非法/点未登记返回 false。
- * @note 绑定立即用点的当前缓存值播种快照（有数据即入快照），并按规格置能力位。
- *       同一角色重复绑定以新点覆盖（旧点不退订，调用方自行解绑）。
+ * @param group 通道组（借用，不拥有）；须已挂接与声明表相配的链路；不能为 NULL。
+ * @param link 与通道组挂接的同一链路；不能为 NULL。
+ * @param table 品牌声明表（静态 const，借用，生命周期须覆盖设备）；不能为 NULL。
+ * @return 装配并绑定成功返回 true；声明表不自洽、链路拒绝或订阅失败返回 false。
+ * @note  [2026-12-06 XIoData 第 4 代] 取代旧的 attach + 逐点 bindPoint：
+ *         内部做 XIoAssembly_mount（块、点、调度），再按 role 把表里的点绑进
+ *         语义槽（含参数点：role = XVFD_PARAM_ROLE_BASE + paramId），最后挂接
+ *         并订阅组的 blockUpdated / writeFinished / readFinished。重复挂接先自动
+ *         解挂旧组。挂接后启动快照发布定时器。
+ * @note  启动采集（XIoDataGroup_start）由调用方决定。
  */
-bool XVfdDevice_bindPoint(XVfdDevice* dev, const XVfdPointSpec* spec, XIoPoint* point);
-
-/**
- * @brief 按语义槽号绑定点（不要求规格；规格高频字段由点自身提供）。
- * @param dev 目标设备；不能为 NULL。
- * @param role 语义角色。
- * @param point 通道点（须已登记于设备挂接的通道组）。
- * @return 成功 true。
- * @note 新代码推荐用本函数或 bindSpec；bindPoint 是 bindSpec 的薄封装，为
- *       既有调用点保留。
- */
-bool XVfdDevice_bindRole(XVfdDevice* dev, uint16_t role, XIoPoint* point);
-
-/**
- * @brief 带规格绑定点（规格的 div/signed/caps 内联进槽）。
- * @param dev 目标设备；不能为 NULL。
- * @param spec 点规格（静态 const，借用；设备保留指针供品牌自定义解码用）。
- * @param point 通道点（须已登记于设备挂接的通道组）。
- * @return 成功 true。
- * @note 这是 bindPoint 的实现体；绑定后 XPainter 解码路径用槽内联字段，
- *       不再经 spec 指针取 div/signed（少一次缓存访问）。
- */
-bool XVfdDevice_bindSpec(XVfdDevice* dev, const XVfdPointSpec* spec, XIoPoint* point);
+bool XVfdDevice_mount(XVfdDevice* dev, XIoDataGroup* group, XIoLink* link,
+                      const XIoTable* table);
 
 /**
  * @brief 取某角色的点规格（借用）。
@@ -682,14 +665,6 @@ bool XVfdDevice_bindSpec(XVfdDevice* dev, const XVfdPointSpec* spec, XIoPoint* p
  * @note 供品牌子类自定义 DecodePoint 读取内联字段之外的规格内容。
  */
 const XVfdPointSpec* XVfdDevice_spec(const XVfdDevice* dev, XVfdPointRole role);
-
-/**
- * @brief 解绑一个语义槽。
- * @param dev 设备实例；不能为 NULL。
- * @param role 语义角色。
- * @return 原本已绑定并成功解绑返回 true。
- */
-bool XVfdDevice_unbindPoint(XVfdDevice* dev, XVfdPointRole role);
 
 /**
  * @brief 查询某语义槽是否已绑定。
@@ -715,19 +690,10 @@ XIoPoint* XVfdDevice_point(const XVfdDevice* dev, XVfdPointRole role);
 int XVfdDevice_boundCount(const XVfdDevice* dev);
 
 /**
- * @brief 绑定参数通道点（参数描述表下标 ← 通道点）。
- * @param dev 设备实例；不能为 NULL。
- * @param paramId 参数描述表下标（0 基）。
- * @param point 参数点（借用；须登记于挂接的通道组）；不能为 NULL。
- * @return 绑定成功返回 true；表满/未挂接/点未登记返回 false。
- */
-bool XVfdDevice_bindParamPoint(XVfdDevice* dev, uint16_t paramId, XIoPoint* point);
-
-/**
- * @brief 取参数通道点（借用；供装配期校验或直接读写）。
+ * @brief 取参数通道点（借用；role = XVFD_PARAM_ROLE_BASE + paramId）。
  * @param dev 设备实例；NULL 返回 NULL。
  * @param paramId 参数描述表下标。
- * @return 点指针；未绑定返回 NULL。
+ * @return 点指针；表里没有该参数或未挂接返回 NULL。
  */
 XIoPoint* XVfdDevice_paramPoint(const XVfdDevice* dev, uint16_t paramId);
 

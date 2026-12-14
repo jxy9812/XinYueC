@@ -446,9 +446,21 @@ int HsfServerAutoMode_stopAllDevicesEx(const char* reason, bool resetValves)
             XVfdControlRequest req;    /* 栈上结构体交框架：先 memset。 */
             bool ok;
             char item[96];
+            const XVfdOperation curOp = XVfdDevice_currentOp(dev);
+            /* [已在停止动作中 ⇒ 视为成功 2026-12-11] 重复停止/重复急停会在
+             * 上一笔"减速停"仍在途时再下一次停止：设备级单飞闸拒成
+             * 「设备忙（上一动作在途）」⇒ 全停把它报成「部分失败」告警
+             * （§S7 实测：重复急停后队列多一条 kind=1，与「恰好一条急停
+             * 告警」冲突）。设备此刻**确实在按停止斜坡减速**（不是没停），
+             * 按成功记账、不重发、不进失败告警。 */
+            const bool alreadyStopping =
+                XVfdDevice_isBusy(dev) &&
+                (curOp == XVfdOperation_Stop ||
+                 curOp == XVfdOperation_FreeStop ||
+                 curOp == XVfdOperation_QuickStop);
             XMemset(&req, 0, sizeof(req));
             req.m_op = XVfdOperation_Stop;
-            ok = XVfdCodec_applyControl(dev, &req);
+            ok = alreadyStopping ? true : XVfdCodec_applyControl(dev, &req);
             if (ok) {
                 snprintf(item, sizeof(item), "变频器");
                 amAppend(stopped, (int)sizeof(stopped), &stopLen, item);
@@ -1532,7 +1544,12 @@ bool HsfServerAutoMode_requestEstop(const char* reason, uint64_t nowMs)
     /* [累计运行时长结算 2026-11-12] 急停同样结束"正在运行"这一段。 */
     amSettleRunTime(nowMs);
     XAutoController_setPhase(&s_ctl, kPhaseEstop);
-    /* [阀保持现状 2026-11-12] 急停缺省不关阀（只看配置）。 */
+    /* [阀保持现状 2026-11-12] 急停缺省不关阀（只看配置）。
+     * [重复急停不报噪音 2026-12-11] 重复急停**照常**下发全停（安全第一：
+     * 万一有设备还在动必须再停）；上一笔"减速停"仍在途时的重复下发由
+     * stopAllDevicesEx 的「已在停止动作中 ⇒ 视为成功」判据吸收，不再
+     * 把单飞闸的「设备忙」报成 kind=1「全停部分失败」（§S7 实测：重复
+     * 急停后队列多一条，与「恰好一条急停告警」的队列语义冲突）。 */
     (void)HsfServerAutoMode_stopAllDevicesEx(
         reason && reason[0] ? reason : "急停", resetValves);
     if (first) {
