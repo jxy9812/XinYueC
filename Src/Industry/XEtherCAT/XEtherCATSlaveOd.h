@@ -28,7 +28,8 @@ extern "C" {
 #include "XEtherCATTypes.h"
 #include "XEtherCATSlave_config.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 /** @brief 对象字典条目的访问权限。 */
 typedef enum XEtherCATSlaveOdAccess {
@@ -150,7 +151,7 @@ void XEtherCATSlaveOd_setIdentity(XEtherCATSlaveOdState* state, uint32_t vendorI
                                   uint32_t productCode, uint32_t revisionNo,
                                   uint32_t serialNo);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */
 
 #ifdef __cplusplus
 }

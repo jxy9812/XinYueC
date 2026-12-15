@@ -28,7 +28,8 @@ extern "C" {
 
 #include "XEtherCATTypes.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_DIAG_ON
 
 /**
  * @brief 一台从站的错误计数器快照（0x0300~0x0313）。
@@ -63,7 +64,7 @@ void XEtherCAT_alStatusText(uint16_t code, char* buf, uint32_t cap);
  */
 bool XEtherCAT_decodeErrorCounters(const uint8_t raw[20], XEtherCATErrorCounters* out);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_DIAG_ON */
 
 #ifdef __cplusplus
 }

@@ -9,7 +9,8 @@
 #include "XEtherCATSlaveSoftwareEsc.h"
 #include "XEtherCATFrame.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 #include <string.h>
 
@@ -124,30 +125,6 @@ static void xethercatSlaveSoftEscNoteProcessData(XEtherCATSlaveSoftwareEsc* self
     }
 }
 
-/* ==================== EEPROM 状态机（SII 读的最小实现） ==================== */
-
-/**
- * @brief 一次状态寄存器读的推进：先按当前状态生成状态字，再推进忙计数/报 NACK。
- * @note  必须“一次寄存器读只推进一次”，故由 xethercatSlaveSoftEscReadReg 调用，
- *        不在逐字节取值里做。
- */
-static void xethercatSlaveSoftEscEepromAdvance(XEtherCATSlaveSoftwareEsc* self)
-{
-    uint16_t status = 0u;
-
-    if (!self) return;
-    if (self->m_eepromBusyLeft > 0u) {
-        status = (uint16_t)(status | XETHERCAT_EEPROM_BUSY);
-        --self->m_eepromBusyLeft;
-    } else if (self->m_eepromPendingNack != 0u) {
-        status = (uint16_t)(status | XETHERCAT_EEPROM_NACK);
-        self->m_eepromPendingNack = 0u;
-    }
-    if (self->m_eepromR64 != 0u)
-        status = (uint16_t)(status | XETHERCAT_EEPROM_R64);
-    self->m_eepromStatus = status;
-}
-
 /* ==================== 寄存器逐字节读 ==================== */
 
 /** @brief 读一个寄存器/DPRAM 字节（ESC 偏移语义；越界读回 0）。 */
@@ -160,7 +137,8 @@ static uint8_t xethercatSlaveSoftEscRegByte(XEtherCATSlaveSoftwareEsc* self, uin
     if (addr <= 0x0003u) return self->m_regs[addr];
     /* ---- 0x0008 特性：bit2 = 支持分布式时钟 ---- */
     if (addr == 0x0008u || addr == 0x0009u) {
-        uint16_t features = self->m_dcCapable != 0u ? (uint16_t)XETHERCAT_FEATURE_DC : 0u;
+        uint16_t features = XEtherCATSlaveDc_capable(&self->m_dc)
+                                ? (uint16_t)XETHERCAT_FEATURE_DC : 0u;
         return (addr == 0x0008u) ? (uint8_t)(features & 0xFFu)
                                  : (uint8_t)((features >> 8u) & 0xFFu);
     }
@@ -171,33 +149,16 @@ static uint8_t xethercatSlaveSoftEscRegByte(XEtherCATSlaveSoftwareEsc* self, uin
     if (addr == 0x0131u) return (uint8_t)((self->m_alStatus >> 8u) & 0xFFu);
     if (addr == 0x0134u) return (uint8_t)(self->m_alStatusCode & 0xFFu);
     if (addr == 0x0135u) return (uint8_t)((self->m_alStatusCode >> 8u) & 0xFFu);
-    /* ---- EEPROM 配置/状态/地址/数据 ---- */
-    if (addr == 0x0500u) return self->m_eepromCfg;
-    if (addr == 0x0501u) return 0u;
-    if (addr == 0x0502u) return (uint8_t)(self->m_eepromStatus & 0xFFu);
-    if (addr == 0x0503u) return (uint8_t)((self->m_eepromStatus >> 8u) & 0xFFu);
-    if (addr == 0x0504u) return (uint8_t)(self->m_eepromAddr & 0xFFu);
-    if (addr == 0x0505u) return (uint8_t)((self->m_eepromAddr >> 8u) & 0xFFu);
-    if (addr >= 0x0508u && addr < 0x0510u) {
-        uint32_t k = addr - 0x0508u;
-        uint32_t wordIndex = (uint32_t)self->m_eepromAddr + (k >> 1u);
-        uint16_t w;
-        if (wordIndex >= (uint32_t)XETHERCAT_SLAVE_SII_WORDS) return 0u;
-        w = self->m_sii[wordIndex];
-        return ((k & 1u) != 0u) ? (uint8_t)((w >> 8u) & 0xFFu) : (uint8_t)(w & 0xFFu);
+    /* ---- EEPROM 配置/状态/地址/数据（引擎单源） ---- */
+    {
+        uint8_t b = 0u;
+        if (XEtherCATSlaveEeprom_readByte(&self->m_eeprom, addr, &b)) return b;
     }
-    /* ---- DC 区（0x0900~0x09FF） ---- */
+    /* ---- DC 区（0x0900~0x09FF，引擎单源；0x092C/0x092D~0x092F/0x09A8 以上
+     *      不归引擎——按镜像原样读，与历史口径一致） ---- */
     if (addr >= 0x0900u && addr < 0x0A00u) {
-        if (self->m_dcCapable == 0u) return 0u;
-        if (addr < 0x0910u) return self->m_regs[addr]; /* 端口接收时间（0x0900 写锁存） */
-        if (addr < 0x0918u)
-            return xethercatSlaveSoftEscU64Byte(self->m_localTimeNs + self->m_dcOffsetNs,
-                                                addr - 0x0910u);
-        if (addr < 0x0920u)
-            return xethercatSlaveSoftEscU64Byte(self->m_dcLatchNs, addr - 0x0918u);
-        if (addr < 0x0928u)
-            return xethercatSlaveSoftEscU64Byte(self->m_dcOffsetNs, addr - 0x0920u);
-        return self->m_regs[addr]; /* 0x0928 起的其余 DC 寄存器存值即可 */
+        uint8_t b = 0u;
+        if (XEtherCATSlaveDc_readByte(&self->m_dc, addr, &b)) return b;
     }
     /* 其余（含 0x0300~0x0313 错误计数器、0x0410/0x0420 看门狗、0x0600 FMMU、
      * 0x0800 SM、0x0A00 保留区）按镜像原样读；保留区返回 0。 */
@@ -213,30 +174,13 @@ static bool xethercatSlaveSoftEscReadReg(XEtherCATSlaveSoftwareEsc* self, uint16
 
     if (!self || !data || len == 0u) return false;
     /* EEPROM 状态读一次只推进一次（读 0x0502/0x0503 含在本次范围里）。 */
-    if ((uint32_t)addr <= 0x0502u && (uint32_t)addr + len > 0x0502u)
-        xethercatSlaveSoftEscEepromAdvance(self);
+    XEtherCATSlaveEeprom_onReadTx(&self->m_eeprom, addr, (uint16_t)len);
     for (i = 0u; i < len; ++i)
         data[i] = xethercatSlaveSoftEscRegByte(self, (uint32_t)addr + i);
     /* 读过程数据窗口也算“见过过程数据”（只有输入的过程数据站靠这条）。 */
     if ((uint32_t)addr >= 0x1000u)
         xethercatSlaveSoftEscNoteProcessData(self, (uint32_t)addr, len);
     return true;
-}
-
-/* ==================== DC 锁存 ==================== */
-
-/** @brief 0x0900 写：把当前本地时间锁进四个端口接收时间寄存器与 0x0918。 */
-static void xethercatSlaveSoftEscLatchDc(XEtherCATSlaveSoftwareEsc* self)
-{
-    uint32_t low;
-
-    if (!self) return;
-    self->m_dcLatchNs = self->m_localTimeNs;
-    low = (uint32_t)(self->m_localTimeNs & 0xFFFFFFFFu);
-    XEtherCAT_writeU32(&self->m_regs[0x0900u], low);
-    XEtherCAT_writeU32(&self->m_regs[0x0904u], low);
-    XEtherCAT_writeU32(&self->m_regs[0x0908u], low);
-    XEtherCAT_writeU32(&self->m_regs[0x090Cu], low);
 }
 
 /* ==================== 寄存器事务级写 ==================== */
@@ -248,41 +192,13 @@ static bool xethercatSlaveSoftEscWriteReg(XEtherCATSlaveSoftwareEsc* self, uint1
 
     if (!self || !data || len == 0u) return false;
 
-    /* EEPROM 命令（0x0502 起 2/6 字节）：命令取偏移 1、字地址取偏移 2..3。 */
-    if ((uint32_t)addr <= 0x0502u && (uint32_t)addr + len > 0x0502u) {
-        uint32_t off = 0x0502u - (uint32_t)addr;
-        uint8_t command = (len > off + 1u) ? data[off + 1u] : 0u;
-        if (command == (uint8_t)XETHERCAT_EEPROM_CMD_READ) {
-            uint16_t wordAddress = (len >= off + 4u)
-                                       ? XEtherCAT_readU16(data + off + 2u) : 0u;
-            self->m_eepromAddr = wordAddress;
-            self->m_eepromBusyLeft = self->m_eepromBusyReads;
-            if (self->m_eepromNackLeft > 0u) {
-                --self->m_eepromNackLeft;
-                self->m_eepromPendingNack = 1u;
-            }
-        } else if (command == (uint8_t)XETHERCAT_EEPROM_CMD_NOP) {
-            self->m_eepromPendingNack = 0u;
-        }
-    }
-
-    /* DC 事务级副作用：0x0900 锁存、0x0910 系统时间、0x0920 偏移。 */
+    /* EEPROM 命令（0x0502 起 2/6 字节）与 DC 事务副作用（0x0900 锁存、
+     * 0x0910 稳态、0x0920 偏移、0x0928/0x0930/0x0934/0x0980/0x0981/0x0990/
+     * 0x09A0/0x09A4 字段）都收口在共享引擎里。 */
+    XEtherCATSlaveEeprom_onWriteTx(&self->m_eeprom, addr, data, (uint16_t)len);
     if ((uint32_t)addr <= 0x0900u && (uint32_t)addr + len > 0x0900u)
-        xethercatSlaveSoftEscLatchDc(self);
-    if ((uint32_t)addr <= 0x0910u && (uint32_t)addr + len > 0x0910u) {
-        uint32_t off = 0x0910u - (uint32_t)addr;
-        if (len - off >= 8u)
-            self->m_localTimeNs = xethercatSlaveSoftEscReadU64(data + off);
-        else if (len - off >= 4u)
-            self->m_localTimeNs = (uint64_t)XEtherCAT_readU32(data + off);
-    }
-    if ((uint32_t)addr <= 0x0920u && (uint32_t)addr + len > 0x0920u) {
-        uint32_t off = 0x0920u - (uint32_t)addr;
-        if (len - off >= 8u)
-            self->m_dcOffsetNs = xethercatSlaveSoftEscReadU64(data + off);
-        else if (len - off >= 4u)
-            self->m_dcOffsetNs = (uint64_t)XEtherCAT_readU32(data + off);
-    }
+        XEtherCATSlaveDc_latch(&self->m_dc, NULL);   /* single-node: ports = raw low 32. */
+    XEtherCATSlaveDc_onWriteTx(&self->m_dc, addr, data, (uint16_t)len);
 
     for (i = 0u; i < len; ++i) {
         uint32_t a = (uint32_t)addr + i;
@@ -307,40 +223,11 @@ static bool xethercatSlaveSoftEscWriteReg(XEtherCATSlaveSoftwareEsc* self, uint1
         }
         if (a == 0x0130u || a == 0x0131u || a == 0x0134u || a == 0x0135u)
             continue; /* AL 状态/状态码只读（S11 用 setAlStatus 改） */
-        if (a == 0x0500u) {
-            self->m_eepromCfg = data[i];
+        if (XEtherCATSlaveEeprom_writeByte(&self->m_eeprom, (uint16_t)a, data[i]))
             continue;
-        }
-        if (a == 0x0501u) continue;
-        if (a == 0x0502u || a == 0x0503u) continue; /* 状态/命令由事务级逻辑处理 */
-        if (a == 0x0504u) {
-            self->m_eepromAddr = (uint16_t)((self->m_eepromAddr & 0xFF00u) | data[i]);
-            continue;
-        }
-        if (a == 0x0505u) {
-            self->m_eepromAddr = (uint16_t)((self->m_eepromAddr & 0x00FFu) |
-                                            ((uint16_t)data[i] << 8u));
-            continue;
-        }
-        if (a >= 0x0508u && a < 0x0510u) {
-            /* EEPROM 数据写（S12 的 SII 写接口桩）：按当前字地址落镜像。 */
-            uint32_t k = a - 0x0508u;
-            uint32_t wordIndex = (uint32_t)self->m_eepromAddr + (k >> 1u);
-            if (wordIndex < (uint32_t)XETHERCAT_SLAVE_SII_WORDS) {
-                uint16_t w = self->m_sii[wordIndex];
-                if ((k & 1u) != 0u)
-                    w = (uint16_t)((w & 0x00FFu) | ((uint16_t)data[i] << 8u));
-                else
-                    w = (uint16_t)((w & 0xFF00u) | data[i]);
-                self->m_sii[wordIndex] = w;
-            }
-            continue;
-        }
-        if (a >= 0x0900u && a < 0x0A00u) {
-            /* DC 区的计算值寄存器不接受直接写（副作用已在事务级处理）。 */
-            if ((a >= 0x0900u && a < 0x0910u) || (a >= 0x0910u && a < 0x0928u))
-                continue;
-        }
+        if (a >= 0x0900u && a < 0x0A00u &&
+            XEtherCATSlaveDc_writeByte(&self->m_dc, (uint16_t)a, data[i]))
+            continue; /* 计算值区接受写但忽略；0x092C/0x092D~0x092F/0x09A8 以上回镜像。 */
         self->m_regs[a] = data[i];
     }
     /* 事务级邮箱事件：从 SM0 起始地址起覆盖满邮箱头才置 pending/满位
@@ -476,7 +363,7 @@ uint32_t XEtherCATSlaveSoftwareEsc_exchange(void* user, const uint8_t* frame, ui
         case (uint8_t)XEtherCATCommand_ARMW:
         case (uint8_t)XEtherCATCommand_FRMW:
             /* 读多写命令只由支持 DC 的从站参与（不支持的不读不写不计 WKC）。 */
-            match = (self->m_dcCapable != 0u);
+            match = XEtherCATSlaveDc_capable(&self->m_dc);
             break;
         default:
             break;
@@ -566,10 +453,12 @@ void XEtherCATSlaveSoftwareEsc_init(XEtherCATSlaveSoftwareEsc* esc)
 {
     if (!esc) return;
     memset(esc, 0, sizeof(*esc));
+    XEtherCATSlaveDc_init(&esc->m_dc);
+    XEtherCATSlaveDc_setCapable(&esc->m_dc, true);   /* 0x0008 bit2 = DC（可关）。 */
+    XEtherCATSlaveEeprom_init(&esc->m_eeprom, esc->m_sii, XETHERCAT_SLAVE_SII_WORDS);
     /* 缺省 MAC 02:00:00:00:00:02（与 XEtherCATVirtualSlave 缺省一致）。 */
     esc->m_mac[0] = 0x02u;
     esc->m_mac[5] = 0x02u;
-    esc->m_dcCapable = 1u;
     /* 0x0000 类型 = 0x08（ET1100/ZS-DIO 夹具口径）；0x0001 版本 = 1。 */
     esc->m_regs[0x0000u] = 0x08u;
     esc->m_regs[0x0001u] = 0x01u;
@@ -656,26 +545,25 @@ void XEtherCATSlaveSoftwareEsc_setSiiImage(XEtherCATSlaveSoftwareEsc* esc,
 void XEtherCATSlaveSoftwareEsc_setEepromBusyReads(XEtherCATSlaveSoftwareEsc* esc, uint32_t n)
 {
     if (!esc) return;
-    esc->m_eepromBusyReads = (uint16_t)(n > 0xFFFFu ? 0xFFFFu : n);
-    esc->m_eepromBusyLeft = 0u;
+    XEtherCATSlaveEeprom_setBusyReads(&esc->m_eeprom, n);
 }
 
 void XEtherCATSlaveSoftwareEsc_setEepromNackLeft(XEtherCATSlaveSoftwareEsc* esc, uint32_t n)
 {
     if (!esc) return;
-    esc->m_eepromNackLeft = (uint16_t)(n > 0xFFFFu ? 0xFFFFu : n);
+    XEtherCATSlaveEeprom_setNackLeft(&esc->m_eeprom, n);
 }
 
 void XEtherCATSlaveSoftwareEsc_setEepromR64(XEtherCATSlaveSoftwareEsc* esc, bool r64)
 {
     if (!esc) return;
-    esc->m_eepromR64 = (uint8_t)(r64 ? 1u : 0u);
+    XEtherCATSlaveEeprom_setR64(&esc->m_eeprom, r64);
 }
 
 void XEtherCATSlaveSoftwareEsc_setDcCapable(XEtherCATSlaveSoftwareEsc* esc, bool capable)
 {
     if (!esc) return;
-    esc->m_dcCapable = (uint8_t)(capable ? 1u : 0u);
+    XEtherCATSlaveDc_setCapable(&esc->m_dc, capable);
     if (capable) {
         esc->m_regs[0x0008u] =
             (uint8_t)(esc->m_regs[0x0008u] | (XETHERCAT_FEATURE_DC & 0xFFu));
@@ -692,7 +580,17 @@ void XEtherCATSlaveSoftwareEsc_setDcCapable(XEtherCATSlaveSoftwareEsc* esc, bool
 
 void XEtherCATSlaveSoftwareEsc_setLocalTime(XEtherCATSlaveSoftwareEsc* esc, uint64_t ns)
 {
-    if (esc) esc->m_localTimeNs = ns;
+    if (esc) XEtherCATSlaveDc_setRawNs(&esc->m_dc, ns);
+}
+
+uint64_t XEtherCATSlaveSoftwareEsc_localTimeNs(const XEtherCATSlaveSoftwareEsc* esc)
+{
+    return esc ? XEtherCATSlaveDc_rawNs(&esc->m_dc) : 0u;
+}
+
+const XEtherCATSlaveDc* XEtherCATSlaveSoftwareEsc_dc(const XEtherCATSlaveSoftwareEsc* esc)
+{
+    return esc ? &esc->m_dc : NULL;
 }
 
 uint64_t XEtherCATSlaveSoftwareEsc_outputEvents(const XEtherCATSlaveSoftwareEsc* esc)
@@ -700,4 +598,4 @@ uint64_t XEtherCATSlaveSoftwareEsc_outputEvents(const XEtherCATSlaveSoftwareEsc*
     return esc ? esc->m_outputEvents : 0u;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */

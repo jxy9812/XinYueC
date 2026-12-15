@@ -57,19 +57,15 @@ XVtable* XEtherCATZsDioIo_class_init(void);
 /**
  * @brief 栈上初始化一个 ZS-DIO 模块（未 build）。
  * @param self 目标对象；不能为 NULL，可为未初始化内存。
- * @return 无。与 XEtherCATZsDioIo_deinit 成对出现。
+ * @return 无。释放走框架类析构 XClassDeinit（不自写 _deinit，仓库约定）。
  */
 void XEtherCATZsDioIo_init(XEtherCATZsDioIo* self);
 
 /** @brief 堆上创建一个 ZS-DIO 模块（不再使用时 XClassDelete）。 @return 模块；失败 NULL。 */
 XEtherCATZsDioIo* XEtherCATZsDioIo_create(void);
 
-/**
- * @brief 反初始化（不释放主站/ESI 文本；声明表须先 XIoAssembly_unmount）。
- * @param self 模块。
- * @return 无。
- */
-void XEtherCATZsDioIo_deinit(XEtherCATZsDioIo* self);
+/* 释放：不设公开 _deinit（仓库约定）——栈形态 XClassDeinit、堆形态
+ * XClassDelete（经 EXClass_Deinit 虚槽回父类；不释放主站/ESI 文本）。 */
 
 /**
  * @brief 内置厂家 ESI 文本（借用；UTF-8 XML）。

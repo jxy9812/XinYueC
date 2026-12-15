@@ -208,7 +208,8 @@
  *                setIdentity 转发。
  */
 #include "XIndustry_config.h"
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_TEST_ON
 #include "XEtherCATFrame.h"
 #include "XEtherCATMaster.h"
 #include "XEtherCATPortVirtual.h"
@@ -1546,7 +1547,7 @@ static bool xethercatTestIoModule(int* pass, int* fail)
         XClassDelete(path);
     }
 
-    XEtherCATZsDioIo_deinit(&io);
+    XClassDeinit((XClass*)&io);
     return (*fail == 0);
 }
 
@@ -1776,7 +1777,7 @@ static bool xethercatTestIoModuleDc(int* pass, int* fail)
     XETHERCAT_CHECK(pass, fail, XEtherCATMaster_start(master, 2u) &&
                 xethercatTestWaitOperational(master, 3000),
                 "DC 用例：进入 OP");
-    XETHERCAT_CHECK(pass, fail, slave->m_dcSyncActivate == 0x03u,
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_activate(XEtherCATVirtualSlave_dc(slave)) == 0x03u,
                 "从站 0x0981 == 0x03（周期单元 + SYNC0 已激活）");
     c0 = XEtherCATMaster_cycleCount(master);
     xethercatTestPumpMs(30);
@@ -4215,7 +4216,7 @@ static bool xethercatTestDcArmwFrmw(int* pass, int* fail)
     /* 中间一台不支持 DC：不参与 FRMW ⇒ WKC=2，只有 3 号被写。 */
     XEtherCATVirtualSlave_setDcCapable(slaves[1], false);
     XEtherCATVirtualSlave_adjustDcOffsetNs(slaves[1], 12345);
-    t0 = slaves[1]->m_dcOffsetNs;
+    t0 = XEtherCATSlaveDc_offsetNs(XEtherCATVirtualSlave_dc(slaves[1]));
     memset(payload, 0x22, sizeof(payload));
     memset(reply, 0, sizeof(reply));
     XETHERCAT_CHECK(pass, fail,
@@ -4225,7 +4226,7 @@ static bool xethercatTestDcArmwFrmw(int* pass, int* fail)
                                                  payload, 8u, reply, 8u, &wkc) &&
                     wkc == 2u,
                     "不支持 DC 的从站不参与 FRMW：WKC=2（读 1 + 写 1）");
-    XETHERCAT_CHECK(pass, fail, slaves[1]->m_dcOffsetNs == t0,
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_offsetNs(XEtherCATVirtualSlave_dc(slaves[1])) == t0,
                     "不支持 DC 的中间台未被 FRMW 写（本地偏移不变）");
     t0 = 0u;
     XETHERCAT_CHECK(pass, fail,
@@ -5243,7 +5244,7 @@ static bool xethercatTestDcSyncFail(int* pass, int* fail)
     /* 证明失败发生在 SYNC 阶段而非 DC 轮：DC 轮已完成（锁存 1 次、1 号延时 520）。 */
     XETHERCAT_CHECK(pass, fail,
                     XEtherCATVirtualSlave_dcLatchWrites(slaves[0]) == 1u &&
-                    slaves[1]->m_dcDelayNs == 520,
+                    XEtherCATSlaveDc_delayNs(XEtherCATVirtualSlave_dc(slaves[1])) == 520,
                     "DC 轮已完成（SYNC 阶段才失败）");
     XClassDelete(master);
     XEtherCATVirtualSlave_delete(slaves[0]);
@@ -5451,7 +5452,7 @@ static bool xethercatTestDcSyncTimeout(int* pass, int* fail)
                     "SYNC 超时文本带「从站 0」与「超时」");
     XETHERCAT_CHECK(pass, fail,
                     XEtherCATVirtualSlave_dcLatchWrites(slaves[0]) == 1u &&
-                    slaves[1]->m_dcDelayNs == 520,
+                    XEtherCATSlaveDc_delayNs(XEtherCATVirtualSlave_dc(slaves[1])) == 520,
                     "DC 轮已完成（SYNC 超时才失败）");
     XClassDelete(master);
     XEtherCATVirtualSlave_delete(slaves[0]);
@@ -6305,8 +6306,8 @@ static bool xethercatTestRobustMonitorRecover(int* pass, int* fail)
                     t1 == t0 && t1 == g_xethercatDcClockNs,
                     "恢复重写 0x0920：1 号系统时间等于参考时钟（= M）");
     XETHERCAT_CHECK(pass, fail,
-                    slaves[1]->m_dcDelayNs == info.m_dcDelayNs &&
-                    slaves[1]->m_dcDelayNs != 0,
+                    XEtherCATSlaveDc_delayNs(XEtherCATVirtualSlave_dc(slaves[1])) == info.m_dcDelayNs &&
+                    XEtherCATSlaveDc_delayNs(XEtherCATVirtualSlave_dc(slaves[1])) != 0,
                     "恢复重写 0x0928 传播延时（等于启动期算出的值，非 0）");
     xethercatTestPumpMs(60);
     XETHERCAT_CHECK(pass, fail, stats->m_cycles > cycles0,
@@ -7963,7 +7964,7 @@ static bool xethercatTestSlaveStack(int* pass, int* fail)
                     xethercatTestSoftEscExchange(&esc, (uint8_t)XEtherCATCommand_ARMW, 1u,
                                                  0x0920u, data, 4u, &wkc, NULL, 0u,
                                                  NULL, NULL) && wkc == 1u &&
-                    esc.m_dcOffsetNs == 0x12345678u,
+                    XEtherCATSlaveDc_offsetNs(XEtherCATSlaveSoftwareEsc_dc(&esc)) == 0x12345678u,
                     "软件 ESC：ARMW 非寻址从站写同一 ADO（0x0920 偏移）");
     memset(out, 0, sizeof(out));
     memset(data, 0, sizeof(data));
@@ -7982,7 +7983,7 @@ static bool xethercatTestSlaveStack(int* pass, int* fail)
                     xethercatTestSoftEscExchange(&esc, (uint8_t)XEtherCATCommand_FRMW,
                                                  0x9999u, 0x0920u, data, 4u, &wkc,
                                                  NULL, 0u, NULL, NULL) && wkc == 1u &&
-                    esc.m_dcOffsetNs == 0xDDCCBBAAu,
+                    XEtherCATSlaveDc_offsetNs(XEtherCATSlaveSoftwareEsc_dc(&esc)) == 0xDDCCBBAAu,
                     "软件 ESC：FRMW 其余支持 DC 的从站写同一 ADO");
     XEtherCATSlaveSoftwareEsc_setDcCapable(&esc, false);
     memset(data, 0, sizeof(data));
@@ -10282,7 +10283,6 @@ static bool xethercatTestClosedLoopBasic(int* pass, int* fail)
     uint8_t out[2];
     uint8_t in[4];
     uint8_t wd;
-    uint16_t wkc;
     bool ok;
 
     XPrintf("========== 21a. 闭环：扫描/两轮配置/过程数据/SDO/SII（产品从站栈） ==========\n");
@@ -10710,7 +10710,6 @@ static bool xethercatTestSlaveObjectWrap(int* pass, int* fail)
     XEtherCATSlaveObject* heap;
     uint8_t frame[XETHERCAT_MAX_MAILBOX];
     uint8_t recv[XETHERCAT_MAX_MAILBOX];
-    uint16_t payload;
     uint16_t service;
     uint16_t got;
     uint64_t value = 0u;
@@ -10826,6 +10825,148 @@ static bool xethercatTestClosedLoop(int* pass, int* fail)
     (void)xethercatTestClosedLoopDc(pass, fail);
     (void)xethercatTestSlaveObjectWrap(pass, fail);
     return (*fail == 0);
+}
+
+/* ==================== 11d：SlaveDc / SlaveEeprom 引擎单元回归 ==================== */
+
+/**
+ * @brief 11d：DC 寄存器引擎与 EEPROM 引擎的直接单元回归。
+ * @details 两引擎是软件 ESC 与虚拟从站共同委托的语义单源（2026-12-15 抽取），
+ *          这里不搭网段、直接构造引擎实例验证寄存器语义——任何一条都能独立
+ *          变红（对应实现口径被改动时）。
+ */
+static bool xethercatTestSlaveEngines(int* pass, int* fail)
+{
+    XEtherCATSlaveDc dc;
+    XEtherCATSlaveEeprom ee;
+    uint16_t siiImage[4];
+    uint8_t b = 0u;
+
+    XPrintf("========== 11d. SlaveDc / SlaveEeprom 引擎单元回归 ==========\n");
+
+    /* ---- 11d-a. DC：锁存与系统时间（RawWrite 模式） ---- */
+    XEtherCATSlaveDc_init(&dc);
+    XETHERCAT_CHECK(pass, fail, !XEtherCATSlaveDc_capable(&dc), "DC 引擎缺省不支持 DC");
+    XEtherCATSlaveDc_setCapable(&dc, true);
+    XEtherCATSlaveDc_setRawNs(&dc, 1000u);
+    XEtherCATSlaveDc_latch(&dc, NULL);
+    (void)XEtherCATSlaveDc_readByte(&dc, 0x0918u, &b);
+    XETHERCAT_CHECK(pass, fail, b == 0xE8u, "0x0918 锁存原始计数低字节（1000=0x3E8）");
+    (void)XEtherCATSlaveDc_readByte(&dc, 0x0900u, &b);
+    XETHERCAT_CHECK(pass, fail, b == 0xE8u, "0x0900 端口锁存 = 原始计数低 32 位（NULL 口径）");
+    XEtherCATSlaveDc_setSysTime(&dc, 5000u);
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_rawNs(&dc) == 5000u,
+                "RawWrite 模式：0x0910 写改原始计数（偏移不动）");
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_systemTime(&dc) == 5000u,
+                "系统时间 = 原始计数 + 偏移（0x0910 读出口径）");
+
+    /* ---- 11d-b. DC：OffsetAdjust 模式与 0x0920 偏移 ---- */
+    XEtherCATSlaveDc_init(&dc);
+    XEtherCATSlaveDc_setCapable(&dc, true);
+    XEtherCATSlaveDc_setSysTimeMode(&dc, XEtherCATSlaveDcSysTime_OffsetAdjust);
+    XEtherCATSlaveDc_setRawNs(&dc, 1000u);
+    XEtherCATSlaveDc_setSysTime(&dc, 7000u);
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_rawNs(&dc) == 1000u,
+                "OffsetAdjust 模式：原始计数不变");
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_offsetNs(&dc) == 6000u,
+                "偏移 = 写入值 − 原始计数（虚拟从端口径）");
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_systemTime(&dc) == 7000u,
+                "0x0910 读回 = 写入值");
+
+    /* ---- 11d-c. DC：事务写副作用 / 计算值区忽略 / 不归引擎字节 ---- */
+    XEtherCATSlaveDc_init(&dc);
+    XEtherCATSlaveDc_setCapable(&dc, true);
+    {
+        uint8_t w[8] = { 0x10u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+        XEtherCATSlaveDc_onWriteTx(&dc, 0x0920u, w, 8u);   /* 0x0920 = 0x10 */
+    }
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_offsetNs(&dc) == 0x10u,
+                "onWriteTx 覆盖 0x0920 → 偏移收口");
+    (void)XEtherCATSlaveDc_writeByte(&dc, 0x0910u, 0xABu);
+    (void)XEtherCATSlaveDc_readByte(&dc, 0x0910u, &b);
+    XETHERCAT_CHECK(pass, fail, b == 0x10u, "计算值区接受写但忽略（0x0910 仍为偏移口径）");
+    XETHERCAT_CHECK(pass, fail, !XEtherCATSlaveDc_writeByte(&dc, 0x092Cu, 0xAAu),
+                "0x092C 不归引擎（委托方回落自己的存储）");
+    {
+        uint8_t w1[1] = { 0x07u };
+        XEtherCATSlaveDc_onWriteTx(&dc, 0x0981u, w1, 1u);
+    }
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_activate(&dc) == 0x07u,
+                "0x0981 同步激活位收口");
+    XEtherCATSlaveDc_setCapable(&dc, false);
+    (void)XEtherCATSlaveDc_readByte(&dc, 0x0910u, &b);
+    XETHERCAT_CHECK(pass, fail, b == 0u, "不支持 DC：0x09xx 读一律 0");
+    XEtherCATSlaveDc_setCapable(&dc, true);
+
+    /* ---- 11d-d. DC：SYNC 脉冲计数纯数学（边界） ---- */
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_pulseCount(999u, 1000u, 500u) == 0u,
+                "now < start → 0 个脉冲");
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_pulseCount(2000u, 1000u, 500u) == 3u,
+                "首拍即计数 1（真机口径）");
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveDc_pulseCount(2000u, 1000u, 0u) == 0u,
+                "周期 0 → 不计数");
+
+    /* ---- 11d-e. EEPROM：状态机推进 / NACK / R64 / 数据窗 ----
+     * @note  BUSY(0x8000)/NACK(0x2000) 在状态字高字节（0x0503）、
+     *        R64(0x0040) 在低字节（0x0502）——按位所在字节分别取。 */
+    XEtherCATSlaveEeprom_init(&ee, siiImage, 4u);
+    siiImage[0] = 0x1234u;
+    siiImage[1] = 0x5678u;
+    XEtherCATSlaveEeprom_setR64(&ee, true);
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    (void)XEtherCATSlaveEeprom_readByte(&ee, 0x0502u, &b);
+    XETHERCAT_CHECK(pass, fail, (b & XETHERCAT_EEPROM_R64) != 0u, "R64 钩子 → 状态字带 R64");
+    XEtherCATSlaveEeprom_setNackLeft(&ee, 0u);   /* 本段不装 NACK：专测 busy 递减 */
+    XEtherCATSlaveEeprom_setBusyReads(&ee, 2u);
+    {
+        /* 命令写布局（引擎 off=0）：data[0]=0x0502 状态低字节、data[1]=命令、
+         * data[2..3]=字地址。CMD_READ = 0x01。 */
+        uint8_t w[4] = { 0x00u, XETHERCAT_EEPROM_CMD_READ, 0x00u, 0x00u };
+        XEtherCATSlaveEeprom_onWriteTx(&ee, 0x0502u, w, 4u);   /* READ，字地址 0 */
+    }
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    (void)XEtherCATSlaveEeprom_readByte(&ee, 0x0503u, &b);
+    XETHERCAT_CHECK(pass, fail, (b & (uint8_t)(XETHERCAT_EEPROM_BUSY >> 8u)) != 0u,
+                "读命令装 busy：第一次状态读带 BUSY");
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    (void)XEtherCATSlaveEeprom_readByte(&ee, 0x0502u, &b);
+    (void)XEtherCATSlaveEeprom_readByte(&ee, 0x0503u, &b);
+    XETHERCAT_CHECK(pass, fail, b == 0u, "busy 递减完毕 → 状态干净");
+    XEtherCATSlaveEeprom_setNackLeft(&ee, 1u);
+    {
+        uint8_t w[2] = { 0x00u, XETHERCAT_EEPROM_CMD_READ };
+        XEtherCATSlaveEeprom_onWriteTx(&ee, 0x0502u, w, 2u);   /* READ 装一次 NACK */
+        w[1] = XETHERCAT_EEPROM_CMD_NOP;                       /* NOP：清 pending NACK */
+        XEtherCATSlaveEeprom_onWriteTx(&ee, 0x0502u, w, 2u);
+    }
+    /* busy(2 次) 排干后第三次状态读才轮到 NACK 位——NOP 已清，读到 0。 */
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    (void)XEtherCATSlaveEeprom_readByte(&ee, 0x0502u, &b);
+    (void)XEtherCATSlaveEeprom_readByte(&ee, 0x0503u, &b);
+    XETHERCAT_CHECK(pass, fail, (b & (uint8_t)(XETHERCAT_EEPROM_NACK >> 8u)) == 0u,
+                "NOP 清掉 pending NACK（不再报出）");
+    XEtherCATSlaveEeprom_setNackLeft(&ee, 1u);
+    {
+        uint8_t w[2] = { 0x00u, XETHERCAT_EEPROM_CMD_READ };
+        XEtherCATSlaveEeprom_onWriteTx(&ee, 0x0502u, w, 2u);   /* READ 不 NOP：NACK 报出 */
+    }
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    XEtherCATSlaveEeprom_onReadTx(&ee, 0x0502u, 1u);
+    (void)XEtherCATSlaveEeprom_readByte(&ee, 0x0503u, &b);
+    XETHERCAT_CHECK(pass, fail, (b & (uint8_t)(XETHERCAT_EEPROM_NACK >> 8u)) != 0u,
+                "未 NOP 的对照：NACK 真的报出（缺它上一条恒绿）");
+    (void)XEtherCATSlaveEeprom_readByte(&ee, 0x0508u, &b);
+    XETHERCAT_CHECK(pass, fail, b == 0x34u, "0x0508 数据窗按字地址取镜像低字节（0x1234）");
+    (void)XEtherCATSlaveEeprom_writeByte(&ee, 0x0508u, 0x78u);
+    (void)XEtherCATSlaveEeprom_readByte(&ee, 0x0508u, &b);
+    XETHERCAT_CHECK(pass, fail, b == 0x78u, "0x0508 数据写落镜像（读回验证）");
+
+    XPrintf("========== 11d 完成（累计通过 %d / 失败 %d）==========\n", *pass, *fail);
+    return *fail == 0;
 }
 
 bool XEtherCATTest_runAll(void)
@@ -11517,12 +11658,15 @@ bool XEtherCATTest_runAll(void)
     (void)xethercatTestSlaveEmcy(&pass, &fail);
     (void)xethercatTestSlaveWdRegs(&pass, &fail);
 
+    /* ---- 11d. SlaveDc/SlaveEeprom 引擎单元回归（0x0900/0x0500 语义单源） ---- */
+    (void)xethercatTestSlaveEngines(&pass, &fail);
+
     /* ---- 21. S13 闭环：主站 × 产品从站栈（扫描/过程数据/SDO/SII/EMCY/看门狗/DC） ---- */
     (void)xethercatTestClosedLoop(&pass, &fail);
 
 #if XINDUSTRY_CHANNEL_ON
     g_zsDioIo = NULL;
-    XEtherCATZsDioIo_deinit(&zsIo);
+    XClassDeinit((XClass*)&zsIo);
 #endif
 
     XPrintf("========== XEtherCAT 测试完成：通过 %d / 失败 %d ==========\n", pass, fail);

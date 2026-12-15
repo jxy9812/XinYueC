@@ -48,7 +48,8 @@ extern "C" {
 #include "XEtherCATSlaveSii.h"
 #include "XEtherCATSlaveEmcy.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 /** @brief 过程数据快照的字节数（SM2 窗口比它大时只快照前 16 字节）。 */
 #define XETHERCAT_SLAVE_PD_SNAPSHOT 16u
@@ -248,7 +249,7 @@ uint16_t XEtherCATSlave_stateCode(const XEtherCATSlave* slave);
 /** @brief SM1 最近一帧应答的邮箱长度字段（不含 6 字节邮箱头；无应答为 0）。 */
 uint16_t XEtherCATSlave_mailboxLength(const XEtherCATSlave* slave);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */
 
 #ifdef __cplusplus
 }

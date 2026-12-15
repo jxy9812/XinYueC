@@ -1,3 +1,4 @@
+#include "XEtherCATConfig.h"
 #include "XIndustryTest.h"
 #include "XTestMenu.h"
 #include "XAction.h"
@@ -61,7 +62,7 @@ void XTestMenu_XIndustryTest(XTestMenu* root)
 		XTestMenu_addAction(menu, "XIndustryTurbidity 在线浊度仪（mock）"),
 		XIndustryTurbidityTest);
 #endif
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_TEST_ON
 	/* EtherCAT 主站/链路回归（虚拟口 + ZS-DIO 虚拟从站，无硬件）。 */
 	XTestMenu_setActionFunction(
 		XTestMenu_addAction(menu, "XEtherCAT 主站/链路回归（虚拟从站）"),

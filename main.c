@@ -9,6 +9,7 @@
  */
 
 #include "CXinYueConfig.h"
+#include "XEtherCATConfig.h"
 #include "XCoreApplication.h"
 #include "XCommandLineParser.h"
 #include "XCommandLineOption.h"
@@ -176,6 +177,20 @@ static int main_run_test_dispatch(const char* testPath, int subArgc, char** subA
         return XFileTest_runAll() ? 0 : 1;
     if (strcmp(testPath, "xdevice-network") == 0)
         return XDeviceNetworkTest_runAll() ? 0 : 1;
+    /* 百度外网访问：lwIP DNS 解析 www.baidu.com + TCP 80 + HTTP GET（lwip
+     * 后端真跑验证件——依赖 DHCP 租约 + 默认路由 + DNS 随租约学习）。
+     * 人工观察型（HTTP 响应直接打印，无布尔断言），恒 0。 */
+    if (strcmp(testPath, "xsocket-baidu") == 0) {
+        XSocketTest_Baidu();
+        return 0;
+    }
+    /* 百度 HTTPS：XSslSocket（mbedTLS）+ lwIP 传输层——TLS 握手/加密 IO
+     * 全压在 lwip 后端的 TCP 之上，是 lwip+XDeviceEth 链路的最硬外网证明。
+     * 人工观察型，恒 0。 */
+    if (strcmp(testPath, "xsocket-baidu-https") == 0) {
+        XSocketTest_BaiduHttps();
+        return 0;
+    }
     /* UDP 定向收发红线：驱动 UDP 目的地址/connect/源地址修复的回归闸门。 */
     if (strcmp(testPath, "udp-directed") == 0)
         return XUdpDirectedTest_run() == 0 ? 0 : 1;
@@ -451,7 +466,7 @@ static int main_run_test_dispatch(const char* testPath, int subArgc, char** subA
     if (strcmp(testPath, "xcanio") == 0)
         return XCanIoModuleTest_runAll() ? 0 : 1;
 #endif
-#if DEMOTEST_ON && XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#if DEMOTEST_ON && XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_TEST_ON
     /* EtherCAT 主站/链路回归（虚拟口 + ZS-DIO 虚拟从站，无硬件）。 */
     if (strcmp(testPath, "xethercat") == 0)
         return XEtherCATTest_runAll() ? 0 : 1;
@@ -484,7 +499,7 @@ static int main_run_test_dispatch(const char* testPath, int subArgc, char** subA
         /* 中盛 CAN IO 模块回归并入全量闸门（无适配器自动 SKIP 不计失败）。 */
         ok = ok && XCanIoModuleTest_runAll();
 #endif
-#if DEMOTEST_ON && XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#if DEMOTEST_ON && XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_TEST_ON
         /* EtherCAT 主站/链路回归并入全量闸门（虚拟从站，无硬件）。 */
         ok = ok && XEtherCATTest_runAll();
 #endif
@@ -512,7 +527,7 @@ static void main_print_test_list(void)
 #if DEMOTEST_ON && XPROTOCOL_ON && XCAN_ON && XCAN_DEVICE_ON
     XPrintf("  --test xcanio (中盛 IO 模块：位图值类型 + loopback 自环)\n");
 #endif
-#if DEMOTEST_ON && XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#if DEMOTEST_ON && XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_TEST_ON
     XPrintf("  --test xethercat (EtherCAT 主站/链路回归：虚拟口 + ZS-DIO 虚拟从站)\n");
 #endif
     XPrintf("  Test all\n");

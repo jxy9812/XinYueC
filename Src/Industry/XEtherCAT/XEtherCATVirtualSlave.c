@@ -3,9 +3,12 @@
  * @brief      ZS-DIO-R-5A-8-ETHERCAT 虚拟从站实现。
  */
 #include "XEtherCATVirtualSlave.h"
+#include "XEtherCATSlaveDc.h"
+#include "XEtherCATSlaveAl.h"
 #include "XEtherCATFrame.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_VIRTUAL_ON
 
 #include "XMemory.h"
 #include "XPrintf.h"
@@ -166,76 +169,49 @@ static uint64_t xethercatVsRawDcNs(const XEtherCATVirtualSlave* slave)
     return xethercatVsExternalRawNs(slave) - slave->m_dcRawBaseNs;
 }
 
-/** @brief 本地系统时间 = 原始计数 + 系统时间偏移（无符号运算，回绕有定义）。 */
+/** @brief 本地系统时间（引擎口径：原始计数 + 偏移；读前先同步原始计数）。 */
 static uint64_t xethercatVsLocalDcNs(const XEtherCATVirtualSlave* slave)
 {
-    return xethercatVsRawDcNs(slave) + slave->m_dcOffsetNs;
+    /* setRawNs 只刷新引擎内的原始计数缓存，不动从站的逻辑常量性——
+     * 对 const 从站的 DC 读走「先同步缓存再读」口径，去 const 转换收敛在
+     * 这两处（xethercatVsLocalDcNs / xethercatVsDcRegByte）。 */
+    XEtherCATSlaveDc_setRawNs((XEtherCATSlaveDc*)&slave->m_dc,
+                              xethercatVsRawDcNs(slave));
+    return XEtherCATSlaveDc_systemTime(&slave->m_dc);
 }
 
 /**
- * @brief 控制环稳态抽象：把本地系统时间设成 value（偏移 = value - 当前原始计数）。
- * @details 真机写 0x0910 是把写入值送进时间控制环；本模型冻结时间、不模拟
- *          瞬态，按「控制环已收敛」处理（见 XEtherCATVirtualSlave.h 的模型约定）。
- */
-static void xethercatVsSetLocalDcNs(XEtherCATVirtualSlave* slave, uint64_t value)
-{
-    slave->m_dcOffsetNs = value - xethercatVsRawDcNs(slave);
-}
-
-/**
- * @brief 锁存接收时间：写 0x0900（任意数据）让端口 0 = A、端口 1 = R、端口 2/3 = 0。
+ * @brief 同步引擎的原始计数并锁存接收时间：写 0x0900 让端口 0 = A、
+ *        端口 1 = R、端口 2/3 = 0。
  * @details 同时锁存「这一帧在处理单元处的原始本地时间」供 0x0918 读（真机口径，
- *          不含偏移）。不支持 DC 的台不锁存（写不生效）。
+ *          不含偏移）。不支持 DC 的台不锁存（写不生效）。语义收口在
+ *          XEtherCATSlaveDc_latch。
  */
 static void xethercatVsLatchDcTimes(XEtherCATVirtualSlave* slave)
 {
+    uint32_t ports[4] = { 0u, 0u, 0u, 0u };
     uint64_t v = 0u;
-    slave->m_dcReceiveTime[0] = 0u;
-    slave->m_dcReceiveTime[1] = 0u;
-    slave->m_dcReceiveTime[2] = 0u;
-    slave->m_dcReceiveTime[3] = 0u;
-    slave->m_dcLatchedLocalNs = 0u;
-    if (!slave->m_dcCapable) return;
-    /* 锁存的原始本地时间：无时间源时就是 m_localTimeNs（what 2 同口径）。 */
-    slave->m_dcLatchedLocalNs = xethercatVsRawDcNs(slave);
-    if (!slave->m_timeFn) return;
-    slave->m_timeFn(slave->m_timeUser, 0u, slave->m_position, &v);
-    slave->m_dcReceiveTime[0] = (uint32_t)v;
-    slave->m_timeFn(slave->m_timeUser, 1u, slave->m_position, &v);
-    slave->m_dcReceiveTime[1] = (uint32_t)v;
+
+    XEtherCATSlaveDc_setRawNs(&slave->m_dc, xethercatVsRawDcNs(slave));
+    if (!XEtherCATSlaveDc_capable(&slave->m_dc)) return;
+    if (slave->m_timeFn) {
+        slave->m_timeFn(slave->m_timeUser, 0u, slave->m_position, &v);
+        ports[0] = (uint32_t)v;
+        slave->m_timeFn(slave->m_timeUser, 1u, slave->m_position, &v);
+        ports[1] = (uint32_t)v;
+    }
+    XEtherCATSlaveDc_latch(&slave->m_dc, ports);
 }
 
-/** @brief DC 寄存器区（0x0900~0x09FF）逐字节读；不支持 DC 的从站一律 0。 */
+/** @brief DC 寄存器区（0x0900~0x09FF）逐字节读（引擎单源；不归引擎的读 0）。 */
 static uint8_t xethercatVsDcRegByte(const XEtherCATVirtualSlave* slave, uint16_t offset)
 {
-    if (!slave->m_dcCapable) return 0u;
-    if (offset >= 0x0900u && offset < 0x0910u) {
-        uint16_t k = (uint16_t)(offset - 0x0900u);
-        return xethercatVsU32Byte(slave->m_dcReceiveTime[k / 4u], (uint16_t)(k & 3u));
-    }
-    if (offset >= 0x0910u && offset < 0x0918u)
-        return xethercatVsU64Byte(xethercatVsLocalDcNs(slave), (uint16_t)(offset - 0x0910u));
-    if (offset >= 0x0918u && offset < 0x0920u)
-        return xethercatVsU64Byte(slave->m_dcLatchedLocalNs, (uint16_t)(offset - 0x0918u));
-    if (offset >= 0x0920u && offset < 0x0928u)
-        return xethercatVsU64Byte(slave->m_dcOffsetNs, (uint16_t)(offset - 0x0920u));
-    if (offset >= 0x0928u && offset < 0x092Cu)
-        return xethercatVsU32Byte((uint32_t)slave->m_dcDelayNs, (uint16_t)(offset - 0x0928u));
-    if (offset >= 0x092Cu && offset < 0x0930u)
-        return xethercatVsU32Byte(slave->m_dcDriftNs, (uint16_t)(offset - 0x092Cu));
-    if (offset >= 0x0930u && offset < 0x0932u)
-        return xethercatVsU32Byte(slave->m_dcSpeedCountStart, (uint16_t)(offset - 0x0930u));
-    if (offset >= 0x0934u && offset < 0x0936u)
-        return xethercatVsU32Byte(slave->m_dcTimeFilter, (uint16_t)(offset - 0x0934u));
-    if (offset == 0x0980u) return slave->m_dcCyclicUnitControl;
-    if (offset == 0x0981u) return slave->m_dcSyncActivate;
-    if (offset >= 0x0990u && offset < 0x0998u)
-        return xethercatVsU64Byte(slave->m_dcSync0StartNs, (uint16_t)(offset - 0x0990u));
-    if (offset >= 0x09A0u && offset < 0x09A4u)
-        return xethercatVsU32Byte(slave->m_dcCycle0Ns, (uint16_t)(offset - 0x09A0u));
-    if (offset >= 0x09A4u && offset < 0x09A8u)
-        return xethercatVsU32Byte(slave->m_dcCycle1Ns, (uint16_t)(offset - 0x09A4u));
-    return 0u;
+    uint8_t b = 0u;
+
+    XEtherCATSlaveDc_setRawNs((XEtherCATSlaveDc*)&slave->m_dc,
+                              xethercatVsRawDcNs(slave));
+    (void)XEtherCATSlaveDc_readByte(&slave->m_dc, offset, &b);
+    return b;
 }
 
 /**
@@ -250,11 +226,11 @@ static uint8_t xethercatVsDcRegByte(const XEtherCATVirtualSlave* slave, uint16_t
 static bool xethercatVsDcRegWrite(XEtherCATVirtualSlave* slave, uint16_t offset,
                                   const uint8_t* data, uint16_t len)
 {
-    /* 观察钩子：覆盖 0x0900 的写次数（含不支持 DC 的台；主站跳过 DC 轮时应为 0）。 */
+    /* Observer hook: count of writes covering 0x0900 (including stations without DC; used by tests). */
     if ((uint32_t)offset <= 0x0900u && (uint32_t)offset + (uint32_t)len > 0x0900u)
         ++slave->m_dcLatchWrites;
-    if (!slave->m_dcCapable) return true;
-    /* 测试钩子：这六类 DC 配置写不执行、这次写不计入 WKC。 */
+    if (!XEtherCATSlaveDc_capable(&slave->m_dc)) return true;
+    /* Test hook: these DC config writes do not execute and do not count into WKC. */
     if (slave->m_dcConfigFail != 0u) {
         uint16_t a = offset;
         uint16_t b = (uint16_t)(offset + len);
@@ -263,7 +239,7 @@ static bool xethercatVsDcRegWrite(XEtherCATVirtualSlave* slave, uint16_t offset,
             (a <= 0x09A0u && b > 0x09A0u) || (a <= 0x09A4u && b > 0x09A4u))
             return false;
     }
-    /* 测试钩子：SYNC 激活写不执行、不计 WKC（不影响 DC 轮的 0x0920/0x0928）。 */
+    /* Test hook: SYNC activation writes do not execute and do not count into WKC. */
     if (slave->m_dcSyncFail != 0u) {
         uint16_t a = offset;
         uint16_t b = (uint16_t)(offset + len);
@@ -272,59 +248,13 @@ static bool xethercatVsDcRegWrite(XEtherCATVirtualSlave* slave, uint16_t offset,
             (a <= 0x09A4u && b > 0x09A4u))
             return false;
     }
-    /* 任何覆盖 0x0900 的写都锁存接收时间（SOEM 用 BWR 0x0900 让全部从站锁存）。 */
+    /* Latch in this station's port convention (timeFn A/R times; without a time source, ports = 0),
+     * then all field writes are consolidated in engine onWriteTx (0x0910 = OffsetAdjust mode). */
+    XEtherCATSlaveDc_setRawNs(&slave->m_dc, xethercatVsRawDcNs(slave));
     if ((uint32_t)offset <= 0x0900u && (uint32_t)offset + (uint32_t)len > 0x0900u)
         xethercatVsLatchDcTimes(slave);
-    if ((uint32_t)offset <= 0x0910u && (uint32_t)offset + (uint32_t)len > 0x0910u) {
-        uint16_t k = (uint16_t)(0x0910u - offset);
-        uint64_t v = 0u;
-        if ((uint16_t)(len - k) >= 8u) v = xethercatVsReadU64(data + k);
-        else if ((uint16_t)(len - k) >= 4u) v = (uint64_t)XEtherCAT_readU32(data + k);
-        xethercatVsSetLocalDcNs(slave, v);
-    }
-    if ((uint32_t)offset <= 0x0920u && (uint32_t)offset + (uint32_t)len > 0x0920u) {
-        uint16_t k = (uint16_t)(0x0920u - offset);
-        uint64_t v = 0u;
-        if ((uint16_t)(len - k) >= 8u) v = xethercatVsReadU64(data + k);
-        else if ((uint16_t)(len - k) >= 4u) v = (uint64_t)XEtherCAT_readU32(data + k);
-        /* 真机口径：0x0920 存的就是系统时间偏移（本地时间 = 原始计数 + 偏移）。 */
-        slave->m_dcOffsetNs = v;
-    }
-    if ((uint32_t)offset <= 0x0928u && (uint32_t)offset + (uint32_t)len > 0x0928u) {
-        uint16_t k = (uint16_t)(0x0928u - offset);
-        if ((uint16_t)(len - k) >= 4u)
-            slave->m_dcDelayNs = (int32_t)XEtherCAT_readU32(data + k);
-    }
-    /* 0x092C 在真机只读：接受写但保持 0（m_dcDriftNs 不再被写）。 */
-    if ((uint32_t)offset <= 0x0930u && (uint32_t)offset + (uint32_t)len > 0x0930u) {
-        uint16_t k = (uint16_t)(0x0930u - offset);
-        if ((uint16_t)(len - k) >= 2u) slave->m_dcSpeedCountStart = XEtherCAT_readU16(data + k);
-    }
-    if ((uint32_t)offset <= 0x0934u && (uint32_t)offset + (uint32_t)len > 0x0934u) {
-        uint16_t k = (uint16_t)(0x0934u - offset);
-        if ((uint16_t)(len - k) >= 2u) slave->m_dcTimeFilter = XEtherCAT_readU16(data + k);
-    }
-    if ((uint32_t)offset <= 0x0980u && (uint32_t)offset + (uint32_t)len > 0x0980u) {
-        uint16_t k = (uint16_t)(0x0980u - offset);
-        slave->m_dcCyclicUnitControl = data[k];
-    }
-    if ((uint32_t)offset <= 0x0981u && (uint32_t)offset + (uint32_t)len > 0x0981u) {
-        uint16_t k = (uint16_t)(0x0981u - offset);
-        slave->m_dcSyncActivate = data[k];
-    }
-    if ((uint32_t)offset <= 0x0990u && (uint32_t)offset + (uint32_t)len > 0x0990u) {
-        uint16_t k = (uint16_t)(0x0990u - offset);
-        if ((uint16_t)(len - k) >= 8u)
-            slave->m_dcSync0StartNs = xethercatVsReadU64(data + k);
-    }
-    if ((uint32_t)offset <= 0x09A0u && (uint32_t)offset + (uint32_t)len > 0x09A0u) {
-        uint16_t k = (uint16_t)(0x09A0u - offset);
-        if ((uint16_t)(len - k) >= 4u) slave->m_dcCycle0Ns = XEtherCAT_readU32(data + k);
-    }
-    if ((uint32_t)offset <= 0x09A4u && (uint32_t)offset + (uint32_t)len > 0x09A4u) {
-        uint16_t k = (uint16_t)(0x09A4u - offset);
-        if ((uint16_t)(len - k) >= 4u) slave->m_dcCycle1Ns = XEtherCAT_readU32(data + k);
-    }
+    XEtherCATSlaveDc_setRawNs(&slave->m_dc, xethercatVsRawDcNs(slave));
+    XEtherCATSlaveDc_onWriteTx(&slave->m_dc, offset, data, len);
     return true;
 }
 
@@ -359,7 +289,7 @@ static uint8_t xethercatVsRegByte(const XEtherCATVirtualSlave* slave, uint16_t o
                                                          : ((slave->m_ramSize >> 8) & 0xFFu));
     /* 0x0008 特性：bit2 = 支持分布式时钟（ET1100 Table 70）。 */
     if (offset == 0x0008u || offset == 0x0009u) {
-        uint16_t features = slave->m_dcCapable ? XETHERCAT_FEATURE_DC : 0u;
+        uint16_t features = XEtherCATSlaveDc_capable(&slave->m_dc) ? XETHERCAT_FEATURE_DC : 0u;
         return (uint8_t)(offset == 0x0008u ? (features & 0xFFu)
                                            : ((features >> 8) & 0xFFu));
     }
@@ -451,8 +381,8 @@ static void xethercatVsApplyLinking(XEtherCATVirtualSlave* slave)
 
 static void xethercatVsHandleAlControl(XEtherCATVirtualSlave* slave, uint16_t value)
 {
-    uint8_t target = (uint8_t)(value & XETHERCAT_AL_STATE_MASK);
-    uint8_t current = (uint8_t)(slave->m_alStatus & XETHERCAT_AL_STATE_MASK);
+    uint8_t target = XEtherCATSlaveAl_targetState(value);
+    uint8_t current = XEtherCATSlaveAl_targetState(slave->m_alStatus);
     uint16_t errCode = 0x001Du; /* 无效状态切换/配置不完整 */
     bool ok = false;
 
@@ -470,18 +400,18 @@ static void xethercatVsHandleAlControl(XEtherCATVirtualSlave* slave, uint16_t va
 
     /* 测试钩子：被拒状态的写（含 ACK 位）一律重新置错误位与固定状态码。 */
     if (slave->m_rejectState != 0u && target == slave->m_rejectState) {
-        slave->m_alStatus = (uint16_t)(target | XETHERCAT_AL_ERROR_BIT);
+        slave->m_alStatus = XEtherCATSlaveAl_withErrorBit(target);
         slave->m_alStatusCode = 0x001Du;
         return;
     }
     if ((value & XETHERCAT_AL_ACK_ERROR) != 0u) {
         /* 确认错误：只清错误位/状态码，不改变状态。 */
-        slave->m_alStatus = (uint16_t)(slave->m_alStatus & (uint16_t)~XETHERCAT_AL_ERROR_BIT);
+        slave->m_alStatus = XEtherCATSlaveAl_clearErrorBit(slave->m_alStatus);
         slave->m_alStatusCode = 0u;
         return;
     }
     if (target == current) {
-        slave->m_alStatus = (uint16_t)(slave->m_alStatus & (uint16_t)~XETHERCAT_AL_ERROR_BIT);
+        slave->m_alStatus = XEtherCATSlaveAl_clearErrorBit(slave->m_alStatus);
         return;
     }
     switch (target) {
@@ -525,7 +455,7 @@ static void xethercatVsHandleAlControl(XEtherCATVirtualSlave* slave, uint16_t va
         /* 成功的状态切换解除 forceAlState 的输出抑制（恢复序列写 INIT 即解除）。 */
         slave->m_forceInhibitOutputs = 0u;
     } else {
-        slave->m_alStatus = (uint16_t)(target | XETHERCAT_AL_ERROR_BIT);
+        slave->m_alStatus = XEtherCATSlaveAl_withErrorBit(target);
         slave->m_alStatusCode = errCode;
     }
 }
@@ -1610,7 +1540,7 @@ uint32_t XEtherCATVirtualSlave_exchange(void* user, const uint8_t* frame, uint32
         case (uint8_t)XEtherCATCommand_ARMW:
         case (uint8_t)XEtherCATCommand_FRMW:
             /* 读多写命令只由支持 DC 的从站参与（不支持 DC 的台不读不写不计 WKC）。 */
-            match = slave->m_dcCapable != 0u;
+            match = XEtherCATSlaveDc_capable(&slave->m_dc);
             break;
         default:
             break;
@@ -1704,7 +1634,9 @@ void XEtherCATVirtualSlave_init(XEtherCATVirtualSlave* slave)
     slave->m_alStatus = (uint16_t)XEtherCATState_Init;
     slave->m_alStatusCode = 0u;
     /* 缺省支持分布式时钟（施工单：既有测试的启动流程会多出 DC 轮）。 */
-    slave->m_dcCapable = 1u;
+    XEtherCATSlaveDc_setCapable(&slave->m_dc, true);
+    XEtherCATSlaveDc_setSysTimeMode(&slave->m_dc,
+                                    XEtherCATSlaveDcSysTime_OffsetAdjust);
     slave->m_dcConfigFail = 0u;
     /* 上电后 EEPROM 缺省归 PDI（SOEM 启动序列要先写 2 再写 0 拿回主站）。 */
     slave->m_eepromCfg = 1u;
@@ -1787,8 +1719,6 @@ bool XEtherCATVirtualSlave_isOperational(const XEtherCATVirtualSlave* slave)
 
 void XEtherCATVirtualSlave_reset(XEtherCATVirtualSlave* slave)
 {
-    uint32_t i;
-
     if (!slave) return;
     /* AL 状态机回上电态：INIT、状态码 0、输出抑制清。 */
     slave->m_alStatus = (uint16_t)XEtherCATState_Init;
@@ -1829,18 +1759,10 @@ void XEtherCATVirtualSlave_reset(XEtherCATVirtualSlave* slave)
     slave->m_watchdogPdi = 0u;
     slave->m_watchdogSm = 0u;
     /* DC 寄存器回缺省；原始计数从 0 重新计（记下 reset 这一刻的网段时间）。 */
-    slave->m_dcLatchedLocalNs = 0u;
-    slave->m_dcOffsetNs = 0u;
-    slave->m_dcSync0StartNs = 0u;
-    for (i = 0u; i < 4u; ++i) slave->m_dcReceiveTime[i] = 0u;
-    slave->m_dcDelayNs = 0;
-    slave->m_dcDriftNs = 0u;
-    slave->m_dcSpeedCountStart = 0u;
-    slave->m_dcTimeFilter = 0u;
-    slave->m_dcCycle0Ns = 0u;
-    slave->m_dcCycle1Ns = 0u;
-    slave->m_dcCyclicUnitControl = 0u;
-    slave->m_dcSyncActivate = 0u;
+    XEtherCATSlaveDc_init(&slave->m_dc);
+    XEtherCATSlaveDc_setCapable(&slave->m_dc, true);
+    XEtherCATSlaveDc_setSysTimeMode(&slave->m_dc,
+                                    XEtherCATSlaveDcSysTime_OffsetAdjust);
     slave->m_dcRawBaseNs = xethercatVsExternalRawNs(slave);
 }
 
@@ -2115,7 +2037,12 @@ void XEtherCATVirtualSlave_setLocalTimeNs(XEtherCATVirtualSlave* slave, uint64_t
 
 void XEtherCATVirtualSlave_setDcCapable(XEtherCATVirtualSlave* slave, bool capable)
 {
-    if (slave) slave->m_dcCapable = capable ? 1u : 0u;
+    if (slave) XEtherCATSlaveDc_setCapable(&slave->m_dc, capable);
+}
+
+const XEtherCATSlaveDc* XEtherCATVirtualSlave_dc(const XEtherCATVirtualSlave* slave)
+{
+    return slave ? &slave->m_dc : NULL;
 }
 
 void XEtherCATVirtualSlave_setDcConfigFail(XEtherCATVirtualSlave* slave, bool fail)
@@ -2152,7 +2079,10 @@ void XEtherCATVirtualSlave_adjustDcOffsetNs(XEtherCATVirtualSlave* slave, int32_
 {
     if (!slave) return;
     /* 无符号加法：负增量按补码回绕，本地时间随之后移/前移。 */
-    slave->m_dcOffsetNs = slave->m_dcOffsetNs + (uint64_t)(int64_t)deltaNs;
+    XEtherCATSlaveDc_setRawNs(&slave->m_dc, xethercatVsRawDcNs(slave));
+    XEtherCATSlaveDc_setOffsetNs(&slave->m_dc,
+                                 XEtherCATSlaveDc_offsetNs(&slave->m_dc) +
+                                 (uint64_t)(int64_t)deltaNs);
 }
 
 uint32_t XEtherCATVirtualSlave_dcLatchWrites(const XEtherCATVirtualSlave* slave)
@@ -2166,18 +2096,18 @@ static uint32_t xethercatVsSyncCount(const XEtherCATVirtualSlave* slave, uint8_t
 {
     uint64_t local;
     uint64_t start;
-    if (!slave || !slave->m_dcCapable) return 0u;
-    if ((slave->m_dcSyncActivate & actBit) == 0u || cycleNs == 0u) return 0u;
+    if (!slave || !XEtherCATSlaveDc_capable(&slave->m_dc)) return 0u;
+    if ((XEtherCATSlaveDc_activate(&slave->m_dc) & actBit) == 0u || cycleNs == 0u) return 0u;
     local = xethercatVsLocalDcNs(slave);
-    start = slave->m_dcSync0StartNs;
-    if (local < start) return 0u;
-    return (uint32_t)((local - start) / cycleNs + 1u);
+    start = XEtherCATSlaveDc_sync0StartNs(&slave->m_dc);
+    return XEtherCATSlaveDc_pulseCount(local, start, cycleNs);
 }
 
 uint32_t XEtherCATVirtualSlave_sync0Count(const XEtherCATVirtualSlave* slave)
 {
     if (!slave) return 0u;
-    return xethercatVsSyncCount(slave, XETHERCAT_DC_ACT_SYNC0, slave->m_dcCycle0Ns);
+    return xethercatVsSyncCount(slave, XETHERCAT_DC_ACT_SYNC0,
+                                XEtherCATSlaveDc_cycle0Ns(XEtherCATVirtualSlave_dc(slave)));
 }
 
 uint32_t XEtherCATVirtualSlave_sync1Count(const XEtherCATVirtualSlave* slave)
@@ -2185,8 +2115,9 @@ uint32_t XEtherCATVirtualSlave_sync1Count(const XEtherCATVirtualSlave* slave)
     if (!slave) return 0u;
     /* 真机口径：SYNC1 周期为 0 时跟随 SYNC0（用 SYNC0 周期推算脉冲数）。 */
     return xethercatVsSyncCount(slave, XETHERCAT_DC_ACT_SYNC1,
-                                slave->m_dcCycle1Ns != 0u ? slave->m_dcCycle1Ns
-                                                          : slave->m_dcCycle0Ns);
+                                XEtherCATSlaveDc_cycle1Ns(XEtherCATVirtualSlave_dc(slave)) != 0u
+                                    ? XEtherCATSlaveDc_cycle1Ns(XEtherCATVirtualSlave_dc(slave))
+                                    : XEtherCATSlaveDc_cycle0Ns(XEtherCATVirtualSlave_dc(slave)));
 }
 
 /* ==================== 事件轨迹 API ==================== */
@@ -2218,4 +2149,4 @@ bool XEtherCATVirtualSlave_traceOverflowed(const XEtherCATVirtualSlave* slave)
     return slave && slave->m_traceOverflow != 0u;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_VIRTUAL_ON */

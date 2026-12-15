@@ -8,7 +8,8 @@
  */
 #include "XEtherCATSlaveEmcy.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 #include <string.h>
 
@@ -102,4 +103,4 @@ uint8_t XEtherCATSlaveEmcy_nextCounter(XEtherCATSlaveEmcy* emcy)
     return emcy->m_counter;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */

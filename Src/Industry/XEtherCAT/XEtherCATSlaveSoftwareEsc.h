@@ -42,8 +42,11 @@ extern "C" {
 #include "XEtherCATSlave_config.h"
 #include "XEtherCATSlaveEsc.h"
 #include "XEtherCATSlaveOd.h"
+#include "XEtherCATSlaveDc.h"
+#include "XEtherCATSlaveEeprom.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 /** @brief ZS-DIO 演示布局：SM2（输出过程数据）物理起始 0x1100。 */
 #define XETHERCAT_SLAVE_DEMO_OUTPUT_ADDR 0x1100u
@@ -74,21 +77,11 @@ typedef struct XEtherCATSlaveSoftwareEsc {
     uint16_t m_alControl;                         /**< 0x0120 AL 控制（最近写入值，含 ACK 位）。 */
     uint16_t m_alStatus;                          /**< 0x0130 AL 状态（S11 状态机维护）。 */
     uint16_t m_alStatusCode;                      /**< 0x0134 AL 状态码。 */
-    uint16_t m_eepromAddr;                        /**< 0x0504 当前 EEPROM 字地址。 */
-    uint16_t m_eepromStatus;                      /**< 0x0502 最近一次状态读锁存值。 */
-    uint16_t m_eepromBusyLeft;                    /**< 剩余“忙”状态读次数。 */
-    uint16_t m_eepromBusyReads;                   /**< 每条读命令产生的忙状态读次数（钩子）。 */
-    uint16_t m_eepromNackLeft;                    /**< 剩余 NACK 次数（钩子）。 */
-    uint8_t  m_eepromCfg;                         /**< 0x0500 EEPROM 配置值。 */
-    uint8_t  m_eepromPendingNack;                 /**< 1 = 下一次状态读报 NACK，报出即清。 */
-    uint8_t  m_eepromR64;                         /**< 1 = 状态字带 R64（数据读 8 字节）。 */
-    uint8_t  m_dcCapable;                         /**< 1 = 支持 DC（0x0008 bit2）。 */
+    XEtherCATSlaveDc m_dc;                        /**< DC 寄存器引擎（0x0900~0x09FF 语义单源）。 */
+    XEtherCATSlaveEeprom m_eeprom;                /**< EEPROM 寄存器引擎（借用 m_sii）。 */
     uint8_t  m_mailboxPending;                    /**< 1 = SM0 收到一帧邮箱数据（S11 取）。 */
     uint8_t  m_processDataSeen;                   /**< 1 = 读过/写过过程数据窗口（OP 门槛）。 */
-    uint8_t  m_reserved1[2];                      /**< 对齐。 */
-    uint64_t m_localTimeNs;                       /**< 本地 DC 原始计数（测试钩子注入）。 */
-    uint64_t m_dcLatchNs;                         /**< 0x0918：写 0x0900 那一帧锁存的本地时间。 */
-    uint64_t m_dcOffsetNs;                        /**< 0x0920 系统时间偏移。 */
+    uint8_t  m_reserved1[3];                      /**< 对齐。 */
     uint64_t m_framesProcessed;                   /**< 处理的 EtherCAT 帧数。 */
     uint64_t m_wkc;                               /**< 本站累加的工作计数。 */
     uint64_t m_outputEvents;                      /**< LRW/LWR 命中输出 FMMU 的事务数（协议层取走后比对）。 */
@@ -186,10 +179,16 @@ void XEtherCATSlaveSoftwareEsc_setDcCapable(XEtherCATSlaveSoftwareEsc* esc, bool
 /** @brief 测试钩子：注入本地 DC 原始计数（0x0900 写锁存、0x0918 读回）。 */
 void XEtherCATSlaveSoftwareEsc_setLocalTime(XEtherCATSlaveSoftwareEsc* esc, uint64_t ns);
 
+/** @brief 取本地 DC 原始计数（引擎的 raw；协议层时间源出口）。 */
+uint64_t XEtherCATSlaveSoftwareEsc_localTimeNs(const XEtherCATSlaveSoftwareEsc* esc);
+
+/** @brief 取 DC 引擎（借用；测试断言 0x0920/0x0981 等语义用）。 */
+const XEtherCATSlaveDc* XEtherCATSlaveSoftwareEsc_dc(const XEtherCATSlaveSoftwareEsc* esc);
+
 /** @brief LRW/LWR 命中输出 FMMU 的事务计数（协议层的输出映射事件源）。 */
 uint64_t XEtherCATSlaveSoftwareEsc_outputEvents(const XEtherCATSlaveSoftwareEsc* esc);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */
 
 #ifdef __cplusplus
 }

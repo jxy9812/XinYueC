@@ -51,8 +51,8 @@ XCLASS_DEFINE_ENUM(XAbstractNetIoRing, UnregisterEvent),  /**< 注销事件源 *
 XCLASS_DEFINE_ENUM(XAbstractNetIoRing, DispatchCQEntry),  /**< 分发一条 CQ 完成事件到应用层 */
 XCLASS_DEFINE_ENUM(XAbstractNetIoRing, WaitForEvents),    /**< 阻塞等待事件(超时返回),由平台后端重载 */
 XCLASS_DEFINE_ENUM(XAbstractNetIoRing, WakeUp),           /**< 唤醒阻塞中的 WaitForEvents,由平台后端重载 */
-XCLASS_DEFINE_ENUM(XAbstractNetIoRing, RegisterPassiveOsFd), /**< 注册裸 OS fd 为被动可读事件源（见下方 API 注） */
-XCLASS_DEFINE_ENUM(XAbstractNetIoRing, UnregisterPassiveOsFd), /**< 注销裸 OS fd 被动事件源（对称通道） */
+XCLASS_DEFINE_ENUM(XAbstractNetIoRing, RegisterPassiveWaitable), /**< 注册平台可等待内核就绪对象为被动事件源（见下方 API 注；2026-12-15 由 RegisterPassiveOsFd(int) 合一而来） */
+XCLASS_DEFINE_ENUM(XAbstractNetIoRing, UnregisterPassiveWaitable), /**< 注销被动等待令牌事件源（对称通道） */
 XCLASS_DEFINE_END(XAbstractNetIoRing)
 
 /* ================================================================
@@ -282,47 +282,52 @@ void XAbstractNetIoRing_dispatchCQEntry_base(XAbstractNetIoRing* ring, const XAb
 void XAbstractNetIoRing_waitForEvents_base(XAbstractNetIoRing* ring, int timeoutMs);
 
 /**
- * @brief 把一个**裸 OS 文件描述符**注册为「被动可读事件源」（虚函数）
- * @param  ring 事件环实例指针
- * @param  osFd  裸 OS fd（如 evdev 输入设备的 /dev/input/event0）
- * @param  notify 就绪回调（可为 NULL）；就绪时以 osFd 为参数调用一次
- * @return true=注册成功；false=失败（该后端不支持或 fd 无效）
- * @details 与 RegisterEvent 的区别（**两套编号空间，勿混用**）：
- *          - RegisterEvent 收 **XFd**（fd 表槽位号，框架内部编号空间）；
- *          - 本 API 收**裸 OS fd**（内核编号空间），供平台层把「自己打开
- *            的设备 fd」交给事件环——fbdev 触摸泵持有的 evdev fd 即属此类
- *            （它不在 XFd 表里，套用 RegisterEvent 会注册到错误的槽位）。
- *
- *          语义：fd 可读时**唤醒阻塞中的事件循环**（与 socket notifier
+ * @brief 把一个「平台可等待内核就绪对象」（等待令牌）注册为被动事件源（虚函数）
+ * @param  ring  事件环实例指针
+ * @param  token 平台等待令牌（XDeviceEth_waitable() 口径；**内核编号空间，
+ *         与 RegisterEvent 的 XFd 槽位号是两套编号空间，勿混用**）：
+ *         posix = 裸 OS fd（如 evdev 输入设备的 /dev/input/event0——不在
+ *         XFd 表内，套用 RegisterEvent 会注册到错误的槽位）；win32 =
+ *         内核事件 HANDLE（pcap_getevent 口径，经 RegisterWaitForSingleObject
+ *         桥进完成端口）。
+ * @param  notify 就绪回调（可为 NULL）；就绪时以 token 为参调用一次
+ * @return true=注册成功；false=失败（该后端不支持或令牌无效）
+ * @details 语义：令牌就绪时**唤醒阻塞中的事件循环**（与 socket notifier
  *          同款「数据就绪直接唤醒、零轮询延迟」），并回调 notify 通知
  *          属主去读取。属主的读取动作（如 evdev 抽干报文）由属主自己在
- *          回调或后续轮询回调链中完成，本 API 不代为读取。
+ *          回调或后续轮询回调链中完成，本 API 不代为读取。属主回调里
+ *          **必须抽干**（win32 事件在缓冲读空时才复位）⇒ 不抽干 = 忙唤醒。
  *
  * @note  平台实现：
  *          - POSIX epoll 引擎：epoll_ctl(ADD) 纳入等待集；
  *          - POSIX io_uring 引擎：POLL_ADD 提交；
- *          - Windows IOCP 引擎：**无等价语义**，恒返回 false。IOCP 只接纳
- *            与 OVERLAPPED I/O 绑定的 HANDLE，不存在「把一个只读设备 fd
- *            挂进等待集」的原语；Windows 的输入侧本就由窗口消息
- *            （WM_POINTER/WM_MOUSE）驱动、经 XPlatformNativeWindow 的
- *            事件泵进入框架，不需要本通道。返回 false ⇒ 调用方保留
- *            轮询兜底，Windows 行为与本 API 引入前逐位一致。
+ *          - Windows IOCP 引擎：RegisterWaitForSingleObject 桥（IOCP 只接纳
+ *            OVERLAPPED I/O 绑定的句柄，事件就绪由系统等待线程投标记完成包，
+ *            完成分派点在主线程 ⇒ 单线程栈（lwIP NO_SYS=1）的喂食天然落回
+ *            主线程）。令牌归属主所有；注销必须先于属主释放令牌（pcap_close）。
  *          - 其他后端：默认实现返回 false（调用方须保留轮询兜底路径）。
+ *
+ * @par   历史（2026-12-15 合一）：本通道原名 RegisterPassiveOsFd（int 裸 fd），
+ *         与 Windows 侧新增的等待令牌通道语义重复（fd 塞 intptr_t 无损），
+ *         合并为单一 Waitable 通道；posix 引擎内部仍按 int 记账。
  */
-bool XAbstractNetIoRing_registerPassiveOsFd_base(XAbstractNetIoRing* ring,
-                                                  int osFd,
-                                                  void (*notify)(int osFd));
+bool XAbstractNetIoRing_registerPassiveWaitable_base(XAbstractNetIoRing* ring,
+                                                      intptr_t token,
+                                                      void (*notify)(intptr_t token));
 
 /**
- * @brief 从异步后端注销「被动可读 fd」（与 RegisterPassiveOsFd 对称）
- * @param  ring 异步事件环实例指针
- * @param  osFd 此前经 RegisterPassiveOsFd 注册的裸 OS fd
+ * @brief 从异步后端注销「被动等待令牌」事件源（与 RegisterPassiveWaitable 对称）
+ * @param  ring  异步事件环实例指针
+ * @param  token 此前经 RegisterPassiveWaitable 注册的等待令牌
  * @return true=已注销（含「本就未注册」的幂等情形）；false=失败
- * @note  属主关闭 fd 前**必须**先注销：等待集里留一个即将失效的 fd，
- *        会让事件循环在其他 fd 就绪时读到已关闭 fd（EBADF/复用风险）。
+ * @note  属主释放令牌（关闭 fd / pcap_close）前**必须**先注销：等待集里
+ *        留一个即将失效的令牌，会让事件循环在其他令牌就绪时摸到失效对象
+ *        （EBADF/fd 号复用风险）；win32 用 UnregisterWaitEx(等待句柄,
+ *        INVALID_HANDLE_VALUE) 同步等系统等待线程离开，防回调摸已释放的
+ *        属主上下文。
  */
-bool XAbstractNetIoRing_unregisterPassiveOsFd_base(XAbstractNetIoRing* ring,
-                                                    int osFd);
+bool XAbstractNetIoRing_unregisterPassiveWaitable_base(XAbstractNetIoRing* ring,
+                                                        intptr_t token);
 
 /**
  * @brief 唤醒阻塞中的 WaitForEvents(虚函数)

@@ -20,7 +20,8 @@ extern "C" {
 
 #include "XEtherCATTypes.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_ESI_ON
 
 /** @brief 单个 PDO 最多记录的映射条目数。 */
 #ifndef XETHERCAT_ESI_MAX_PDO_ENTRIES

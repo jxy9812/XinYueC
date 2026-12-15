@@ -11,6 +11,8 @@
 #ifndef XETHERCAT_TYPES_H
 #define XETHERCAT_TYPES_H
 
+#include "XEtherCATConfig.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif

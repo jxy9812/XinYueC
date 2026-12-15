@@ -177,12 +177,6 @@ XEtherCATZsDioIo* XEtherCATZsDioIo_create(void)
     return self;
 }
 
-void XEtherCATZsDioIo_deinit(XEtherCATZsDioIo* self)
-{
-    if (!self) return;
-    XClass_Deinit_Parent(XEtherCATIoModule, (XEtherCATIoModule*)self);
-}
-
 const char* XEtherCATZsDioIo_esiText(void)
 {
     return s_zsDioEsiText;

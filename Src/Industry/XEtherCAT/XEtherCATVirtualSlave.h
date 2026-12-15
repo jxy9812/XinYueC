@@ -31,8 +31,10 @@ extern "C" {
 #endif
 
 #include "XEtherCATTypes.h"
+#include "XEtherCATSlaveDc.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_VIRTUAL_ON
 
 /** @brief 虚拟从站最多支持的 SM 数（与 ESC 寄存器布局一致）。 */
 #define XETHERCAT_VIRTUAL_SM_COUNT 4u
@@ -198,23 +200,11 @@ typedef struct XEtherCATVirtualSlave {
     XEtherCATVirtualTimeFn m_timeFn;  /**< 时间源；NULL = 用 m_localTimeNs 当原始计数。 */
     void* m_timeUser;                 /**< 时间源上下文。 */
     uint64_t m_localTimeNs;           /**< 无时间源时的原始 DC 计数。 */
-    uint64_t m_dcLatchedLocalNs;      /**< 0x0918：写 0x0900 那一帧锁存的原始本地时间（不含偏移）。 */
-    uint64_t m_dcOffsetNs;            /**< 0x0920 系统时间偏移；本地时间 = 原始计数 + 偏移。 */
-    uint64_t m_dcSync0StartNs;        /**< 0x0990 SYNC0 起始时间。 */
-    uint32_t m_dcReceiveTime[4];      /**< 0x0900/04/08/0C 锁存的接收时间。 */
-    int32_t  m_dcDelayNs;             /**< 0x0928 传播延时。 */
-    uint32_t m_dcDriftNs;             /**< 0x092C 系统时间差（真机只读；模型恒 0）。 */
-    uint16_t m_dcSpeedCountStart;     /**< 0x0930 速度计数启动（存即可）。 */
-    uint16_t m_dcTimeFilter;          /**< 0x0934 时间滤波（存即可）。 */
-    uint32_t m_dcCycle0Ns;            /**< 0x09A0 SYNC0 周期。 */
-    uint32_t m_dcCycle1Ns;            /**< 0x09A4 SYNC1 周期。 */
+    XEtherCATSlaveDc m_dc;            /**< DC 寄存器引擎（0x0900~0x09FF 语义单源；OffsetAdjust 模式）。 */
     uint32_t m_dcLatchWrites;         /**< 观察：覆盖 0x0900 的写次数（含不支持 DC 的台；测试用）。 */
     uint16_t m_dcDropWriteReg;        /**< 测试钩子：对该寄存器的定向 FPWR 整帧不应答（0 = 关）。 */
     uint16_t m_dcDropBwrReg;          /**< 测试钩子：对该寄存器的 BWR 整帧不应答（0 = 关）。 */
     uint16_t m_dcWkcExtra;            /**< 测试钩子：DC 区定向 FPWR 额外加的工作计数（0 = 关）。 */
-    uint8_t  m_dcCyclicUnitControl;   /**< 0x0980 周期单元控制。 */
-    uint8_t  m_dcSyncActivate;        /**< 0x0981 同步激活（bit0/1/2）。 */
-    uint8_t  m_dcCapable;             /**< 1 = 支持 DC（0x0008 bit2 = 1；缺省 true）。 */
     uint8_t  m_dcConfigFail;          /**< 测试钩子：DC 配置写不执行且不计 WKC。 */
     uint8_t  m_dcSyncFail;            /**< 测试钩子：SYNC 激活写不执行且不计 WKC。 */
     uint8_t  m_dcReadFail;            /**< 测试钩子：0x0910 的读不执行且不计 WKC。 */
@@ -549,6 +539,9 @@ void XEtherCATVirtualSlave_setLocalTimeNs(XEtherCATVirtualSlave* slave, uint64_t
  *          不支持 DC 的从站不参与 ARMW/FRMW（不读、不写、不计 WKC）。
  */
 void XEtherCATVirtualSlave_setDcCapable(XEtherCATVirtualSlave* slave, bool capable);
+
+/** @brief DC 寄存器引擎（借用；0x0920/0x0981/0x0928 断言的读出口）。 */
+const XEtherCATSlaveDc* XEtherCATVirtualSlave_dc(const XEtherCATVirtualSlave* slave);
 
 /**
  * @brief 测试钩子：打开后对 0x0920/0x0928/0x0981/0x0990/0x09A0/0x09A4 的写

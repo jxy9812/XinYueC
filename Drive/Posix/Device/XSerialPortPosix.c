@@ -341,7 +341,7 @@ void XDeviceSerialPort_platformClose(XFd fd)
  * 被动 fd 回调只带**裸 OS fd**（与 XFd 编号空间不同）⇒ 回调按裸 fd
  * 反查 XFd 表里的 owner 上下文。
  * ================================================================ */
-static void xserialPosixReadableNotify(int osFd)
+static void xserialPosixReadableNotify(intptr_t osFd)
 {
     /* 被动 fd 回调只带裸 OS fd（与框架 XFd 是两套编号空间）⇒ 经框架 fd
      * 表反查属主：XFd 的 m_deviceCtx 存本平台上下文，其裸 OS fd 字段即
@@ -368,7 +368,7 @@ bool XDeviceSerialPort_platformArmReadable(XFd fd,
     if (!context || context->m_nativeFd < 0 || !notify) return false;
     ring = XAbstractNetIoRing_global();
     if (!ring) return false;
-    if (!XAbstractNetIoRing_registerPassiveOsFd_base(
+    if (!XAbstractNetIoRing_registerPassiveWaitable_base(
             ring, context->m_nativeFd, xserialPosixReadableNotify))
         return false;   /* 后端不支持被动 fd（io_uring 无 multishot 且一次性
                          * 形态也失败）⇒ 调用方保留定时器轮询兜底。 */
@@ -384,7 +384,7 @@ void XDeviceSerialPort_platformDisarmReadable(XFd fd)
     if (!context || !context->m_base.m_readableNotify) return;
     ring = XAbstractNetIoRing_global();
     if (ring && context->m_nativeFd >= 0)
-        XAbstractNetIoRing_unregisterPassiveOsFd_base(ring, context->m_nativeFd);
+        XAbstractNetIoRing_unregisterPassiveWaitable_base(ring, context->m_nativeFd);
     context->m_base.m_readableNotify = NULL;
     context->m_base.m_readableCtx = NULL;
 }

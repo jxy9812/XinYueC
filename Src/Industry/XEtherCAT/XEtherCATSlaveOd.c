@@ -11,7 +11,8 @@
  */
 #include "XEtherCATSlaveOd.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 #include <string.h>
 
@@ -287,4 +288,4 @@ void XEtherCATSlaveOd_setIdentity(XEtherCATSlaveOdState* state, uint32_t vendorI
     state->m_serialNo = serialNo;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */

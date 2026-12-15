@@ -1,21 +1,26 @@
 ﻿/**
  * @file XDeviceNetwork_lwip_posix.c
- * @brief lwIP Linux/macOS/BSD 平台 TAP/TUN 虚拟网卡实现
+ * @brief lwIP Linux 平台 TAP 虚拟网卡实现（数据面统一走 XDeviceEth）
  *
  * 对标 Windows XDeviceNetwork_lwip_win32.c（Npcap 虚拟网卡实现）。
  *
  * 核心功能：
- *   1. 创建 TAP 虚拟网卡（Linux: /dev/net/tun，macOS: utun）
+ *   1. 经 XDeviceEth（kind=TAP：/dev/net/tun + TUNSETIFF IFF_TAP|IFF_NO_PI）
+ *      打开 TAP 虚拟网卡——收发与 L2 会话统一走 XDeviceEth 门面（与
+ *      EtherCAT 主站同层、同一平台后端）
  *   2. 创建回环网卡 lo0 (127.0.0.1)
- *   3. 枚举物理网卡，为每个创建 lwIP netif
+ *   3. 为每个 TAP 创建 lwIP netif
  *   4. 对可发送数据包的网卡启用 DHCP 客户端
- *   5. 使用 XRandomGenerator 生成随机 MAC 地址，避免与真实网卡冲突
+ *   5. 使用 XRandomGenerator 生成随机 MAC 地址（lwIP 侧 ARP 应答用）
  *
- * Linux 实现依赖内核 TUN/TAP 驱动（CONFIG_TUN），
- * macOS 使用 utun 接口。
+ * 依赖内核 TUN/TAP 驱动（CONFIG_TUN）；TAP 口不存在时由 TUNSETIFF 创建
+ * （需 root/CAP_NET_ADMIN）。仅 Linux——utun/BSD 分支随数据面统一退役
+ * （XDeviceEth posix 后端只覆盖 Linux）。旧的 LWIP_USE_PHYSICAL（libpcap
+ * 直连物理网卡）模式已退役（2026-12-15）：Linux 物理网卡如需 lwIP 直连，
+ * 用 XDeviceEth kind=PACKET + 混杂（AF_PACKET），不再引入 libpcap 依赖。
  */
 
-#if defined(__linux__) || defined(__APPLE__) || defined(__BSD__)
+#if defined(__linux__)
 
 #include "XNetwork_config.h"
 #if defined(XNETWORK_USE_LWIP)
@@ -29,7 +34,6 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
-#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -37,21 +41,9 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <ifaddrs.h>
-
-#ifdef __linux__
-#include <linux/if_tun.h>
-#include <linux/if_ether.h>
-#include <linux/if_link.h>
-#endif
-
-#ifdef __APPLE__
-#include <net/if_utun.h>
-#include <sys/kern_control.h>
-#include <sys/sys_domain.h>
-#endif
 
 #include "XDeviceNetwork.h"
+#include "XDeviceEth.h"
 
 /* 仅供 lwIP 平台网卡实现使用；不暴露到 XDeviceNetwork 公共头。 */
 struct netif* XDeviceNetworkLwip_platform_init(void);
@@ -77,7 +69,6 @@ void XDeviceNetworkLwip_pollPcap(void);
 #include "lwip/dns.h"
 #include "lwip/tcpip.h"
 #include "lwip/pbuf.h"
-/* #include <pcap.h> moved to physical NIC section */
 #include "netif/ethernet.h"
 
 /* Netif input function */
@@ -92,28 +83,24 @@ void XDeviceNetworkLwip_pollPcap(void);
  *
  * 选择一种模式（取消注释即可）：
  *   - LWIP_USE_DHCP:        DHCP 模式（默认），使用主机预先创建的 TAP 设备 + dnsmasq
- *   - LWIP_USE_STATIC_IP:   静态 IP 模式，自动创建 TAP 设备
- *   - LWIP_USE_PHYSICAL:    物理网卡模式，直接操作物理网卡（如 ens33），
- *                           与 Windows Npcap 行为一致，性能最佳
+ *   - LWIP_USE_STATIC_IP:   静态 IP 模式，自动创建 TAP 设备（显式命名 tap0..tap3）
  *
- * 注意：三种模式只能启用一种，同时启用多个或都不启用会触发编译错误。
+ * 数据面统一经 XDeviceEth（kind=TAP，/dev/net/tun + IFF_TAP|IFF_NO_PI）。
+ * 旧的 LWIP_USE_PHYSICAL（libpcap 直连物理网卡）模式已退役（2026-12-15）：
+ * 物理网卡直连用 XDeviceEth kind=PACKET + 混杂（AF_PACKET），不再引入
+ * libpcap 依赖。
+ *
+ * 注意：两种模式只能启用一种，同时启用多个或都不启用会触发编译错误。
  * ================================================================ */
 #define LWIP_USE_DHCP
 //#define LWIP_USE_STATIC_IP
-//#define LWIP_USE_PHYSICAL
 
 /* 互斥检查：确保且仅启用一种模式 */
 #if defined(LWIP_USE_DHCP) && defined(LWIP_USE_STATIC_IP)
 #error "XDeviceNetwork_lwip_posix: 不能同时启用 LWIP_USE_DHCP 和 LWIP_USE_STATIC_IP"
 #endif
-#if defined(LWIP_USE_DHCP) && defined(LWIP_USE_PHYSICAL)
-#error "XDeviceNetwork_lwip_posix: 不能同时启用 LWIP_USE_DHCP 和 LWIP_USE_PHYSICAL"
-#endif
-#if defined(LWIP_USE_STATIC_IP) && defined(LWIP_USE_PHYSICAL)
-#error "XDeviceNetwork_lwip_posix: 不能同时启用 LWIP_USE_STATIC_IP 和 LWIP_USE_PHYSICAL"
-#endif
-#if !defined(LWIP_USE_DHCP) && !defined(LWIP_USE_STATIC_IP) && !defined(LWIP_USE_PHYSICAL)
-#error "XDeviceNetwork_lwip_posix: 必须启用 LWIP_USE_DHCP、LWIP_USE_STATIC_IP 或 LWIP_USE_PHYSICAL 中的一种"
+#if !defined(LWIP_USE_DHCP) && !defined(LWIP_USE_STATIC_IP)
+#error "XDeviceNetwork_lwip_posix: 必须启用 LWIP_USE_DHCP 或 LWIP_USE_STATIC_IP 中的一种"
 #endif
 
 /* ================================================================
@@ -133,21 +120,7 @@ void XDeviceNetworkLwip_pollPcap(void);
 #define LWIP_TAP_DEVICE_NAME   "lwip0"
 #endif
 
-/* ================================================================
- * 物理网卡配置（仅 LWIP_USE_PHYSICAL 模式使用）
- * ================================================================ */
-#ifdef LWIP_USE_PHYSICAL
-/* 物理网卡名称（如 ens33、eth0、wlan0 等） */
-#define LWIP_PHYSICAL_IF_NAME  "ens33"
-/* 每组数据包批量处理的最大数量 */
-#define LWIP_PHYSICAL_BATCH_MAX  64
-/* 物理网卡上下文最大数量 */
-#define LWIP_PHYSICAL_MAX_ADAPTERS  4
-#endif
-
-
 #define TAP_MAX_ADAPTERS    8
-#define TAP_READ_TIMEOUT_MS 10
 #define TAP_MTU             1500
 
 /* ================================================================
@@ -156,8 +129,7 @@ void XDeviceNetworkLwip_pollPcap(void);
 
 typedef struct tap_ctx_t {
     struct netif* netif;         /* lwIP 网络接口 */
-    int           tap_fd;        /* TAP 设备文件描述符 */
-    int           sock_fd;       /* 控制套接字（用于 ioctl） */
+    XFd           fd;            /* 统一 L2 帧口（XDeviceEth，kind=TAP） */
     char          if_name[IFNAMSIZ]; /* 接口名称 (tap0, tap1, ...) */
     char          winDesc[64];   /* 描述字符串 */
     bool          canSend;       /* 是否可以发送数据包 */
@@ -194,62 +166,15 @@ static void   gen_lwip_mac(uint8_t* mac);
  */
 static void gen_lwip_mac(uint8_t* mac)
 {
-    for (int i = 0; i < 6; i++) {
-        mac[i] = (uint8_t)XRandomGenerator_system();
-    }
-    mac[0] = (mac[0] & 0xFE) | 0x02;
+    /* 安全随机数填充（对齐 win32 版；此前误用单例指针截断——六字节全同）。 */
+    XRandomGenerator_fillSecure(mac, 6);
+    mac[0] = (uint8_t)((mac[0] & 0xFE) | 0x02);
 }
 
-#ifdef __linux__
-/**
- * @brief 创建 Linux TAP 虚拟网卡
- */
-static int tap_create(char* ifName, size_t ifNameSize)
-{
-    /* 先尝试打开已有的 TAP 设备（DHCP 模式下由主机创建） */
-    int fd = open("/dev/net/tun", O_RDWR);
-    if (fd < 0) {
-        LWIP_DBG("[TAP] 无法打开 /dev/net/tun: %s\n", strerror(errno));
-        LWIP_DBG("[TAP] 请确保内核已加载 tun 模块 (modprobe tun)\n");
-        return -1;
-    }
-
-    struct ifreq ifr;
-    XMemset(&ifr, 0, sizeof(ifr));
-    ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
-
-#if defined(LWIP_USE_DHCP)
-    /* DHCP 模式：使用主机预先创建的 TAP 设备 */
-    strncpy(ifr.ifr_name, LWIP_TAP_DEVICE_NAME, IFNAMSIZ - 1);
-#elif defined(LWIP_USE_STATIC_IP)
-    /* 静态 IP 模式：让内核自动分配设备名称（tap0, tap1, ...） */
-    /* ifr.ifr_name 保持为空，内核自动分配 */
-#endif
-
-    if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
-        LWIP_DBG("[TAP] ioctl(TUNSETIFF) 失败: %s\n", strerror(errno));
-        close(fd);
-        return -1;
-    }
-
-    strncpy(ifName, ifr.ifr_name, ifNameSize - 1);
-    ifName[ifNameSize - 1] = '\0';
-
-    /* 设置 MTU */
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock >= 0) {
-        XMemset(&ifr, 0, sizeof(ifr));
-        strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1);
-        ifr.ifr_mtu = TAP_MTU;
-        if (ioctl(sock, SIOCSIFMTU, &ifr) < 0) {
-            LWIP_DBG("[TAP] 设置 MTU 失败: %s\n", strerror(errno));
-        }
-        close(sock);
-    }
-
-    LWIP_DBG("[TAP] 创建虚拟网卡: %s (fd=%d)\n", ifName, fd);
-    return fd;
-}
+/* ================================================================
+ * 主机侧 TAP 环境策略（IP/UP 配置；帧收发已统一走 XDeviceEth，见
+ * platform_init 的 XDeviceEth_open——tap_create 不再存在）
+ * ================================================================ */
 
 static void tap_set_iface_addr(const char* ifName, const char* ipStr, const char* maskStr)
 {
@@ -304,89 +229,13 @@ static void tap_delete(const char* ifName)
     close(sock);
 }
 
-#elif defined(__APPLE__)
-
-static int tap_create(char* ifName, size_t ifNameSize)
-{
-    for (int i = 0; i < 4; i++) {
-        struct sockaddr_ctl sc;
-        struct ctl_info ctlInfo;
-        int fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
-        if (fd < 0) continue;
-
-        XMemset(&ctlInfo, 0, sizeof(ctlInfo));
-        strncpy(ctlInfo.ctl_name, UTUN_CONTROL_NAME, sizeof(ctlInfo.ctl_name));
-        if (ioctl(fd, CTLIOCGINFO, &ctlInfo) < 0) {
-            close(fd);
-            continue;
-        }
-
-        XMemset(&sc, 0, sizeof(sc));
-        sc.sc_id = ctlInfo.ctl_id;
-        sc.sc_unit = i + 1;
-        sc.sc_family = AF_SYSTEM;
-        sc.ss_len = sizeof(sc);
-        if (connect(fd, (struct sockaddr*)&sc, sizeof(sc)) < 0) {
-            close(fd);
-            continue;
-        }
-
-        snprintf(ifName, ifNameSize, "utun%d", i + 1);
-        LWIP_DBG("[TAP] 创建虚拟网卡: %s (fd=%d)\n", ifName, fd);
-        return fd;
-    }
-    LWIP_DBG("[TAP] 无法创建 utun 接口\n");
-    return -1;
-}
-
-static void tap_set_iface_addr(const char* ifName, const char* ipStr, const char* maskStr)
-{
-    (void)ifName; (void)ipStr; (void)maskStr;
-}
-
-static void tap_delete(const char* ifName)
-{
-    (void)ifName;
-}
-
-#else
-/* BSD 通用 */
-
-static int tap_create(char* ifName, size_t ifNameSize)
-{
-    int fd = open("/dev/tap0", O_RDWR);
-    if (fd < 0) {
-        LWIP_DBG("[TAP] 无法打开 /dev/tap0: %s\n", strerror(errno));
-        return -1;
-    }
-    strncpy(ifName, "tap0", ifNameSize - 1);
-    ifName[ifNameSize - 1] = '\0';
-    return fd;
-}
-
-static void tap_set_iface_addr(const char* ifName, const char* ipStr, const char* maskStr)
-{
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd), "ifconfig %s inet %s netmask %s up 2>/dev/null",
-             ifName, ipStr, maskStr);
-    system(cmd);
-}
-
-static void tap_delete(const char* ifName)
-{
-    char cmd[128];
-    snprintf(cmd, sizeof(cmd), "ifconfig %s down 2>/dev/null", ifName);
-    system(cmd);
-}
-#endif /* platform selection */
-
 /* ================================================================
  * 测试发送能力
  * ================================================================ */
 
-static bool test_tap_send(int tapFd)
+static bool test_tap_send(XFd fd)
 {
-    if (tapFd < 0) return false;
+    if (fd == XFD_INVALID) return false;
 
     uint8_t testFrame[60];
     XMemset(testFrame, 0, sizeof(testFrame));
@@ -395,12 +244,11 @@ static bool test_tap_send(int tapFd)
     testFrame[12] = 0x08;                 /* 以太网类型：IPv4 */
     testFrame[13] = 0x00;
 
-    ssize_t n = write(tapFd, testFrame, sizeof(testFrame));
-    if (n < 0) {
-        LWIP_DBG("[TAP] 发送测试失败: %s\n", strerror(errno));
+    if (!XDeviceEth_send(fd, testFrame, sizeof(testFrame), 0)) {
+        LWIP_DBG("[TAP] 发送测试失败\n");
         return false;
     }
-    LWIP_DBG("[TAP] 发送测试成功: 写入 %zd 字节\n", n);
+    LWIP_DBG("[TAP] 发送测试成功: 写入 %u 字节\n", (unsigned)sizeof(testFrame));
     return true;
 }
 
@@ -438,7 +286,7 @@ static err_t tap_link_output(struct netif* netif, struct pbuf* p)
             break;
         }
     }
-    if (!ctx || ctx->tap_fd < 0) return ERR_IF;
+    if (!ctx || ctx->fd == XFD_INVALID) return ERR_IF;
 
     /* A TAP write is one complete Ethernet frame.  pbuf chains commonly
      * split link/IP/TCP headers and payload; writing every segment separately
@@ -447,12 +295,28 @@ static err_t tap_link_output(struct netif* netif, struct pbuf* p)
     if (p->tot_len == 0 || p->tot_len > sizeof(frame)) return ERR_BUF;
     if (pbuf_copy_partial(p, frame, p->tot_len, 0) != p->tot_len) return ERR_BUF;
 
-    ssize_t n = write(ctx->tap_fd, frame, p->tot_len);
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return ERR_BUF;
-        return ERR_IF;
+    /* 统一 L2 发送（非阻塞；队列满等失败统一按 ERR_IF 回，lwIP 重传兜底）。 */
+    if (!XDeviceEth_send(ctx->fd, frame, (uint32_t)p->tot_len, 0)) return ERR_IF;
+    return ERR_OK;
+}
+
+/* dispatchBatch 逐帧回调：帧 -> pbuf -> netif。TAP 无需软 MAC 过滤：
+ * 读到的即主机写入本口的帧（无回环、无混杂问题）。 */
+static void tapif_input_callback(void* user, const uint8_t* data, uint32_t len)
+{
+    tap_ctx_t* ctx = (tap_ctx_t*)user;
+    struct pbuf* p;
+
+    if (!ctx || !ctx->netif || !data || len < 14u) return;
+    p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
+    if (!p) return;
+    if (pbuf_take(p, data, (u16_t)len) == ERR_OK) {
+        if (ctx->netif->input(p, ctx->netif) != ERR_OK) {
+            pbuf_free(p);
+        }
+    } else {
+        pbuf_free(p);
     }
-    return n == p->tot_len ? ERR_OK : ERR_IF;
 }
 
 #if !LWIP_HAVE_LOOPIF
@@ -474,119 +338,6 @@ static void tap_status_callback(struct netif* netif)
              netif->name[0], netif->name[1], netif->num,
              netif_is_up(netif), netif_is_link_up(netif));
 }
-
-/* ================================================================
- * 物理网卡上下文（仅 LWIP_USE_PHYSICAL 模式）
- * ================================================================ */
-#ifdef LWIP_USE_PHYSICAL
-#include <pcap.h>
-
-typedef struct {
-    pcap_t*       pcap;         /* libpcap 句柄 */
-    struct netif* netif;        /* lwIP 网络接口 */
-    uint8_t       mac[6];       /* 物理网卡 MAC 地址 */
-    char          ifName[IFNAMSIZ]; /* 接口名称 */
-    char          desc[64];     /* 描述 */
-    bool          canSend;      /* 是否可以发送 */
-    bool          dhcpEnabled;  /* 是否已启用 DHCP */
-    uint32_t      dhcpStartTime;/* DHCP 启动时间 */
-    int           index;        /* 上下文索引 */
-} physical_ctx_t;
-
-static physical_ctx_t g_physCtxs[LWIP_PHYSICAL_MAX_ADAPTERS];
-static int g_physCtxCount = 0;
-
-/* pcap 数据包回调：将收到的以太网帧喂入 lwIP */
-static void pcapif_input_callback(u_char* user, const struct pcap_pkthdr* hdr, const u_char* data)
-{
-    physical_ctx_t* ctx = (physical_ctx_t*)user;
-    if (!ctx || !ctx->netif || !hdr || !data || hdr->len < 14) return;
-
-    /* MAC 过滤：只接收发往本机或广播/多播的包 */
-    const uint8_t* dstMac = data;
-    bool forUs = false;
-    if (dstMac[0] & 0x01) {
-        forUs = true; /* 广播或多播 */
-    } else if (XMemcmp(dstMac, ctx->mac, 6) == 0) {
-        forUs = true; /* 发往本机 */
-    }
-    if (!forUs) return;
-
-    struct pbuf* p = pbuf_alloc(PBUF_RAW, hdr->len, PBUF_POOL);
-    if (!p) return;
-
-    if (pbuf_take(p, data, hdr->len) == ERR_OK) {
-        if (ctx->netif->input(p, ctx->netif) != ERR_OK) {
-            pbuf_free(p);
-        }
-    } else {
-        pbuf_free(p);
-    }
-}
-
-/* 物理网卡输出回调：将 lwIP 的 pbuf 通过 pcap 发送 */
-static err_t phys_link_output(struct netif* netif, struct pbuf* p)
-{
-    physical_ctx_t* ctx = NULL;
-    for (int i = 0; i < g_physCtxCount; i++) {
-        if (g_physCtxs[i].netif == netif) {
-            ctx = &g_physCtxs[i];
-            break;
-        }
-    }
-    if (!ctx || !ctx->pcap) return ERR_IF;
-
-    /* 将 pbuf 数据拼接到连续缓冲区 */
-    uint8_t buf[2048];
-    u16_t offset = 0;
-    for (struct pbuf* q = p; q && offset < sizeof(buf); q = q->next) {
-        u16_t copyLen = (q->len <= sizeof(buf) - offset) ? q->len : (u16_t)(sizeof(buf) - offset);
-        XMemcpy(buf + offset, q->payload, copyLen);
-        offset += copyLen;
-    }
-    if (offset == 0) return ERR_BUF;
-
-    if (pcap_inject(ctx->pcap, buf, offset) == -1) {
-        return ERR_IF;
-    }
-    return ERR_OK;
-}
-
-/* 物理网卡初始化回调 */
-static err_t phys_if_init(struct netif* netif)
-{
-    netif->name[0] = 'e';
-    netif->name[1] = 'n';
-    netif->hwaddr_len = 6;
-    netif->mtu = 1500;
-    netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET;
-    netif->output = etharp_output;
-    netif->linkoutput = phys_link_output;
-    LWIP_DBG("[物理网卡] 初始化: %c%c%d MAC=%02X:%02X:%02X:%02X:%02X:%02X\n",
-             netif->name[0], netif->name[1], netif->num,
-             netif->hwaddr[0], netif->hwaddr[1], netif->hwaddr[2],
-             netif->hwaddr[3], netif->hwaddr[4], netif->hwaddr[5]);
-    return ERR_OK;
-}
-
-/* 获取物理网卡 MAC 地址 */
-static bool get_interface_mac(const char* ifName, uint8_t* mac)
-{
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) return false;
-    struct ifreq ifr;
-    XMemset(&ifr, 0, sizeof(ifr));
-    strncpy(ifr.ifr_name, ifName, IFNAMSIZ - 1);
-    if (ioctl(fd, SIOCGIFHWADDR, &ifr) < 0) {
-        close(fd);
-        return false;
-    }
-    close(fd);
-    XMemcpy(mac, ifr.ifr_hwaddr.sa_data, 6);
-    return true;
-}
-
-#endif /* LWIP_USE_PHYSICAL */
 
 /* ================================================================
  * 平台初始化
@@ -631,93 +382,10 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
     }
 #endif
 
-#ifdef LWIP_USE_PHYSICAL
-    /* 第二步：打开物理网卡 */
-    {
-        LWIP_DBG("[物理网卡] 开始打开物理网卡 %s...\n", LWIP_PHYSICAL_IF_NAME);
-
-        if (!get_interface_mac(LWIP_PHYSICAL_IF_NAME, g_physCtxs[0].mac)) {
-            LWIP_DBG("[物理网卡] 获取 MAC 地址失败\n");
-            return g_loopbackNetif;
-        }
-        XMemcpy(g_physCtxs[0].ifName, LWIP_PHYSICAL_IF_NAME, sizeof(LWIP_PHYSICAL_IF_NAME));
-
-        char errbuf[PCAP_ERRBUF_SIZE];
-        pcap_t* pcap = pcap_open_live(LWIP_PHYSICAL_IF_NAME, 65536, 1, 10, errbuf);
-        if (!pcap) {
-            LWIP_DBG("[物理网卡] pcap_open_live 失败: %s\n", errbuf);
-            return g_loopbackNetif;
-        }
-        /* 设置 BPF 过滤：只捕获发往本机 MAC、广播和多播的包 */
-        {
-            struct bpf_program bpf;
-            char filter[256];
-            snprintf(filter, sizeof(filter),
-                "ether dst %02x:%02x:%02x:%02x:%02x:%02x or ether broadcast or ether multicast",
-                g_physCtxs[0].mac[0], g_physCtxs[0].mac[1],
-                g_physCtxs[0].mac[2], g_physCtxs[0].mac[3],
-                g_physCtxs[0].mac[4], g_physCtxs[0].mac[5]);
-            if (pcap_compile(pcap, &bpf, filter, 1, PCAP_NETMASK_UNKNOWN) == 0) {
-                pcap_setfilter(pcap, &bpf);
-                pcap_freecode(&bpf);
-                LWIP_DBG("[物理网卡] BPF 过滤已设置: %s\n", filter);
-            } else {
-                LWIP_DBG("[物理网卡] BPF 编译失败: %s\n", pcap_geterr(pcap));
-            }
-        }
-
-
-        struct netif* n = (struct netif*)XMalloc_System(sizeof(struct netif));
-        if (!n) {
-            pcap_close(pcap);
-            return g_loopbackNetif;
-        }
-        XMemset(n, 0, sizeof(struct netif));
-        XMemcpy(n->hwaddr, g_physCtxs[0].mac, 6);
-
-        ip4_addr_t ipaddr, netmask, gw;
-        IP4_ADDR(&ipaddr, 0, 0, 0, 0);
-        IP4_ADDR(&netmask, 0, 0, 0, 0);
-        IP4_ADDR(&gw, 0, 0, 0, 0);
-
-        struct netif* result = netif_add(n, &ipaddr, &netmask, &gw, NULL,
-                                         phys_if_init, XNETIF_INPUT_FN);
-        if (result) {
-            g_physCtxs[0].netif = result;
-            g_physCtxs[0].pcap = pcap;
-            g_physCtxs[0].index = 0;
-            snprintf(g_physCtxs[0].desc, sizeof(g_physCtxs[0].desc),
-                     "PHYS-%s", LWIP_PHYSICAL_IF_NAME);
-            g_physCtxCount = 1;
-
-            netif_set_up(result);
-            netif_set_link_up(result);
-            netif_set_status_callback(result, NULL);
-
-            if (g_loopbackNetif) {
-                netif_set_default(result);
-                g_defaultLwipNetif = result;
-                XDeviceNetworkLwip_setDefaultNetif(result);
-            }
-            LWIP_DBG("[物理网卡] 创建成功: %c%c%d (if_name=%s)\n",
-                     result->name[0], result->name[1], result->num,
-                     LWIP_PHYSICAL_IF_NAME);
-        } else {
-            LWIP_DBG("[物理网卡] netif_add 失败\n");
-            XFree_System(n);
-            pcap_close(pcap);
-        }
-    }
-
-    /* 物理网卡模式：返回物理网卡 */
-    if (g_physCtxCount > 0 && g_physCtxs[0].netif) {
-        return g_physCtxs[0].netif;
-    }
-    if (g_loopbackNetif) return g_loopbackNetif;
-    return NULL;
-}
-#else
-    /* 第二步：创建 TAP 虚拟网卡 */
+    /* 第二步：经 XDeviceEth（kind=TAP）打开 TAP 虚拟网卡。
+     * 口不存在时 TUNSETIFF 创建（需 root/CAP_NET_ADMIN）；DHCP 模式用主机
+     * 预建口（lwip0），静态模式显式命名 tap0..tapN（已附着的口 open 失败，
+     * 直接换下一个名字）。 */
     int tapCount = 0;
 #if defined(LWIP_USE_DHCP)
     /* DHCP 模式：只使用一个 TAP 设备（由主机预先创建） */
@@ -728,18 +396,40 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
 #endif
     for (int i = 0; i < TAP_MAX_ADAPTERS && tapCount < TAP_MAX_CREATE; i++) {
         tap_ctx_t* ctx = &g_tapCtxs[tapCount];
-        XMemset(ctx, 0, sizeof(tap_ctx_t));
-
         char ifName[IFNAMSIZ];
-        int fd = tap_create(ifName, sizeof(ifName));
-        if (fd < 0) break;
+        XDeviceEthOpenOptions ethOptions;
+        XString* devTarget;
+        int openErr = 0;
+        XFd ethFd;
 
-        ctx->tap_fd = fd;
+        XMemset(ctx, 0, sizeof(tap_ctx_t));
+        ctx->fd = XFD_INVALID;
+
+#if defined(LWIP_USE_DHCP)
+        (void)i;
+        snprintf(ifName, sizeof(ifName), "%s", LWIP_TAP_DEVICE_NAME);
+#else
+        snprintf(ifName, sizeof(ifName), "tap%d", tapCount);
+#endif
+
+        devTarget = XString_create_utf8(ifName);
+        XDeviceEthOpenOptions_init(&ethOptions);
+        if (devTarget) ethOptions.m_base.m_target = devTarget;
+        ethOptions.m_kind = XDEVICE_ETH_KIND_TAP;
+        ethOptions.m_etherType = 0u;   /* 不限协议（TAP fd 收主机写入的全部帧） */
+        ethFd = XDeviceEth_open(&ethOptions, &openErr);
+        XClassDelete(devTarget);
+        if (ethFd == XFD_INVALID) {
+            LWIP_DBG("[TAP] XDeviceEth_open(%s) 失败 (err=%d)；需内核加载 tun "
+                     "模块且具备 root/CAP_NET_ADMIN\n", ifName, openErr);
+            break;
+        }
+
+        ctx->fd = ethFd;
         strncpy(ctx->if_name, ifName, sizeof(ctx->if_name) - 1);
         ctx->if_name[sizeof(ctx->if_name) - 1] = '\0';
         snprintf(ctx->winDesc, sizeof(ctx->winDesc), "TAP-%s", ifName);
         ctx->index = tapCount;
-        ctx->sock_fd = socket(AF_INET, SOCK_DGRAM, 0);
 
         /* 设置主机侧 TAP 接口 IP 地址 */
         tap_set_iface_addr(ifName, "192.168.200.1", "255.255.255.0");
@@ -771,13 +461,13 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
             } else {
                 LWIP_DBG("[TAP] netif_add 失败\n");
                 XFree_System(n);
-                close(fd);
-                ctx->tap_fd = -1;
+                XDeviceEth_close(ctx->fd);
+                ctx->fd = XFD_INVALID;
             }
         } else {
             LWIP_DBG("[TAP] XMalloc_System 分配 netif 失败\n");
-            close(fd);
-            ctx->tap_fd = -1;
+            XDeviceEth_close(ctx->fd);
+            ctx->fd = XFD_INVALID;
         }
     }
 
@@ -828,7 +518,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
             struct netif* n = ctx->netif;
             if (!n) continue;
 
-            ctx->canSend = test_tap_send(ctx->tap_fd);
+            ctx->canSend = test_tap_send(ctx->fd);
             if (!ctx->canSend) {
                 LWIP_DBG("[DHCP] %c%c%d (%s) 发送测试失败，跳过 DHCP\n",
                          n->name[0], n->name[1], n->num, ctx->winDesc);
@@ -850,9 +540,6 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
 
     LWIP_DBG("[平台初始化] 完成\n");
 
-#ifdef LWIP_USE_PHYSICAL
-    if (g_physCtxCount > 0 && g_physCtxs[0].netif) return g_physCtxs[0].netif;
-#endif
     /* The TAP interface is the external lwIP route.  Returning loopback here
      * makes XDeviceNetwork_ensureInitialized() overwrite the TAP default netif,
      * sending DHCP/ARP frames through a non-Ethernet loopback interface. */
@@ -861,39 +548,20 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
     return NULL;
 }
 
-/* 关闭 #else (TAP 模式) 块 */
-#endif /* !LWIP_USE_PHYSICAL */
-
 /* ================================================================
  * 平台清理
  * ================================================================ */
 
 void XDeviceNetworkLwip_platform_deinit(void)
 {
-#ifdef LWIP_USE_PHYSICAL
-    LWIP_DBG("[平台清理] 开始关闭 %d 个物理网卡...\n", g_physCtxCount);
-    for (int i = 0; i < g_physCtxCount; i++) {
-        physical_ctx_t* ctx = &g_physCtxs[i];
-        if (ctx->pcap) {
-            pcap_close(ctx->pcap);
-            ctx->pcap = NULL;
-        }
-    }
-    g_physCtxCount = 0;
-}
-#else
     LWIP_DBG("[平台清理] 开始关闭 %d 个 TAP 虚拟网卡...\n", g_tapCtxCount);
 
     for (int i = 0; i < g_tapCtxCount; i++) {
         tap_ctx_t* ctx = &g_tapCtxs[i];
-        if (ctx->tap_fd >= 0) {
+        if (ctx->fd != XFD_INVALID) {
             tap_delete(ctx->if_name);
-            close(ctx->tap_fd);
-            ctx->tap_fd = -1;
-        }
-        if (ctx->sock_fd >= 0) {
-            close(ctx->sock_fd);
-            ctx->sock_fd = -1;
+            XDeviceEth_close(ctx->fd);
+            ctx->fd = XFD_INVALID;
         }
     }
 
@@ -908,7 +576,6 @@ void XDeviceNetworkLwip_platform_deinit(void)
     g_defaultLwipNetif = NULL;
     LWIP_DBG("[平台清理] 完成\n");
 }
-#endif /* LWIP_USE_PHYSICAL */
 
 /* ================================================================
  * 数据包轮询
@@ -916,45 +583,13 @@ void XDeviceNetworkLwip_platform_deinit(void)
 
 void XDeviceNetworkLwip_pollPcap(void)
 {
-#ifdef LWIP_USE_PHYSICAL
-    /* 物理网卡模式：使用 pcap_dispatch 批量处理 */
-    for (int i = 0; i < g_physCtxCount; i++) {
-        physical_ctx_t* ctx = &g_physCtxs[i];
-        if (!ctx->pcap || !ctx->netif) continue;
-        pcap_dispatch(ctx->pcap, LWIP_PHYSICAL_BATCH_MAX, pcapif_input_callback, (u_char*)ctx);
-    }
-#else
-    /* TAP 模式：逐个轮询 TAP 设备 */
+    /* TAP 模式：经 XDeviceEth 批量抽干（非阻塞 recv 语义到 EAGAIN），
+     * 逐帧喂 lwIP netif；与 win32 的 Npcap pcap_dispatch 同口径。 */
     for (int i = 0; i < g_tapCtxCount; i++) {
         tap_ctx_t* ctx = &g_tapCtxs[i];
-        if (ctx->tap_fd < 0 || !ctx->netif) continue;
-
-        struct pollfd pfd;
-        pfd.fd = ctx->tap_fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-
-        int ret = poll(&pfd, 1, 0);
-        if (ret <= 0) continue;
-
-        if (pfd.revents & POLLIN) {
-            uint8_t buf[2048];
-            ssize_t n = read(ctx->tap_fd, buf, sizeof(buf));
-            if (n <= 0) continue;
-
-            struct pbuf* p = pbuf_alloc(PBUF_RAW, (u16_t)n, PBUF_POOL);
-            if (!p) continue;
-
-            if (pbuf_take(p, buf, (u16_t)n) == ERR_OK) {
-                if (ctx->netif->input(p, ctx->netif) != ERR_OK) {
-                    pbuf_free(p);
-                }
-            } else {
-                pbuf_free(p);
-            }
-        }
+        if (ctx->fd == XFD_INVALID || !ctx->netif) continue;
+        (void)XDeviceEth_dispatchBatch(ctx->fd, tapif_input_callback, ctx, 0);
     }
-#endif
 }
 
 /* ================================================================
@@ -986,4 +621,4 @@ void XDeviceNetworkLwip_setDefaultNetif(struct netif* netif)
 
 #endif /* XNETWORK_USE_LWIP */
 
-#endif /* __linux__ || __APPLE__ || __BSD__ */
+#endif /* __linux__ */

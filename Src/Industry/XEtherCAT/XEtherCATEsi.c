@@ -5,7 +5,8 @@
 #include "XEtherCATEsi.h"
 #include "XEtherCATMaster.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_ESI_ON
 
 #include "XXmlStreamReader.h"
 #include "XFile.h"
@@ -654,4 +655,4 @@ bool XEtherCATEsi_configureMaster(struct XEtherCATMaster* master, const char* pa
     return ok;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_ESI_ON */

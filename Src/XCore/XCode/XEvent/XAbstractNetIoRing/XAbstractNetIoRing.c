@@ -124,27 +124,28 @@ static bool VXAbstractNetIoRing_unregisterEvent(XAbstractNetIoRing* self, XFd fd
     return true;
 }
 
-/* 注册裸 OS fd 为被动可读事件源：默认不支持（返回 false）。
+/* 注册平台可等待内核就绪对象为被动事件源：默认不支持（返回 false）。
  *
- * 基类无从得知后端等待集的实现方式（IOCP 无「被动 fd」等价物、epoll 可
- * epoll_ctl(ADD)、io_uring 需 POLL_ADD），故默认不实现——调用方（fbdev
- * 触摸泵等）据此判定「注册失败 → 保留原有轮询回调链兜底」，行为退化为
- * 本次改造前的口径，不产生功能回退。 */
-static bool VXAbstractNetIoRing_registerPassiveOsFd(XAbstractNetIoRing* self,
-                                                     int osFd,
-                                                     void (*notify)(int osFd)) {
+ * 基类无从得知后端等待集的实现方式（epoll 可 epoll_ctl(ADD)、io_uring 需
+ * POLL_ADD、win32 需 RegisterWaitForSingleObject 桥），故默认不实现——
+ * 调用方（fbdev 触摸泵/串口/lwip netif 等）据此判定「注册失败 → 保留原有
+ * 轮询回调链兜底」，不产生功能回退。posix 裸 fd 与 win32 内核事件 HANDLE
+ * 走同一通道（2026-12-15 由 RegisterPassiveOsFd(int) 合一：fd 塞 intptr_t
+ * 无损，语义同为「平台等待令牌」）。 */
+static bool VXAbstractNetIoRing_registerPassiveWaitable(XAbstractNetIoRing* self,
+                                                         intptr_t token,
+                                                         void (*notify)(intptr_t token)) {
     (void)self;
-    (void)osFd;
+    (void)token;
     (void)notify;
     return false;
 }
 
-/* 注销裸 OS fd 被动事件源：默认幂等成功（本就未注册亦视为成功）。
- * 属主关闭 fd 前调用，确保等待集里不留失效 fd。 */
-static bool VXAbstractNetIoRing_unregisterPassiveOsFd(XAbstractNetIoRing* self,
-                                                       int osFd) {
+/* 注销被动等待令牌事件源：默认幂等成功（本就未注册亦视为成功）。 */
+static bool VXAbstractNetIoRing_unregisterPassiveWaitable(XAbstractNetIoRing* self,
+                                                           intptr_t token) {
     (void)self;
-    (void)osFd;
+    (void)token;
     return true;
 }
 
@@ -281,10 +282,12 @@ XVtable* XAbstractNetIoRing_class_init(void) {
         VXAbstractNetIoRing_dispatchCQEntry,
         VXAbstractNetIoRing_waitForEvents,
         VXAbstractNetIoRing_wakeUp,
-        /* 追加项（2026-10-26）：裸 OS fd 被动注册通道。追加在末尾，
-         * 既有 9 项索引不变（ABI 面零破坏）。 */
-        VXAbstractNetIoRing_registerPassiveOsFd,
-        VXAbstractNetIoRing_unregisterPassiveOsFd
+        /* 追加项（2026-10-26）：被动注册通道。追加在末尾，既有 9 项索引
+         * 不变（ABI 面零破坏）。2026-12-15：RegisterPassiveOsFd(int) 与
+         * Windows 等待令牌通道语义重复（fd 塞 intptr_t 无损），合并为
+         * RegisterPassiveWaitable（原槽位、原索引）。 */
+        VXAbstractNetIoRing_registerPassiveWaitable,
+        VXAbstractNetIoRing_unregisterPassiveWaitable
     };
     XVTABLE_ADD_FUNC_LIST_DEFAULT(table);
 
@@ -458,21 +461,21 @@ void XAbstractNetIoRing_waitForEvents_base(XAbstractNetIoRing* ring, int timeout
         void(*)(XAbstractNetIoRing*, int))(ring, timeoutMs);
 }
 
-bool XAbstractNetIoRing_registerPassiveOsFd_base(XAbstractNetIoRing* ring,
-                                                  int osFd,
-                                                  void (*notify)(int osFd)) {
+bool XAbstractNetIoRing_registerPassiveWaitable_base(XAbstractNetIoRing* ring,
+                                                      intptr_t token,
+                                                      void (*notify)(intptr_t token)) {
     if (ISNULL(ring, "XAbstractNetIoRing") || ISNULL(XClassGetVtable(ring), "Vtable"))
         return false;
-    return XClassGetVirtualFunc(ring, EXAbstractNetIoRing_RegisterPassiveOsFd,
-        bool(*)(XAbstractNetIoRing*, int, void(*)(int)))(ring, osFd, notify);
+    return XClassGetVirtualFunc(ring, EXAbstractNetIoRing_RegisterPassiveWaitable,
+        bool(*)(XAbstractNetIoRing*, intptr_t, void(*)(intptr_t)))(ring, token, notify);
 }
 
-bool XAbstractNetIoRing_unregisterPassiveOsFd_base(XAbstractNetIoRing* ring,
-                                                    int osFd) {
+bool XAbstractNetIoRing_unregisterPassiveWaitable_base(XAbstractNetIoRing* ring,
+                                                        intptr_t token) {
     if (ISNULL(ring, "XAbstractNetIoRing") || ISNULL(XClassGetVtable(ring), "Vtable"))
         return false;
-    return XClassGetVirtualFunc(ring, EXAbstractNetIoRing_UnregisterPassiveOsFd,
-        bool(*)(XAbstractNetIoRing*, int))(ring, osFd);
+    return XClassGetVirtualFunc(ring, EXAbstractNetIoRing_UnregisterPassiveWaitable,
+        bool(*)(XAbstractNetIoRing*, intptr_t))(ring, token);
 }
 
 void XAbstractNetIoRing_wakeUp_base(XAbstractNetIoRing* ring) {

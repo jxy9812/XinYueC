@@ -1,13 +1,13 @@
 /**
- * @file       XDeviceEtherCAT.c
+ * @file       XDeviceEth.c
  * @brief      EtherCAT 二层原始以太网设备门面实现（平台无关）。
- * @details    全部能力委托 XDeviceEtherCAT_platform* 钩子（Drive 侧实现）。
+ * @details    全部能力委托 XDeviceEth_platform* 钩子（Drive 侧实现）。
  *             本文件只做打开选项组装、XFd 生命周期、直接收发转发与 MAC
  *             查询；不包含任何平台头文件/平台 API。
  */
-#include "XDeviceEtherCAT.h"
+#include "XDeviceEth.h"
 
-#if XDEVICE_ON && XDEVICE_ETHERCAT_ON
+#if XDEVICE_ON && XDEVICE_ETH_ON
 
 #include "XMemory.h"
 #include "XFileDescriptor.h"
@@ -20,12 +20,12 @@ static void ethercatSetOpenError(int* error, int code)
     if (error) *error = code;
 }
 
-static XDeviceContext* VXDeviceEtherCAT_open(XDevice* self,
+static XDeviceContext* VXDeviceEth_open(XDevice* self,
                                          const XDeviceOpenOptions* options,
                                          int* error)
 {
-    const XDeviceEtherCATOpenOptions* ethercatOptions;
-    XDeviceEtherCATContext* context;
+    const XDeviceEthOpenOptions* ethercatOptions;
+    XDeviceEthContext* context;
     static const uint8_t broadcast[6] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
 
     (void)self;
@@ -33,9 +33,9 @@ static XDeviceContext* VXDeviceEtherCAT_open(XDevice* self,
         ethercatSetOpenError(error, (int)XDeviceError_InvalidArgument);
         return NULL;
     }
-    ethercatOptions = (const XDeviceEtherCATOpenOptions*)options;
+    ethercatOptions = (const XDeviceEthOpenOptions*)options;
 
-    context = (XDeviceEtherCATContext*)XCalloc_System(1, sizeof(*context));
+    context = (XDeviceEthContext*)XCalloc_System(1, sizeof(*context));
     if (!context) {
         ethercatSetOpenError(error, (int)XDeviceError_OutOfMemory);
         return NULL;
@@ -47,14 +47,14 @@ static XDeviceContext* VXDeviceEtherCAT_open(XDevice* self,
         return NULL;
     }
 
-    context->m_platform = XDeviceEtherCAT_platformCreateContext(ethercatOptions, error);
+    context->m_platform = XDeviceEth_platformCreateContext(ethercatOptions, error);
     if (!context->m_platform) {
         XFd_free(context->m_base.m_fd);
         XFree_System(context);
         return NULL;
     }
-    if (!XDeviceEtherCAT_platformOpen(context->m_platform)) {
-        XDeviceEtherCAT_platformDeleteContext(context->m_platform);
+    if (!XDeviceEth_platformOpen(context->m_platform)) {
+        XDeviceEth_platformDeleteContext(context->m_platform);
         XFd_free(context->m_base.m_fd);
         XFree_System(context);
         if (error && *error == 0) *error = (int)XDeviceError_IoFail;
@@ -66,7 +66,7 @@ static XDeviceContext* VXDeviceEtherCAT_open(XDevice* self,
     if (memcmp(context->m_destinationMac, "\0\0\0\0\0\0", 6u) == 0)
         memcpy(context->m_destinationMac, broadcast, 6u);
     if (memcmp(context->m_sourceMac, "\0\0\0\0\0\0", 6u) == 0)
-        (void)XDeviceEtherCAT_platformGetMac(context->m_platform, context->m_sourceMac);
+        (void)XDeviceEth_platformGetMac(context->m_platform, context->m_sourceMac);
 
     context->m_base.m_device = self;
     context->m_base.m_state = (uint16_t)XDeviceState_Active;
@@ -76,14 +76,14 @@ static XDeviceContext* VXDeviceEtherCAT_open(XDevice* self,
     return &context->m_base;
 }
 
-static void VXDeviceEtherCAT_close(XDevice* self, XDeviceContext* handle)
+static void VXDeviceEth_close(XDevice* self, XDeviceContext* handle)
 {
-    XDeviceEtherCATContext* context = (XDeviceEtherCATContext*)handle;
+    XDeviceEthContext* context = (XDeviceEthContext*)handle;
     (void)self;
     if (!context) return;
     if (context->m_platform) {
-        XDeviceEtherCAT_platformClose(context->m_platform);
-        XDeviceEtherCAT_platformDeleteContext(context->m_platform);
+        XDeviceEth_platformClose(context->m_platform);
+        XDeviceEth_platformDeleteContext(context->m_platform);
         context->m_platform = NULL;
     }
     XFree_System(context); /* fd 由 XDevice_close 统一回收 */
@@ -91,43 +91,43 @@ static void VXDeviceEtherCAT_close(XDevice* self, XDeviceContext* handle)
 
 /* ==================== 类四件套 ==================== */
 
-XVtable* XDeviceEtherCAT_class_init(void)
+XVtable* XDeviceEth_class_init(void)
 {
-    XVTABLE_INIT_DEFAULT(XDeviceEtherCAT)
+    XVTABLE_INIT_DEFAULT(XDeviceEth)
     XVTABLE_INHERIT_XCLASS(XDevice);
-    XVTABLE_OVERLOAD_DEFAULT(EXDevice_Open, VXDeviceEtherCAT_open);
-    XVTABLE_OVERLOAD_DEFAULT(EXDevice_Close, VXDeviceEtherCAT_close);
-    XCLASS_SET_CLASS_NAME_DEFAULT("ethercat");
-    XCLASS_SHOW_SIZE_DEFAULT(XDeviceEtherCAT);
+    XVTABLE_OVERLOAD_DEFAULT(EXDevice_Open, VXDeviceEth_open);
+    XVTABLE_OVERLOAD_DEFAULT(EXDevice_Close, VXDeviceEth_close);
+    XCLASS_SET_CLASS_NAME_DEFAULT("eth");
+    XCLASS_SHOW_SIZE_DEFAULT(XDeviceEth);
     return XVTABLE_DEFAULT;
 }
 
-void XDeviceEtherCAT_init(XDeviceEtherCAT* self)
+void XDeviceEth_init(XDeviceEth* self)
 {
     if (!self) return;
     memset(((XDevice*)self) + 1, 0, sizeof(*self) - sizeof(XDevice));
     XDevice_init(&self->m_base);
-    XClassGetVtable(self) = XDeviceEtherCAT_class_init();
+    XClassGetVtable(self) = XDeviceEth_class_init();
     self->m_base.m_type = XDeviceType_Class;
     self->m_base.m_capabilities = XDeviceCap_None;
 }
 
-XDeviceEtherCAT* XDeviceEtherCAT_create(void)
+XDeviceEth* XDeviceEth_create(void)
 {
-    XDeviceEtherCAT* device = (XDeviceEtherCAT*)XMalloc_System(sizeof(*device));
+    XDeviceEth* device = (XDeviceEth*)XMalloc_System(sizeof(*device));
     if (!device) return NULL;
-    XDeviceEtherCAT_init(device);
+    XDeviceEth_init(device);
     Set_Class_Memory(device, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap(device, true);
     return device;
 }
 
-bool XDeviceEtherCAT_register(void)
+bool XDeviceEth_register(void)
 {
     static bool registered = false;
-    static XDeviceEtherCAT g_deviceEtherCAT;
+    static XDeviceEth g_deviceEtherCAT;
     if (registered) return true;
-    XDeviceEtherCAT_init(&g_deviceEtherCAT);
+    XDeviceEth_init(&g_deviceEtherCAT);
     if (!XDevice_register(&g_deviceEtherCAT.m_base)) return false;
     registered = true;
     return true;
@@ -135,46 +135,68 @@ bool XDeviceEtherCAT_register(void)
 
 /* ==================== 选项 ==================== */
 
-void XDeviceEtherCATOpenOptions_init(XDeviceEtherCATOpenOptions* options)
+void XDeviceEthOpenOptions_init(XDeviceEthOpenOptions* options)
 {
     static const uint8_t broadcast[6] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
     if (!options) return;
     memset(options, 0, sizeof(*options));
     memcpy(options->m_destinationMac, broadcast, 6u);
+    options->m_etherType = XDEVICE_ETH_ETHERTYPE_DEFAULT;
 }
 
 /* ==================== 便捷 API ==================== */
 
-static XDeviceEtherCATContext* ethercatContext(XFd fd)
+static XDeviceEthContext* ethercatContext(XFd fd)
 {
     XDevice* device = XDevice_class(fd);
     if (!device || device->m_type != XDeviceType_Class) return NULL;
-    return (XDeviceEtherCATContext*)XDevice_handle(fd);
+    return (XDeviceEthContext*)XDevice_handle(fd);
 }
 
-bool XDeviceEtherCAT_send(XFd fd, const uint8_t* frame, uint32_t len, int32_t timeoutMs)
+bool XDeviceEth_send(XFd fd, const uint8_t* frame, uint32_t len, int32_t timeoutMs)
 {
-    XDeviceEtherCATContext* context;
+    XDeviceEthContext* context;
     (void)timeoutMs;
     if (!frame || len == 0u) return false;
     context = ethercatContext(fd);
     if (!context || !context->m_platform) return false;
-    return XDeviceEtherCAT_platformSend(context->m_platform, frame, len);
+    return XDeviceEth_platformSend(context->m_platform, frame, len);
 }
 
-int32_t XDeviceEtherCAT_receive(XFd fd, uint8_t* buf, uint32_t cap, int32_t timeoutMs)
+bool XDeviceEth_setMacFilter(XFd fd, const uint8_t mac[6])
 {
-    XDeviceEtherCATContext* context;
+    XDeviceEthContext* context = ethercatContext(fd);
+    if (!context || !context->m_platform) return false;
+    return XDeviceEth_platformSetMacFilter(context->m_platform, mac);
+}
+
+int XDeviceEth_dispatchBatch(XFd fd, XDeviceEthPktCb cb, void* user, int maxPackets)
+{
+    XDeviceEthContext* context = ethercatContext(fd);
+    if (!context || !context->m_platform || !cb) return -1;
+    return XDeviceEth_platformDispatchBatch(context->m_platform, cb, user, maxPackets);
+}
+
+intptr_t XDeviceEth_waitable(XFd fd)
+{
+    XDeviceEthContext* context = ethercatContext(fd);
+    if (!context || !context->m_platform) return -1;
+    return XDeviceEth_platformWaitable(context->m_platform);
+}
+
+int32_t XDeviceEth_receive(XFd fd, uint8_t* buf, uint32_t cap, int32_t timeoutMs)
+{
+    XDeviceEthContext* context;
     (void)timeoutMs;
     if (!buf || cap == 0u) return -1;
     context = ethercatContext(fd);
     if (!context || !context->m_platform) return -1;
-    return XDeviceEtherCAT_platformReceive(context->m_platform, buf, cap);
+    return XDeviceEth_platformReceive(context->m_platform, buf, cap);
 }
 
-bool XDeviceEtherCAT_getMac(XFd fd, uint8_t mac[6])
+bool XDeviceEth_getMac(XFd fd, uint8_t mac[6])
 {
-    XDeviceEtherCATContext* context;
+    XDeviceEthContext* context;
     if (!mac) return false;
     context = ethercatContext(fd);
     if (!context) return false;
@@ -182,4 +204,4 @@ bool XDeviceEtherCAT_getMac(XFd fd, uint8_t mac[6])
     return true;
 }
 
-#endif /* XDEVICE_ON && XDEVICE_ETHERCAT_ON */
+#endif /* XDEVICE_ON && XDEVICE_ETH_ON */

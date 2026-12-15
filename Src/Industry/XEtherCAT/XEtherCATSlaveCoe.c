@@ -14,7 +14,8 @@
 #include "XEtherCATSlave.h"
 #include "XEtherCATSlaveOd.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 #include <string.h>
 
@@ -558,4 +559,4 @@ void XEtherCATSlaveCoe_init(XEtherCATSlaveCoe* coe)
     xethercatSlaveCoeClearSegment(coe);
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */

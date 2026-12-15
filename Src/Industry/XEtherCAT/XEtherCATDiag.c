@@ -4,7 +4,8 @@
  */
 #include "XEtherCATDiag.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_DIAG_ON
 
 #include "XStringUtils.h"
 #include <string.h>
@@ -121,4 +122,4 @@ bool XEtherCAT_decodeErrorCounters(const uint8_t raw[20], XEtherCATErrorCounters
     return true;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_DIAG_ON */

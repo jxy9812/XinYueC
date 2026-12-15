@@ -38,7 +38,7 @@
 /** @brief EtherCAT 主站协议（XEtherCAT：帧/状态机/CoE/周期过程数据 + ESI 解析）。
  *  @note  **协议核心独立运行**：只依赖 XObject/XDevice 等框架底座，不依赖
  *         XIoData。XIoData 是 XEtherCAT 的上层消费者；EtherCAT 的 XIoLink 适配器/
- *         XIoTable 声明表放在 `Src/Industry/XEtherCATAdapter/`，单独用
+ *         XIoTable 声明表放在 `Src/Industry/XEtherCAT/Adapter/`，单独用
  *         XINDUSTRY_CHANNEL_ON 门控。 */
 #ifndef XINDUSTRY_ETHERCAT_ON
 #define XINDUSTRY_ETHERCAT_ON XINDUSTRY_ON

@@ -7,7 +7,8 @@
  */
 #include "XEtherCATSlaveObject.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_OBJECT_ON
 
 #include <string.h>
 
@@ -226,4 +227,4 @@ void* XEtherCATSlaveObject_syncPulse_signal(XEtherCATSlaveObject* obj, uint8_t s
                 NULL, XEVENT_PRIORITY_NORMAL);
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_OBJECT_ON */

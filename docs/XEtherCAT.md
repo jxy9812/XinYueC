@@ -1,8 +1,8 @@
 # XEtherCAT（主站 + 从站栈 + 适配层）契约与用法
 
 > 版本：2026-12-14（S0~S13 批次收口，含 S13 闭环抓出的四个真缺陷根修）
-> 源码：`Src/Industry/XEtherCAT/`（协议核心：主站与从站栈同目录平铺）、
->       `Src/Industry/XEtherCATAdapter/`（XIoLink 后端与厂家模块）
+> 源码：`Src/Industry/XEtherCAT/`（协议核心平铺；适配层在其下 Adapter/；
+>       子模块裁剪开关见 XEtherCATConfig.h）
 > 回归：`Test/XIndustryTest/xethercat_test.c`，跑法 `bin/XinYueC_Static --test xethercat`
 > 门禁：layering（协议核心零 XIo*/平台头）+ 全量重编 + `--test xethercat` 全绿 +
 >       EtherCAT 相关编译告警为 0
@@ -27,11 +27,18 @@ XEtherCAT/                 协议核心（不许 include 任何 XIo*/平台头�
     XEtherCATSlaveAl          AL 状态机
     XEtherCATSlaveEmcy        EMCY 队列与 SM1 发送
     XEtherCATSlaveSii         SII/EEPROM 镜像生成器
+    XEtherCATSlaveDc          DC 寄存器引擎（0x0900~0x09FF 语义单源；
+                              软件 ESC 与虚拟从站共同委托）
+    XEtherCATSlaveEeprom      EEPROM/SII 寄存器引擎（0x0500~0x050F 语义单源）
     XEtherCATSlaveObject      XObject 包装（定时器 run + 信号；桌面集成用）
-XEtherCATAdapter/          适配层（依赖 XIoTable，不能进协议核心目录）
-  XEtherCATLink.*            XIoLink 的 EtherCAT 后端
-  XEtherCATIoModule.*        通用 IO 模块基类（读厂家 ESI 自动生成 setup 与 XIoTable）
-  XEtherCATZsDioIo.*         厂家子类（内置 ESI 文本）
+  Adapter/                   适配层（依赖 XIoTable；layering 对本子目录豁免
+                             XIo* 检查、平台头仍禁）
+    XEtherCATLink.*            XIoLink 的 EtherCAT 后端
+    XEtherCATIoModule.*        通用 IO 模块基类（读厂家 ESI 自动生成 setup 与 XIoTable）
+    XEtherCATZsDioIo.*         厂家子类（内置 ESI 文本）
+  XEtherCATConfig.h          子模块裁剪开关（MASTER/ESI/DIAG/VIRTUAL/SLAVE/
+                             SLAVE_OBJECT；#ifndef 缺省派生自 XINDUSTRY_ETHERCAT_ON）
+  XEtherCATSlave_config.h    从站栈容量宏（寄存器区/DPRAM/SII 字数/队列深度）
 ```
 
 **从站栈裸机纪律**：`XEtherCATSlave.h` 一族是普通 C 结构体（值语义、栈上可用），

@@ -73,12 +73,9 @@ XVtable* XEtherCATPort_class_init(void);
  */
 void XEtherCATPort_init(XEtherCATPort* port);
 
-/**
- * @brief 反初始化基段（由派生类 deinit 调用）。
- * @param port 端口对象。
- * @return 无。
- */
-void XEtherCATPort_deinit(XEtherCATPort* port);
+/* 释放：不设公开 _deinit（仓库约定）——派生类析构经 XClass_Deinit_Parent
+ * 自动走进本类 EXClass_Deinit 虚槽（close + 父类）；堆/栈分别用
+ * XClassDelete / XClassDeinit。 */
 
 /* ==================== 配置 ==================== */
 

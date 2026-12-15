@@ -135,3 +135,5 @@ install(TARGETS ${EXPORT_NAME}S
         ARCHIVE DESTINATION lib
         LIBRARY DESTINATION lib
  )
+
+# Eth 会话层（NpcapSession）2026-12-15：新增源文件触发重配置。

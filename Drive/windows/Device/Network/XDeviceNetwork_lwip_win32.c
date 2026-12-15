@@ -42,8 +42,15 @@ void XDeviceNetworkLwip_setDefaultNetif(struct netif* netif);
 void XDeviceNetworkLwip_pollPcap(void);
 #include "XMemory.h"
 #include "XThread.h"
+#include "NpcapSession.h"
+#include "XDeviceEth.h"
+#if defined(XAbstractNetIoRing_ON) && XAbstractNetIoRing_ON
+#include "XAbstractNetIoRing.h"
+#endif
 #include "XPrintf.h"
 #include "lwip/netif.h"
+#include "lwip/ip.h"
+#include "XDeviceNetwork_fault.h"
 #include "lwip/ip_addr.h"
 #include "lwip/init.h"
 #include "lwip/timeouts.h"
@@ -84,78 +91,26 @@ void XDeviceNetworkLwip_pollPcap(void);
 #endif
 
 #define NPCAP_MAX_ADAPTERS  16
-#define NPCAP_READ_TIMEOUT_MS 10
-
-/* Npcap 函数指针类型定义（动态加载，避免编译时依赖 wpcap.lib） */
-typedef void* pcap_t;
-typedef unsigned int bpf_u_int32;
-typedef struct pcap_if pcap_if_t;
-struct pcap_if { struct pcap_if *next; char *name; char *description; void *addresses; bpf_u_int32 flags; };
-struct pcap_pkthdr { struct timeval ts; bpf_u_int32 caplen; bpf_u_int32 len; };
-struct bpf_program { unsigned int bf_len; void* bf_insns; };
-typedef pcap_t (*pcap_open_live_t)(const char*,int,int,int,char*);
-typedef int (*pcap_findalldevs_t)(pcap_if_t**,char*);
-typedef void (*pcap_freealldevs_t)(pcap_if_t*);
-typedef int (*pcap_next_ex_t)(pcap_t,struct pcap_pkthdr**,const u_char**);
-typedef int (*pcap_dispatch_t)(pcap_t,int,void(*)(u_char*,const struct pcap_pkthdr*,const u_char*),u_char*);
-typedef int (*pcap_sendpacket_t)(pcap_t,const u_char*,int);
-typedef void (*pcap_close_t)(pcap_t);
-typedef int (*pcap_compile_t)(pcap_t,struct bpf_program*,const char*,int,bpf_u_int32);
-typedef int (*pcap_setfilter_t)(pcap_t,struct bpf_program*);
-typedef void (*pcap_freecode_t)(struct bpf_program*);
-
-/* 全局函数指针变量 */
-static HMODULE g_dll = NULL;
-static pcap_open_live_t pfn_open = NULL;
-static pcap_findalldevs_t pfn_findall = NULL;
-static pcap_freealldevs_t pfn_freeall = NULL;
-static pcap_next_ex_t pfn_next = NULL;
-static pcap_dispatch_t pfn_dispatch = NULL;
-static pcap_sendpacket_t pfn_send = NULL;
-static pcap_close_t pfn_close = NULL;
-static pcap_compile_t pfn_compile = NULL;
-static pcap_setfilter_t pfn_setfilter = NULL;
-static pcap_freecode_t pfn_freecode = NULL;
-
-/* Npcap DLL 动态加载与卸载 */
-static bool load_npcap(void) {
-    if (g_dll) return true;
-    LWIP_DBG("[Npcap] 正在加载 wpcap.dll...\n");
-    g_dll = LoadLibraryA("wpcap.dll");
-    if (!g_dll) {
-        LWIP_DBG("[Npcap] 无法加载 wpcap.dll 动态库。请安装 Npcap: https://npcap.com/\n");
-        return false;
-    }
-    pfn_open = (pcap_open_live_t)GetProcAddress(g_dll, "pcap_open_live");
-    pfn_findall = (pcap_findalldevs_t)GetProcAddress(g_dll, "pcap_findalldevs");
-    pfn_freeall = (pcap_freealldevs_t)GetProcAddress(g_dll, "pcap_freealldevs");
-    pfn_next = (pcap_next_ex_t)GetProcAddress(g_dll, "pcap_next_ex");
-    pfn_dispatch = (pcap_dispatch_t)GetProcAddress(g_dll, "pcap_dispatch");
-    pfn_send = (pcap_sendpacket_t)GetProcAddress(g_dll, "pcap_sendpacket");
-    pfn_close = (pcap_close_t)GetProcAddress(g_dll, "pcap_close");
-    pfn_compile = (pcap_compile_t)GetProcAddress(g_dll, "pcap_compile");
-    pfn_setfilter = (pcap_setfilter_t)GetProcAddress(g_dll, "pcap_setfilter");
-    pfn_freecode = (pcap_freecode_t)GetProcAddress(g_dll, "pcap_freecode");
-    LWIP_DBG("[Npcap] wpcap.dll 加载成功, 函数指针: open=%p send=%p next=%p dispatch=%p close=%p\n",
-             (void*)pfn_open, (void*)pfn_send, (void*)pfn_next, (void*)pfn_dispatch, (void*)pfn_close);
-    return pfn_open && pfn_findall && pfn_freeall && pfn_next && pfn_send && pfn_close;
-}
-
-static void unload_npcap(void) {
-    if (g_dll) { FreeLibrary(g_dll); g_dll = NULL; }
-}
 
 /* 回环网卡（lo0）预分配结构体 */
 static struct netif g_loopNetif;
 
 typedef struct {
-    pcap_t pcap;                /* Npcap 捕获句柄 */
+    XFd fd;                      /* 统一 L2 帧口句柄（XDeviceEth 打开） */
     struct netif* netif;        /* lwIP 网络接口指针 */
     char devName[256];          /* Npcap 设备名 */
     char winDesc[256];          /* Windows 适配器描述 */
     bool dhcpEnabled;           /* 是否启用了 DHCP */
     bool isDefaultRoute;        /* 是否为 Windows 最优默认 IPv4 路由接口 */
     uint32_t ifIndex;           /* Windows 适配器接口索引 */
+    /* [被动等待通道 2026-12-15] 就绪事件令牌（XDeviceEth_waitable）。
+     * waitRegistered=1 后由事件环就绪回调驱动抽干（收包延迟 ~0）；
+     * pollPcap 仍保留兜底抽干（空缓冲 dispatch 立返，零额外开销）。
+     * waitFailed=1 = 拿不到令牌（老 wpcap.dll 缺 pcap_getevent）或 ring
+     * 后端不支持 → 永久回落轮询。 */
+    intptr_t waitToken;
+    uint8_t waitRegistered;
+    uint8_t waitFailed;
 } npcap_ctx_t;
 
 static npcap_ctx_t g_npcapCtxs[NPCAP_MAX_ADAPTERS];
@@ -261,25 +216,14 @@ static err_t npcap_init(struct netif* netif) {
      * - BPF 引擎对简单 MAC 比较有硬件级优化，可靠性高
      *
      * 失败时回退到 pcapif_input_callback 中的用户态软 MAC 过滤（已有逻辑） */
-    if (pfn_compile && pfn_setfilter && pfn_freecode && ctx->pcap) {
+    {
         char filter[160];
-        struct bpf_program fp;
         snprintf(filter, sizeof(filter),
                  "(ether dst %02x:%02x:%02x:%02x:%02x:%02x or ether broadcast or ether multicast) and not ether src %02x:%02x:%02x:%02x:%02x:%02x",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-        if (pfn_compile(ctx->pcap, &fp, filter, 1, 0) == 0) {
-            if (pfn_setfilter(ctx->pcap, &fp) == 0) {
-                LWIP_DBG("[BPF] 内核过滤器设置成功: %s\n", filter);
-            } else {
-                LWIP_DBG("[BPF] 过滤器应用失败: %s\n", filter);
-            }
-            pfn_freecode(&fp);
-        } else {
-            LWIP_DBG("[BPF] 过滤器编译失败: %s\n", filter);
-        }
+        (void)XDeviceEth_setMacFilter(ctx->fd, mac);   /* 内核 BPF；失败退回用户态软 MAC 过滤 */
     }
-
 
     LWIP_DBG("[网卡] %c%c%d 初始化完成 MAC=%02X:%02X:%02X:%02X:%02X:%02X mtu=%d\n",
              netif->name[0], netif->name[1], netif->num,
@@ -290,7 +234,7 @@ static err_t npcap_init(struct netif* netif) {
 /* Npcap 数据包发送 - 将 pbuf 链中的数据通过 Npcap 发送到物理网络 */
 static err_t npcap_linkoutput(struct netif* netif, struct pbuf* p) {
     npcap_ctx_t* ctx = (npcap_ctx_t*)netif->state;
-    if (!ctx || !ctx->pcap || !pfn_send) return ERR_IF;
+    if (!ctx) return ERR_IF;
 
     /* 查找此网卡的上下文索引，用于统计 */
     int ctxIdx = -1;
@@ -346,7 +290,7 @@ static err_t npcap_linkoutput(struct netif* netif, struct pbuf* p) {
         }
     }
 
-    int ret = pfn_send(ctx->pcap, buf, total);
+    int ret = XDeviceEth_send(ctx->fd, buf, total, 0) ? 0 : -1;
     if (ret != 0) {
         LWIP_DBG("[发送失败] %c%c%d 发送数据包失败 ret=%d\n",
                  netif->name[0], netif->name[1], netif->num, ret);
@@ -405,14 +349,18 @@ static const uint8_t g_broadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
  *
  * 这两个过滤步骤与官方完全一致，确保在混杂模式下只处理 lwIP 关心的包。
  */
-static void pcapif_input_callback(u_char* user, const struct pcap_pkthdr* hdr, const u_char* data) {
+static void pcapif_input_callback(void* user, const uint8_t* data, uint32_t pktLen) {
     npcap_ctx_t* ctx = (npcap_ctx_t*)user;
-    if (!ctx || !hdr || !data || hdr->caplen < 14 || hdr->len > hdr->caplen ||
-        hdr->len > 2048) return;
-    struct netif* netif = ctx->netif;
-    uint16_t pktLen = (uint16_t)hdr->len;
+    struct netif* netif;
+    const uint8_t* pktData;
+    uint8_t vlanStripped[2048];
+    struct pbuf* p;
+    uint16_t len;
 
+    if (!ctx || !data || pktLen < 14 || pktLen > 2048) return;
+    netif = ctx->netif;
     if (!netif) return;
+    len = (uint16_t)pktLen;
 
     /* 步骤1：发送回环过滤 — 如果源 MAC 等于 lwIP 的 MAC，说明是自己发出的包被 Npcap 回环收回来了
      * 参考官方 pcaipf_is_tx_packet (非 PCAPIF_RECEIVE_PROMISCUOUS 模式)：
@@ -433,53 +381,87 @@ static void pcapif_input_callback(u_char* user, const struct pcap_pkthdr* hdr, c
 
     /* 步骤3：VLAN 标签剥离（802.1Q）
      * 保留企业网络 VLAN 支持，官方 pcapif.c 无此功能 */
-    const u_char* pktData = data;
-    uint8_t vlanStripped[2048];
-    if (pktLen >= 18 && data[12] == 0x81 && data[13] == 0x00) {
-        uint16_t realLen = (uint16_t)(pktLen - 4);
+    pktData = data;
+    if (len >= 18 && data[12] == 0x81 && data[13] == 0x00) {
+        uint16_t realLen = (uint16_t)(len - 4);
         if (realLen <= sizeof(vlanStripped)) {
             XMemcpy(vlanStripped, data, 12);
-            XMemcpy(vlanStripped + 12, data + 16, realLen - 12);
+            XMemcpy(vlanStripped + 12, data + 16, (size_t)realLen - 12);
             pktData = vlanStripped;
-            pktLen = realLen;
+            len = realLen;
         }
     }
 
     /* 步骤4：分配 pbuf 并喂给 lwIP 协议栈
      * 使用 PBUF_RAW + PBUF_RAM（需要拷贝，因为 VLAN 剥离修改了数据） */
-    struct pbuf* p = pbuf_alloc(PBUF_RAW, pktLen, PBUF_RAM);
+    p = pbuf_alloc(PBUF_RAW, len, PBUF_RAM);
     if (p) {
-        XMemcpy(p->payload, pktData, pktLen);
+        XMemcpy(p->payload, pktData, len);
         if (netif->input(p, netif) != ERR_OK) {
             pbuf_free(p);
         }
     }
 }
 
+#if defined(XAbstractNetIoRing_ON) && XAbstractNetIoRing_ON
+/* 就绪回调（事件环完成分派点 = 主线程）：按令牌找到属主并抽干其 pcap
+ * 缓冲。必须抽干——pcap 内核事件在缓冲读空时才复位，不抽干 = 忙唤醒
+ * （纪律与 posix 被动 fd 通道同款）。lwIP NO_SYS=1 的单线程契约因此保住：
+ * 喂栈动作永远发生在主线程。 */
+static void lwipNpcapReadyNotify(intptr_t token) {
+    int i;
+    for (i = 0; i < g_npcapCtxCount; i++) {
+        npcap_ctx_t* ctx = &g_npcapCtxs[i];
+        if (ctx->waitRegistered && ctx->waitToken == token) {
+            (void)XDeviceEth_dispatchBatch(ctx->fd, pcapif_input_callback, (void*)ctx, 0);
+            return;
+        }
+    }
+}
+
+/* 惰性注册：环全局单例在事件循环建立时才 setGlobal，可能晚于网卡打开
+ * ⇒ 每拍在 pollPcap 里试到成功/确定失败为止。两类确定失败（永久回落
+ * 轮询）：拿不到令牌（老 wpcap.dll 缺 pcap_getevent）/ ring 后端不支持。
+ * 环未就绪只返回，下一拍再试；注册成功后本函数变空操作。 */
+static void lwipNpcapTryRegister(npcap_ctx_t* ctx) {
+    XAbstractNetIoRing* ring;
+    intptr_t token;
+    if (ctx->waitRegistered || ctx->waitFailed) return;
+    ring = XAbstractNetIoRing_global();
+    if (!ring) return;
+    token = XDeviceEth_waitable(ctx->fd);
+    if (token < 0) { ctx->waitFailed = 1; return; }
+    if (!XAbstractNetIoRing_registerPassiveWaitable_base(ring, token, lwipNpcapReadyNotify)) {
+        ctx->waitFailed = 1;
+        return;
+    }
+    ctx->waitToken = token;
+    ctx->waitRegistered = 1;
+    LWIP_DBG("[Npcap] 就绪事件已挂入事件环，收包走就绪驱动\n");
+}
+#endif
+
 /* 轮询所有 Npcap 网卡接收数据包，喂给 lwIP 协议栈
  *
  * 参考 lwIP 官方 pcapif.c 的 pcapif_poll 实现：
  *   pcap_dispatch(pa->adapter, -1, pcapif_input, (u_char*)pa);
  *   -1 表示处理当前 Npcap 缓冲区中所有可用包（非阻塞，处理完就返回）
+ *
+ * [被动等待通道 2026-12-15] 注册成功后收包由事件环就绪回调驱动（延迟 ~0），
+ * 本函数保留兜底抽干（空缓冲 dispatch 立返，零额外开销）+ 惰性注册重试。
  */
 void XDeviceNetworkLwip_pollPcap(void) {
     for (int i = 0; i < g_npcapCtxCount; i++) {
         npcap_ctx_t* ctx = &g_npcapCtxs[i];
-        if (!ctx->pcap || !ctx->netif) continue;
+        if (!ctx->netif) continue;
 
-        if (pfn_dispatch) {
-            /* 官方方式：pcap_dispatch(-1, callback, user) 批量处理所有可用包
-             * 回调中完成 MAC 过滤 + 发送回环过滤 + VLAN 剥离 + pbuf 分配 */
-            pfn_dispatch(ctx->pcap, -1, pcapif_input_callback, (u_char*)ctx);
-        } else if (pfn_next) {
-            /* fallback: pcap_dispatch 不可用（极旧的 WinPcap），使用 pcap_next_ex 逐包读取 */
-            struct pcap_pkthdr* hdr = NULL;
-            const u_char* data = NULL;
-            int ret = pfn_next(ctx->pcap, &hdr, &data);
-            if (ret == 1 && hdr && data && hdr->len > 0) {
-                pcapif_input_callback((u_char*)ctx, hdr, data);
-            }
-        }
+#if defined(XAbstractNetIoRing_ON) && XAbstractNetIoRing_ON
+        lwipNpcapTryRegister(ctx);
+#endif
+
+        /* 会话层 dispatch(-1, callback, user)：批量处理所有可用包
+         * 回调中完成 MAC 过滤 + 发送回环过滤 + VLAN 剥离 + pbuf 分配 */
+        (void)XDeviceEth_dispatchBatch(ctx->fd, pcapif_input_callback, (void*)ctx, 0);
     }
 
 }
@@ -514,6 +496,13 @@ static err_t loopback_init(struct netif* netif) {
 #if LWIP_IPV6
     netif->output_ip6 = loopback_output_ipv6;
 #endif
+    /* [2026-12-15 根修] 回环队列交付的是 **IP 层 pbuf**（netif_loop_output
+     * 从 netif->output 槽排队，无以太网帧头）——input 不能沿用 netif_add
+     * 给的 ethernet_input（缺 14 字节帧头整包静默丢弃 ⇒ 127.0.0.1 的
+     * UDP/TCP 永远收不到，XUdpDirectedTest lwip 模式真跑暴露）。改挂 IP
+     * 层分派器 ip_input（v4/v6 通吃）；npcap 物理网口仍是 ethernet_input
+     * 不受影响。 */
+    netif->input = ip_input;
     NETIF_SET_CHECKSUM_CTRL(netif, NETIF_CHECKSUM_DISABLE_ALL);
     netif->flags |= NETIF_FLAG_LOOPBACK;
     LWIP_DBG("[回环] lo0 初始化完成\n");
@@ -545,7 +534,7 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
      * Npcap-backed lwIP netif for each. GetBestRoute is used only to mark the
      * external default route; lwIP still performs subnet-specific routing and
      * each created interface starts its own DHCP client. */
-    if (load_npcap()) {
+    if (NpcapSession_load()) {
         ULONG bufLen = 0;
         DWORD addressesStatus = GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS,
                                                       NULL, NULL, &bufLen);
@@ -567,13 +556,12 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
                 return lnif;
             }
 
-            pcap_if_t* alldevs = NULL;
-            char errbuf[256] = {0};
-            if (pfn_findall(&alldevs, errbuf) == 0 && alldevs) {
+            NpcapSessionDev* alldevs = NULL;
+            if (NpcapSession_listDevices(&alldevs) && alldevs) {
                 LWIP_DBG("[Npcap] enumerating connected adapters, default ifIndex=%lu\n",
                          (unsigned long)(defaultAdapter ? defaultAdapter->IfIndex : 0));
 
-                for (pcap_if_t* d = alldevs; d && g_npcapCtxCount < NPCAP_MAX_ADAPTERS; d = d->next) {
+                for (NpcapSessionDev* d = alldevs; d && g_npcapCtxCount < NPCAP_MAX_ADAPTERS; d = d->next) {
                     if (!d->name) continue;
                     const char* desc = d->description ? d->description : "(无描述)";
                     PIP_ADAPTER_ADDRESSES adapter = find_adapter_for_npcap(aa, d->name);
@@ -589,17 +577,25 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
                      * 原因：非混杂模式下网卡硬件只接收匹配网卡硬件MAC的包，而Npcap
                      * 没有提供API注册额外的MAC地址。lwIP的随机MAC无法被网卡识别，
                      * 导致DHCP OFFER/ACK、ARP回复等都无法收到。 */
-                    pcap_t pcap = pfn_open(d->name, 65536, PCAP_OPENFLAG_PROMISCUOUS,
-                                           NPCAP_READ_TIMEOUT_MS, errbuf);
-                    if (!pcap) {
-                        LWIP_DBG("[Npcap] 打开设备失败: %s\n", errbuf);
+                    /* 打开统一 L2 帧口（混杂 + 收全部帧；内核 BPF 在
+                     * npcap_init 里经 XDeviceEth_setMacFilter 挂载）。 */
+                    XString* devTarget = XString_create_utf8(d->name);
+                    XDeviceEthOpenOptions openOptions;
+                    XMemset(&openOptions, 0, sizeof(openOptions));
+                    if (devTarget) openOptions.m_base.m_target = devTarget;
+                    openOptions.m_flags = XDEVICE_ETH_OPENFLAG_PROMISCUOUS;
+                    openOptions.m_etherType = 0u;   /* 收全部帧（混杂 + 用户态过滤） */
+                    XFd ethFd = XDeviceEth_open(&openOptions, NULL);
+                    XClassDelete(devTarget);
+                    if (ethFd == XFD_INVALID) {
+                        LWIP_DBG("[Npcap] 打开设备失败: %s\n", d->name);
                         continue;
                     }
 
                     /* 创建 Npcap 上下文，关联到 lwIP 网络接口 */
                     npcap_ctx_t* ctx = &g_npcapCtxs[g_npcapCtxCount];
                     XMemset(ctx, 0, sizeof(*ctx));
-                    ctx->pcap = pcap;
+                    ctx->fd = ethFd;
                     snprintf(ctx->devName, sizeof(ctx->devName), "%s", d->name);
                     snprintf(ctx->winDesc, sizeof(ctx->winDesc), "%s", desc);
                     ctx->ifIndex = adapter->IfIndex;
@@ -627,12 +623,14 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
                         } else {
                             LWIP_DBG("[网卡] netif_add失败(静态IP模式), 释放预分配的netif\n");
                             XFree_System(n);
-                            pfn_close(pcap);
+                            XDeviceEth_close(ctx->fd);
+                            ctx->fd = XFD_INVALID;
                             XMemset(ctx, 0, sizeof(*ctx));
                         }
                     } else {
                         LWIP_DBG("[网卡] XMalloc_System分配netif失败(静态IP模式)\n");
-                        pfn_close(pcap);
+                        XDeviceEth_close(ctx->fd);
+                        ctx->fd = XFD_INVALID;
                         XMemset(ctx, 0, sizeof(*ctx));
                     }
                     /* DHCP 客户端模式（已在上面设置 useDhcp=true） */
@@ -662,12 +660,14 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
                             } else {
                                 LWIP_DBG("[网卡] netif_add失败, 释放预分配的netif\n");
                                 XFree_System(n);
-                                pfn_close(pcap);
+                                XDeviceEth_close(ctx->fd);
+                            ctx->fd = XFD_INVALID;
                                 XMemset(ctx, 0, sizeof(*ctx));
                             }
                         } else {
                             LWIP_DBG("[网卡] XMalloc_System分配netif失败\n");
-                            pfn_close(pcap);
+                            XDeviceEth_close(ctx->fd);
+                            ctx->fd = XFD_INVALID;
                             XMemset(ctx, 0, sizeof(*ctx));
                         }
                     }
@@ -696,9 +696,9 @@ struct netif* XDeviceNetworkLwip_platform_init(void) {
                 }
 #endif
 
-                pfn_freeall(alldevs);
+                NpcapSession_freeDevices(alldevs);
             } else {
-                LWIP_DBG("[Npcap] 枚举网络适配器失败: %s\n", errbuf);
+                LWIP_DBG("[Npcap] 枚举网络适配器失败\n");
             }
             XFree_System(aa);
         }
@@ -727,8 +727,20 @@ void XDeviceNetworkLwip_platform_deinit(void) {
             XFree_System(ctx->netif);
             ctx->netif = NULL;
         }
-        if (ctx->pcap && pfn_close) pfn_close(ctx->pcap);
-        ctx->pcap = NULL;
+        /* 先撤就绪事件注册（同步等等待线程离开），再关设备——否则在途
+         * 回调会摸已释放的 pcap 会话（纪律见 registerPassiveWaitable）。 */
+#if defined(XAbstractNetIoRing_ON) && XAbstractNetIoRing_ON
+        if (ctx->waitRegistered) {
+            XAbstractNetIoRing* ring = XAbstractNetIoRing_global();
+            if (ring)
+                (void)XAbstractNetIoRing_unregisterPassiveWaitable_base(ring, ctx->waitToken);
+            ctx->waitRegistered = 0;
+            ctx->waitToken = 0;
+        }
+#endif
+        XDeviceEth_close(ctx->fd);
+        ctx->fd = XFD_INVALID;
+        XMemset(ctx, 0, sizeof(*ctx));
     }
     if (g_loopNetif.input) {
         netif_set_down(&g_loopNetif);
@@ -741,7 +753,7 @@ void XDeviceNetworkLwip_platform_deinit(void) {
     XMemset(g_rxCount, 0, sizeof(g_rxCount));
     XMemset(g_txCount, 0, sizeof(g_txCount));
     XDeviceNetworkLwip_setDefaultNetif(NULL);
-    unload_npcap();
+    NpcapSession_unload();
     LWIP_DBG("[平台清理] 完成\n");
 }
 
@@ -773,6 +785,49 @@ struct netif* XDeviceNetworkLwip_defaultNetif(void)
 void XDeviceNetworkLwip_setDefaultNetif(struct netif* netif)
 {
     g_defaultLwipNetif = netif;
+}
+
+/* ================================================================
+ * 平台错误码注入五件套（XDeviceNetwork_fault.h 契约）
+ *
+ * [2026-12-15 补齐] lwip 后端无注入点（Raw API 路径没有 WSA 层可劫持），
+ * 按契约**显式报不支持**（与 IOCP 对照后端同口径）：不支持的注入若静默
+ * 假成功会假绿。XSocketStallTest 在 lwip 模式链接需要符号存在。
+ * [2026-12-15 订正] 本段必须在 XNETWORK_USE_LWIP 守卫**内**：socket 模式
+ * 由 XDeviceNetwork_win32_select.c 提供真实现，此处若无条件编译会双重
+ * 定义 + fault 头在 socket 模式被屏蔽导致枚举未知（门禁树实测 C2061）。
+ * ================================================================ */
+bool XDeviceNetwork_socketFaultSupported(void)
+{
+    return false;
+}
+
+bool XDeviceNetwork_socketFaultInjectRepeat(XDeviceNetworkFaultStep step, int errorCode,
+                                            int skipCount, int repeatCount)
+{
+    (void)step; (void)errorCode; (void)skipCount; (void)repeatCount;
+    return false;
+}
+
+bool XDeviceNetwork_socketFaultInject(XDeviceNetworkFaultStep step, int errorCode,
+                                      int skipCount)
+{
+    (void)step; (void)errorCode; (void)skipCount;
+    return false;
+}
+
+void XDeviceNetwork_socketFaultClearAll(void)
+{
+}
+
+bool XDeviceNetwork_socketFaultQuery(XDeviceNetworkFaultStep step, int* errorCode,
+                                     int* skipRemaining, int* repeatRemaining)
+{
+    (void)step;
+    if (errorCode) *errorCode = 0;
+    if (skipRemaining) *skipRemaining = 0;
+    if (repeatRemaining) *repeatRemaining = 0;
+    return false;
 }
 
 #endif /* XNETWORK_USE_LWIP */

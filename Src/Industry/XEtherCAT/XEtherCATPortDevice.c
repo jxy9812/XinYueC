@@ -1,22 +1,23 @@
 /**
  * @file       XEtherCATPortDevice.c
- * @brief      框架设备门面（XDeviceEtherCAT）支撑的 EtherCAT 端口适配器。
+ * @brief      框架设备门面（XDeviceEth）支撑的 EtherCAT 端口适配器。
  * @details    本文件是**协议层与平台层之间唯一的接线**：只调用
- *             Src/XCore/XDevice/XDeviceEtherCAT.h 的平台无关 API，不含任何
+ *             Src/XCore/XDevice/XDeviceEth.h 的平台无关 API，不含任何
  *             socket/pcap 头文件或平台 API。平台实现在
  *             Drive/<平台>/Device/EtherCAT/ 下，与 XModbus 的
  *             XSerialPort/XTcpSocket 用法同口径。
  *
  *             收帧由框架 dispatcher poll 回调驱动：每个事件循环圈用
- *             XDeviceEtherCAT_receive(..., timeout=0) 非阻塞抽干，逐帧交给
- *             XEtherCATPort_emitFrame。发送直接 XDeviceEtherCAT_send，不阻塞。
+ *             XDeviceEth_receive(..., timeout=0) 非阻塞抽干，逐帧交给
+ *             XEtherCATPort_emitFrame。发送直接 XDeviceEth_send，不阻塞。
  */
 #include "XEtherCATPort.h"
 #include "XEtherCATPort_Protected.h"
 #include "XEtherCATFrame.h"
-#include "XDeviceEtherCAT.h"
+#include "XDeviceEth.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XDEVICE_ON && XDEVICE_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XDEVICE_ON && XDEVICE_ETH_ON && XETHERCAT_MASTER_ON
 
 #include "XAbstractEventDispatcher.h"
 #include "XMemory.h"
@@ -45,7 +46,7 @@ static bool xethercatPortDevicePoll(void* user)
 
     if (!self || self->m_fd == XFD_INVALID) return false;
     for (i = 0; i < 64; ++i) {
-        int32_t n = XDeviceEtherCAT_receive(self->m_fd, buf, (uint32_t)sizeof(buf), 0);
+        int32_t n = XDeviceEth_receive(self->m_fd, buf, (uint32_t)sizeof(buf), 0);
         if (n < 0) {
             ++self->m_base.m_stats.m_rxErrors;
             break;
@@ -65,7 +66,7 @@ static bool xethercatPortDevicePoll(void* user)
 static bool VXEtherCATPortDevice_open(XEtherCATPort* base)
 {
     XEtherCATPortDevice* self = (XEtherCATPortDevice*)base;
-    XDeviceEtherCATOpenOptions options;
+    XDeviceEthOpenOptions options;
     XString* target;
     XFd fd;
     int err = 0;
@@ -81,24 +82,24 @@ static bool VXEtherCATPortDevice_open(XEtherCATPort* base)
         XEtherCATPort_setLastError(base, "接口名分配失败");
         return false;
     }
-    XDeviceEtherCATOpenOptions_init(&options);
+    XDeviceEthOpenOptions_init(&options);
     options.m_base.m_target = target;
     memcpy(options.m_sourceMac, base->m_srcMac, 6u);
     memcpy(options.m_destinationMac, base->m_dstMac, 6u);
 
-    fd = XDeviceEtherCAT_open(&options, &err);
+    fd = XDeviceEth_open(&options, &err);
     XClassDelete(target);
     if (fd == XFD_INVALID) {
-        XEtherCATPort_setLastError(base, "XDeviceEtherCAT 打开失败（网口/Npcap 不可用）");
+        XEtherCATPort_setLastError(base, "XDeviceEth 打开失败（网口/Npcap 不可用）");
         return false;
     }
     self->m_fd = fd;
-    (void)XDeviceEtherCAT_getMac(fd, base->m_srcMac);
+    (void)XDeviceEth_getMac(fd, base->m_srcMac);
 
     self->m_pollHandle = XAbstractEventDispatcher_addPollCallback(
         xethercatPortDevicePoll, self);
     if (!self->m_pollHandle) {
-        XDeviceEtherCAT_close(self->m_fd);
+        XDeviceEth_close(self->m_fd);
         self->m_fd = XFD_INVALID;
         XEtherCATPort_setLastError(base, "无法注册事件循环收帧回调");
         return false;
@@ -118,7 +119,7 @@ static void VXEtherCATPortDevice_close(XEtherCATPort* base)
         self->m_poll = 0u;
     }
     if (self->m_fd != XFD_INVALID) {
-        XDeviceEtherCAT_close(self->m_fd);
+        XDeviceEth_close(self->m_fd);
         self->m_fd = XFD_INVALID;
     }
 }
@@ -127,7 +128,7 @@ static bool VXEtherCATPortDevice_sendFrame(XEtherCATPort* base, const uint8_t* f
 {
     XEtherCATPortDevice* self = (XEtherCATPortDevice*)base;
     if (!self || self->m_fd == XFD_INVALID) return false;
-    return XDeviceEtherCAT_send(self->m_fd, frame, len, 0);
+    return XDeviceEth_send(self->m_fd, frame, len, 0);
 }
 
 static void VXEtherCATPortDevice_deinit(XObject* obj)
@@ -187,4 +188,4 @@ XEtherCATPort* XEtherCATPortDevice_create(const char* ifName)
     return NULL;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XDEVICE_ON && XDEVICE_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XDEVICE_ON && XDEVICE_ETH_ON */

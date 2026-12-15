@@ -110,6 +110,19 @@ typedef struct XNetIoRingMsgSlot {
     int    m_errors[FD_MAX_EVENTS]; /**< 按 FD_*_BIT 索引的 WSA 错误码 */
 } XNetIoRingMsgSlot;
 
+/* 被动等待令牌槽（RegisterWaitForSingleObject 桥；详见结构体内注）。
+ * m_notify 非 NULL = 槽在用。 */
+typedef struct XNetIoRingWin32PassiveSlot {
+    void* m_ring;                     /**< 所属 ring（等待回调里取 IOCP 端口）。 */
+    intptr_t m_token;                 /**< 平台等待令牌（内核事件 HANDLE）。 */
+    void (*m_notify)(intptr_t token); /**< 就绪回调（主线程完成分派点调用）。 */
+    HANDLE m_wait;                    /**< RegisterWaitForSingleObject 返回的等待句柄。 */
+} XNetIoRingWin32PassiveSlot;
+
+/* 被动令牌槽上限：npcap/TAP 类消费方个位数，4 足够（满了注册返回 false
+ * ⇒ 消费方回落轮询）。 */
+#define XNETIORING_WIN32_MAX_PASSIVE 4
+
 typedef struct XNetIoRingWin32 {
     XAbstractNetIoRing m_class;   /**< 基类（必须位于第一位） */
     HANDLE  m_iocp;               /**< IOCP 完成端口句柄 */
@@ -138,6 +151,20 @@ typedef struct XNetIoRingWin32 {
         void* ud;                                 /**< 回调上下文 */
     } m_msgSources[8];            /**< 通用窗口消息源注册表 */
 
+    /* [被动等待令牌通道 2026-12-15] XDeviceEth_waitable() 口径令牌（win32 =
+     * pcap_getevent 内核事件 HANDLE，**不是** OS fd——IOCP 只接纳与
+     * OVERLAPPED I/O 绑定的句柄，事件须经 RegisterWaitForSingleObject 桥：
+     * 事件置位 → 系统等待线程（WT_EXECUTEINWAITTHREAD，只投完成包）→
+     * PostQueuedCompletionStatus(completionKey=令牌, overlapped=
+     * &m_passiveOverlapped 标记) → 事件循环主线程取包 → notify。
+     * 单线程栈（lwIP NO_SYS=1）的喂食因此天然落回主线程。令牌归属主
+     * （pcap）所有；注销用 UnregisterWaitEx 同步等等待线程离开，必须先于
+     * 属主释放令牌（pcap_close）。 */
+    XNetIoRingWin32PassiveSlot m_passive[XNETIORING_WIN32_MAX_PASSIVE];
+    int m_passiveCount;           /**< 在用被动槽数（诊断用）。 */
+    OVERLAPPED m_passiveOverlapped; /**< 被动完成包标记（零初始化；其**地址**
+                                         永不与真实 I/O 的 OVERLAPPED 同址）。 */
+
     uint8_t m_pad[7];             /**< 对齐填充 */
 } XNetIoRingWin32;
 
@@ -165,11 +192,12 @@ void XDeviceNetwork_win32_selectDispatchReady(void* owner);
 static XFd   VXNetIoRingWin32_getEventFd(XAbstractNetIoRing* self);
 static void  VXNetIoRingWin32_pollPlatform(XAbstractNetIoRing* self);
 static bool  VXNetIoRingWin32_registerEvent(XAbstractNetIoRing* self, XFd fd);
-static bool  VXNetIoRingWin32_registerPassiveOsFd(XAbstractNetIoRing* self,
-                                                   int osFd,
-                                                   void (*notify)(int osFd));
-static bool  VXNetIoRingWin32_unregisterPassiveOsFd(XAbstractNetIoRing* self,
-                                                     int osFd);
+static bool  VXNetIoRingWin32_registerPassiveWaitable(XAbstractNetIoRing* self,
+                                                       intptr_t token,
+                                                       void (*notify)(intptr_t token));
+static bool  VXNetIoRingWin32_unregisterPassiveWaitable(XAbstractNetIoRing* self,
+                                                         intptr_t token);
+static VOID CALLBACK xnetio_passiveWaitCb(PVOID ctx, BOOLEAN timedOut);
 static void  VXNetIoRingWin32_waitForEvents(XAbstractNetIoRing* self, int timeoutMs);
 static void  VXNetIoRingWin32_wakeUp(XAbstractNetIoRing* self);
 static void  VXNetIoRingWin32_deinit(XAbstractNetIoRing* obj);
@@ -278,7 +306,25 @@ uint32_t XNetIoRingWin32_pollSeq(void)
 static void processOneCompletion(XAbstractNetIoRing* self, BOOL success,
                                   DWORD bytesTransferred, ULONG_PTR completionKey,
                                   LPOVERLAPPED overlapped, DWORD lastError) {
+    XNetIoRingWin32* win0 = (XNetIoRingWin32*)self;
     XEventContext* ctx = (XEventContext*)overlapped;
+
+    /* [被动等待令牌通道] 标记包：overlapped 指向 ring 私有的
+     * m_passiveOverlapped（其地址永不与真实 I/O 的 OVERLAPPED 同址），
+     * completionKey = 令牌。就绪回调在本函数的调用点（主线程完成分派点）
+     * 执行——喂 lwIP 等单线程栈的动作因此落回主线程。 */
+    if (win0 && overlapped == &win0->m_passiveOverlapped) {
+        int i;
+        for (i = 0; i < XNETIORING_WIN32_MAX_PASSIVE; ++i) {
+            if (win0->m_passive[i].m_notify &&
+                win0->m_passive[i].m_token == (intptr_t)completionKey) {
+                win0->m_passive[i].m_notify((intptr_t)completionKey);
+                break;
+            }
+        }
+        return;
+    }
+
     XEventContext_IOCP* ioCtx = (XEventContext_IOCP*)overlapped;
     XEventContextCompletionCallback completionCallback = NULL;
     void* completionUserData = NULL;
@@ -464,28 +510,81 @@ static bool VXNetIoRingWin32_registerEvent(XAbstractNetIoRing* self, XFd fd) {
                                   (ULONG_PTR)desc->object, 0) != NULL;
 }
 
-/* 注册裸 OS fd 为被动可读事件源：Windows 无等价原语，恒不支持。
+/* ================================================================
+ * 被动等待令牌通道（RegisterWaitForSingleObject 桥）
  *
- * IOCP 只接纳与 OVERLAPPED I/O 绑定的 HANDLE，不存在「把一个只读设备 fd
- * 挂进完成端口等待集」的原语；Windows 的输入侧本就由窗口消息驱动
- * （WM_POINTER / WM_MOUSE），经 XPlatformNativeWindow 的事件泵进入框架，
- * 不需要本通道。返回 false ⇒ 调用方（fbdev 触摸泵等）保留轮询兜底路径，
- * Windows 行为与本 API 引入前逐位一致。 */
-static bool VXNetIoRingWin32_registerPassiveOsFd(XAbstractNetIoRing* self,
-                                                  int osFd,
-                                                  void (*notify)(int osFd)) {
-    (void)self;
-    (void)osFd;
-    (void)notify;
-    return false;
+ * win32 的可等待内核对象（如 pcap_getevent 的就绪事件）不是 OS fd、也挂不
+ * 进完成端口（IOCP 只接纳 OVERLAPPED I/O 绑定的句柄）；标准桥 = 系统等待
+ * 线程代等事件，就绪时投一枚带标记的完成包唤醒事件循环：
+ *   事件置位 → xnetio_passiveWaitCb（等待线程，只投包）→ 主循环
+ *   processOneCompletion 识别 m_passiveOverlapped 标记 → notify(令牌)。
+ * 事件复位由内核侧负责（pcap：缓冲读空时复位）⇒ notify 必须**抽干**，
+ * 否则事件不复位 = 忙唤醒（与 posix 被动 fd 通道「属主必须读空」同纪律）。
+ * ================================================================ */
+
+/* 系统等待线程回调（WT_EXECUTEINWAITTHREAD）：只投完成包，不碰属主状态
+ * （属主的数据在主线程的 notify 里消费）。令牌经 completionKey 带回主循环。 */
+static VOID CALLBACK xnetio_passiveWaitCb(PVOID ctx, BOOLEAN timedOut) {
+    XNetIoRingWin32PassiveSlot* slot = (XNetIoRingWin32PassiveSlot*)ctx;
+    XNetIoRingWin32* win;
+
+    if (!slot || timedOut) return;   /* INFINITE 等待不会超时；防御 */
+    win = (XNetIoRingWin32*)slot->m_ring;
+    if (!win || !win->m_iocp) return;
+    (void)PostQueuedCompletionStatus(win->m_iocp, 0,
+                                     (ULONG_PTR)slot->m_token,
+                                     &win->m_passiveOverlapped);
 }
 
-/* 注销裸 OS fd 被动事件源：Windows 从未注册（见上），恒幂等成功。 */
-static bool VXNetIoRingWin32_unregisterPassiveOsFd(XAbstractNetIoRing* self,
-                                                    int osFd) {
-    (void)self;
-    (void)osFd;
+static bool VXNetIoRingWin32_registerPassiveWaitable(XAbstractNetIoRing* self,
+                                                      intptr_t token,
+                                                      void (*notify)(intptr_t token)) {
+    XNetIoRingWin32* win = (XNetIoRingWin32*)self;
+    XNetIoRingWin32PassiveSlot* slot = NULL;
+    HANDLE wait = NULL;
+    int i;
+
+    if (!win || !win->m_iocp || token <= 0 || !notify) return false;
+    for (i = 0; i < XNETIORING_WIN32_MAX_PASSIVE; ++i) {
+        if (win->m_passive[i].m_notify && win->m_passive[i].m_token == token)
+            return true;   /* 已注册：幂等成功 */
+    }
+    for (i = 0; i < XNETIORING_WIN32_MAX_PASSIVE; ++i) {
+        if (!win->m_passive[i].m_notify) { slot = &win->m_passive[i]; break; }
+    }
+    if (!slot) return false;   /* 槽满：消费方回落轮询 */
+
+    /* 注册发生在主线程（消费方打开/首拍时）；槽字段在写后由
+     * RegisterWaitForSingleObject 内部同步对等待线程可见。 */
+    if (!RegisterWaitForSingleObject(&wait, (HANDLE)token,
+                                     xnetio_passiveWaitCb, slot, INFINITE,
+                                     WT_EXECUTEINWAITTHREAD))
+        return false;
+    slot->m_ring = win;
+    slot->m_token = token;
+    slot->m_notify = notify;
+    slot->m_wait = wait;
+    ++win->m_passiveCount;
     return true;
+}
+
+static bool VXNetIoRingWin32_unregisterPassiveWaitable(XAbstractNetIoRing* self,
+                                                         intptr_t token) {
+    XNetIoRingWin32* win = (XNetIoRingWin32*)self;
+    int i;
+
+    if (!win) return false;
+    for (i = 0; i < XNETIORING_WIN32_MAX_PASSIVE; ++i) {
+        if (win->m_passive[i].m_notify && win->m_passive[i].m_token == token) {
+            /* INVALID_HANDLE_VALUE：同步等等待线程回调全部离开本槽后才
+             * 返回 ⇒ 之后清槽不会与回调竞态。 */
+            UnregisterWaitEx(win->m_passive[i].m_wait, INVALID_HANDLE_VALUE);
+            XMemset(&win->m_passive[i], 0, sizeof(XNetIoRingWin32PassiveSlot));
+            --win->m_passiveCount;
+            return true;
+        }
+    }
+    return true;   /* 本就未注册：幂等成功 */
 }
 
 /* 阻塞等待事件（虚函数） */
@@ -641,8 +740,19 @@ static void VXNetIoRingWin32_wakeUp(XAbstractNetIoRing* self) {
  * ================================================================ */
 static void VXNetIoRingWin32_deinit(XAbstractNetIoRing* obj) {
     XNetIoRingWin32* win = (XNetIoRingWin32*)obj;
+    int i;
 
     if (!win) return;
+
+    /* 被动等待令牌：先撤全部注册（同步等等待线程离开），再关 IOCP——
+     * 否则在途回调会摸已失效端口。 */
+    for (i = 0; i < XNETIORING_WIN32_MAX_PASSIVE; ++i) {
+        if (win->m_passive[i].m_notify) {
+            UnregisterWaitEx(win->m_passive[i].m_wait, INVALID_HANDLE_VALUE);
+            XMemset(&win->m_passive[i], 0, sizeof(XNetIoRingWin32PassiveSlot));
+        }
+    }
+    win->m_passiveCount = 0;
 
     /* 关闭 IOCP 端口（仅当本实例创建了它） */
     if (win->m_ownsIocp && win->m_iocp) {
@@ -676,8 +786,8 @@ XVtable* XNetIoRingWin32_class_init(void) {
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_GetEventFd,    VXNetIoRingWin32_getEventFd);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_PollPlatform,  VXNetIoRingWin32_pollPlatform);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_RegisterEvent, VXNetIoRingWin32_registerEvent);
-    XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_RegisterPassiveOsFd, VXNetIoRingWin32_registerPassiveOsFd);
-    XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_UnregisterPassiveOsFd, VXNetIoRingWin32_unregisterPassiveOsFd);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_RegisterPassiveWaitable, VXNetIoRingWin32_registerPassiveWaitable);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_UnregisterPassiveWaitable, VXNetIoRingWin32_unregisterPassiveWaitable);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_WaitForEvents, VXNetIoRingWin32_waitForEvents);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_WakeUp,        VXNetIoRingWin32_wakeUp);
 

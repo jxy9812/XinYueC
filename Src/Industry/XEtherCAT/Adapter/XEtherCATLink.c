@@ -419,13 +419,6 @@ XEtherCATLink* XEtherCATLink_create(XEtherCATMaster* master)
     return self;
 }
 
-void XEtherCATLink_deinit(XEtherCATLink* self)
-{
-    if (!self) return;
-    if (self->m_started) VXEtherCATLink_stop(&self->m_base);
-    XClass_Deinit_Parent(XIoLink, (XIoLink*)self);
-}
-
 XEtherCATMaster* XEtherCATLink_master(const XEtherCATLink* self)
 {
     return self ? self->m_master : NULL;

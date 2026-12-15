@@ -16,8 +16,10 @@
  *             AL 错误 0x001B；重发 LRW（新一轮输出事件）即清错误。
  */
 #include "XEtherCATSlave.h"
+#include "XEtherCATSlaveDc.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 #include <string.h>
 
@@ -133,7 +135,8 @@ static uint64_t xethercatSlaveNowNs(const XEtherCATSlave* slave)
 {
     if (!slave) return 0u;
     if (slave->m_timeFn != NULL) return slave->m_timeFn(slave->m_timeCtx);
-    if (slave->m_usesSoftEsc != 0u) return slave->m_softEsc.m_localTimeNs;
+    if (slave->m_usesSoftEsc != 0u)
+        return XEtherCATSlaveSoftwareEsc_localTimeNs(&slave->m_softEsc);
     return 0u;
 }
 
@@ -158,8 +161,7 @@ static uint32_t xethercatSlaveSyncCount(const XEtherCATSlave* slave, uint8_t act
     if (!XEtherCATSlaveEsc_readBlock(&slave->m_esc, startReg, startBuf, 8u)) return 0u;
     start = xethercatSlaveReadU64(startBuf);
     now = xethercatSlaveNowNs(slave);
-    if (now < start) return 0u;
-    return (uint32_t)((now - start) / (uint64_t)cycle + 1u);
+    return XEtherCATSlaveDc_pulseCount(now, start, cycle);
 }
 
 /** @brief SYNC 脉冲回调：run 里发现惰性计数前进时通知一次（报当前计数）。 */
@@ -694,7 +696,8 @@ void XEtherCATSlave_run(XEtherCATSlave* slave)
 
     /* 注入时间源：推进软件 ESC 本地 DC 计数（0x0900 锁存与看门狗都看它）。 */
     if (slave->m_usesSoftEsc != 0u && slave->m_timeFn != NULL)
-        slave->m_softEsc.m_localTimeNs = slave->m_timeFn(slave->m_timeCtx);
+        XEtherCATSlaveSoftwareEsc_setLocalTime(&slave->m_softEsc,
+                                               slave->m_timeFn(slave->m_timeCtx));
 
     /* 内置软件 ESC 的事件位；外部后端轮询 SM0 状态寄存器的“邮箱满”。 */
     if (slave->m_usesSoftEsc != 0u) {
@@ -846,4 +849,4 @@ uint16_t XEtherCATSlave_mailboxLength(const XEtherCATSlave* slave)
     return slave ? slave->m_mailboxLength : 0u;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */

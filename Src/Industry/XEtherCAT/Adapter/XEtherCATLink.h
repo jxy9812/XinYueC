@@ -92,7 +92,8 @@ typedef struct XEtherCATLink {
 XVtable* XEtherCATLink_class_init(void);
 void XEtherCATLink_init(XEtherCATLink* link, XEtherCATMaster* master);
 XEtherCATLink* XEtherCATLink_create(XEtherCATMaster* master);
-void XEtherCATLink_deinit(XEtherCATLink* link);
+/* 释放：不设公开 _deinit（仓库约定）——堆 XClassDelete / 栈 XClassDeinit，
+ * 析构虚槽（EXClass_Deinit）自动停链路并回父类。 */
 
 /** @brief 所属主站（借用）。 */
 XEtherCATMaster* XEtherCATLink_master(const XEtherCATLink* link);

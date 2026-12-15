@@ -98,7 +98,8 @@ extern "C" {
 #include "XTimer.h"
 #include "XCircularQueue.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_MASTER_ON
 
 /** @brief SDO 队列容量。 */
 #ifndef XETHERCAT_SDO_QUEUE_CAP
@@ -373,8 +374,8 @@ void XEtherCATMaster_init(XEtherCATMaster* master, XEtherCATPort* port);
  */
 XEtherCATMaster* XEtherCATMaster_create(XEtherCATPort* port);
 
-/** @brief 反初始化（停止并释放内部队列）。 */
-void XEtherCATMaster_deinit(XEtherCATMaster* master);
+/* 释放：不设公开 _deinit（仓库约定）——堆 XClassDelete / 栈 XClassDeinit，
+ * 析构虚槽自动停止并释放内部队列。 */
 
 /* ==================== 配置 ==================== */
 
@@ -772,7 +773,7 @@ void* XEtherCATMaster_slaveStateChanged_signal(XEtherCATMaster* master);
 /** @brief 错误信号（错误码/文本经访问器读取）。 */
 void* XEtherCATMaster_errorOccurred_signal(XEtherCATMaster* master);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_MASTER_ON */
 
 #ifdef __cplusplus
 }

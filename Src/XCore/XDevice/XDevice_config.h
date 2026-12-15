@@ -104,28 +104,28 @@
 #endif
 
 /** @brief EtherCAT 二层原始以太网设备开关（帧语义设备；门面
- *         Src/XCore/XDevice/XDeviceEtherCAT.h）。
- * @details 平台实现由 XDEVICE_ETHERCAT_PLATFORM_ON 选择：
- *            - Windows：Drive/windows/Device/EtherCAT/XDeviceEtherCAT_win32.c
+ *         Src/XCore/XDevice/XDeviceEth.h）。
+ * @details 平台实现由 XDEVICE_ETH_PLATFORM_ON 选择：
+ *            - Windows：Drive/windows/Device/Eth/XDeviceEth_win32.c
  *              （动态加载 Npcap/wpcap.dll，不引入 SDK 依赖）
- *            - Linux：Drive/Posix/Device/EtherCAT/XDeviceEtherCAT_posix.c
- *              （AF_PACKET/SOCK_RAW）
- *            - 其它平台：Drive/Unsupported/.../XDeviceEtherCAT_unsupported.c
+ *            - Linux：Drive/Posix/Device/Eth/XDeviceEth_posix.c
+ *              （双形态：AF_PACKET/SOCK_RAW + TAP(/dev/net/tun)，按 m_kind）
+ *            - 其它平台：Drive/Unsupported/.../XDeviceEth_unsupported.c
  *              安全桩（open 明确失败，不误报成功）。
- *          协议层（Src/Industry/XEtherCAT）只经 XDeviceEtherCAT 门面收发，零平台
+ *          协议层（Src/Industry/XEtherCAT 等）只经 XDeviceEth 门面收发，零平台
  *          头文件/零平台 API。 */
-#ifndef XDEVICE_ETHERCAT_ON
-#define XDEVICE_ETHERCAT_ON 1
+#ifndef XDEVICE_ETH_ON
+#define XDEVICE_ETH_ON 1
 #endif
 
 /** @brief EtherCAT 平台钩子是否已有真实实现。 */
-#ifndef XDEVICE_ETHERCAT_PLATFORM_ON
+#ifndef XDEVICE_ETH_PLATFORM_ON
 #if XPLATFORM_WINDOWS
-#define XDEVICE_ETHERCAT_PLATFORM_ON 1      /* Npcap（需运行期安装 wpcap.dll） */
+#define XDEVICE_ETH_PLATFORM_ON 1      /* Npcap（需运行期安装 wpcap.dll） */
 #elif XPLATFORM_POSIX && defined(__linux__)
-#define XDEVICE_ETHERCAT_PLATFORM_ON 1      /* AF_PACKET */
+#define XDEVICE_ETH_PLATFORM_ON 1      /* AF_PACKET + TAP */
 #else
-#define XDEVICE_ETHERCAT_PLATFORM_ON 0
+#define XDEVICE_ETH_PLATFORM_ON 0
 #endif
 #endif
 

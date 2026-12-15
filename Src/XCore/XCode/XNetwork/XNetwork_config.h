@@ -157,9 +157,9 @@ extern "C" {
 #define XNETWORK_LWIP_DNS_TIMEOUT_MS  5000
 #endif
 
-#ifndef XNETWORK_LWIP_TICK_MS
-#define XNETWORK_LWIP_TICK_MS  1
-#endif
+/* XNETWORK_LWIP_TICK_MS 已删除（2026-12-15）：LWIP_TIMERS_CUSTOM 下 lwIP
+ * 定时器逐个挂 XTimeWheelGroup 事件驱动，收包走事件循环 poll 回调 + 被动
+ * 等待通道——不存在周期 tick，本旋钮从未有消费点（死宏防再被文档误导）。 */
 /**
  * @brief lwIP 操作系统模式选择
  *

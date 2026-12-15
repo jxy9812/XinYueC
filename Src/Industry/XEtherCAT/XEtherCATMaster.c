@@ -7,7 +7,8 @@
 #include "XEtherCATSii.h"
 #include "XEtherCATDiag.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_MASTER_ON
 
 #include "XMemory.h"
 #include "XDateTime.h"
@@ -4394,12 +4395,27 @@ static void VXEtherCATMaster_timerEvent(XObject* obj, XTimerEvent* event)
 
 /* ==================== 类四件套 ==================== */
 
+/* 析构虚槽（EXClass_Deinit）：堆形态 XClassDelete（析构+回收）、栈形态
+ * XClassDeinit 都走这里；不自写公开 _deinit——仓库约定。 */
+static void VXEtherCATMaster_deinit(XObject* obj)
+{
+    XEtherCATMaster* self = (XEtherCATMaster*)obj;
+    if (!self) return;
+    XEtherCATMaster_stop(self);
+    if (self->m_sdoQueue) {
+        XMemory_free(self->m_sdoQueue, XCLASS_DEFAULT_MEMORY_TYPE);
+        self->m_sdoQueue = NULL;
+    }
+    XClassDeinit(&self->m_regQueue);
+    XClass_Deinit_Parent(XObject, (XObject*)self);
+}
+
 XVtable* XEtherCATMaster_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XEtherCATMaster)
     XVTABLE_INHERIT_XCLASS(XObject);
     XVTABLE_OVERLOAD_DEFAULT(EXObject_TimerEvent, VXEtherCATMaster_timerEvent);
-    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, XEtherCATMaster_deinit);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXEtherCATMaster_deinit);
     XCLASS_SHOW_SIZE_DEFAULT(XEtherCATMaster);
     return XVTABLE_DEFAULT;
 }
@@ -4444,18 +4460,6 @@ XEtherCATMaster* XEtherCATMaster_create(XEtherCATPort* port)
     Set_Class_Memory((XObject*)self, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap((XObject*)self, 1);
     return self;
-}
-
-void XEtherCATMaster_deinit(XEtherCATMaster* self)
-{
-    if (!self) return;
-    XEtherCATMaster_stop(self);
-    if (self->m_sdoQueue) {
-        XMemory_free(self->m_sdoQueue, XCLASS_DEFAULT_MEMORY_TYPE);
-        self->m_sdoQueue = NULL;
-    }
-    XClassDeinit(&self->m_regQueue);
-    XClass_Deinit_Parent(XObject, (XObject*)self);
 }
 
 /* ==================== 配置/启动/停止 ==================== */
@@ -5989,4 +5993,4 @@ void* XEtherCATMaster_errorOccurred_signal(XEtherCATMaster* self)
                 XEVENT_PRIORITY_NORMAL);
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_MASTER_ON */

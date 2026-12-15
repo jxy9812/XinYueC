@@ -33,7 +33,8 @@ extern "C" {
 #include "XEtherCATTypes.h"
 #include "XEtherCATSlave_config.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 /* ==================== AL 错误码（SOES esc.h 的 ALERR_* 同名同值） ==================== */
 
@@ -110,7 +111,18 @@ uint16_t XEtherCATSlaveAl_status(const XEtherCATSlaveAl* al);
 /** @brief 0x0134 状态码。 */
 uint16_t XEtherCATSlaveAl_code(const XEtherCATSlaveAl* al);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+/* ==================== 纯函数原子（VirtualSlave 测试替身共用） ==================== */
+
+/** @brief AL 控制字里的目标状态（低 4 位状态掩码；ACK 位被剥掉）。 */
+uint8_t XEtherCATSlaveAl_targetState(uint16_t controlValue);
+
+/** @brief 清除 AL 状态的错误位（ACK 口径：不改状态位）。 */
+uint16_t XEtherCATSlaveAl_clearErrorBit(uint16_t status);
+
+/** @brief 给状态值打错误位（被拒切换/错误收口用）。 */
+uint16_t XEtherCATSlaveAl_withErrorBit(uint8_t state);
+
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */
 
 #ifdef __cplusplus
 }

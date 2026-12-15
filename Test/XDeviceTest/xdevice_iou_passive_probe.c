@@ -6,7 +6,7 @@
  *             → 事件环应当被唤醒并回调 notify。
  *
  *             覆盖三件事：
- *             1. registerPassiveOsFd 返回 true（注册成功）；
+ *             1. registerPassiveWaitable 返回 true（注册成功）；
  *             2. fd 就绪后 waitForEvents 返回且 notify 被调用；
  *             3. **一次性 POLL_ADD 的重挂语义**：第一次就绪回调后，
  *                第二次写入仍能再次唤醒（证明完成后重挂生效）。
@@ -26,7 +26,7 @@
 
 static int g_notifyCount = 0;
 
-static void onPassiveReady(int osFd)
+static void onPassiveReady(intptr_t osFd)
 {
     (void)osFd;
     ++g_notifyCount;
@@ -54,8 +54,8 @@ int main(int argc, char** argv)
     if (!ring) return fail("createPlatform");
     XAbstractNetIoRing_setGlobal(ring);
 
-    regRc = XAbstractNetIoRing_registerPassiveOsFd_base(ring, fds[0],
-                                                         onPassiveReady);
+    regRc = XAbstractNetIoRing_registerPassiveWaitable_base(ring, fds[0],
+                                                             onPassiveReady);
     printf("[IOU-PROBE] engine=%s register rc=%d\n", engine, regRc);
     if (!regRc) {
         fprintf(stderr, "[IOU-PROBE] FAIL: 注册未成功（该引擎不支持？）\n");
@@ -97,7 +97,7 @@ int main(int argc, char** argv)
         return 4;
     }
 
-    XAbstractNetIoRing_unregisterPassiveOsFd_base(ring, fds[0]);
+    XAbstractNetIoRing_unregisterPassiveWaitable_base(ring, fds[0]);
     printf("[IOU-PROBE] PASS: io_uring 被动 fd 通道工作正常"
            "（注册/唤醒/重挂/注销 全通）\n");
     return 0;

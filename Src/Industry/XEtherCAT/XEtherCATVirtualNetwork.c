@@ -6,7 +6,8 @@
 #include "XEtherCATVirtualSlave.h"
 #include "XEtherCATFrame.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_VIRTUAL_ON
 
 #include "XMemory.h"
 #include <string.h>
@@ -209,4 +210,4 @@ uint32_t XEtherCATVirtualNetwork_exchange(void* user, const uint8_t* frame, uint
     return len;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_VIRTUAL_ON */

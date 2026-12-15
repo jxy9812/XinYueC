@@ -11,7 +11,8 @@
 #include "XEtherCATSlave.h"
 #include "XEtherCATSlaveSoftwareEsc.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 #include <string.h>
 
@@ -19,6 +20,23 @@
 
 /** @brief 邮箱窗口至少要放得下邮箱头（长度 u16 + 地址 u16 + 优先级 + 类型）。 */
 #define XETHERCAT_SLAVE_AL_MBX_MIN 6u
+
+/* ==================== 纯函数原子 ==================== */
+
+uint8_t XEtherCATSlaveAl_targetState(uint16_t controlValue)
+{
+    return (uint8_t)((uint16_t)controlValue & XETHERCAT_AL_STATE_MASK);
+}
+
+uint16_t XEtherCATSlaveAl_clearErrorBit(uint16_t status)
+{
+    return (uint16_t)(status & (uint16_t)~XETHERCAT_AL_ERROR_BIT);
+}
+
+uint16_t XEtherCATSlaveAl_withErrorBit(uint8_t state)
+{
+    return (uint16_t)((uint16_t)state | XETHERCAT_AL_ERROR_BIT);
+}
 
 /** @brief 把 AL 状态/状态码写回 ESC（内置软件 ESC 走 setAlStatus，外部后端走寄存器）。 */
 static void xethercatSlaveAlStore(XEtherCATSlave* slave)
@@ -204,7 +222,7 @@ static void xethercatSlaveAlFail(XEtherCATSlave* slave, uint16_t code)
 
     if (!slave) return;
     al = &slave->m_al;
-    al->m_status = (uint16_t)((uint16_t)al->m_state | XETHERCAT_AL_ERROR_BIT);
+    al->m_status = XEtherCATSlaveAl_withErrorBit(al->m_state);
     al->m_statusCode = code;
     xethercatSlaveAlStore(slave);
 }
@@ -225,7 +243,7 @@ static void xethercatSlaveAlFailTo(XEtherCATSlave* slave, XEtherCATState to, uin
     al = &slave->m_al;
     from = al->m_state;
     al->m_state = to;
-    al->m_status = (uint16_t)((uint16_t)to | XETHERCAT_AL_ERROR_BIT);
+    al->m_status = XEtherCATSlaveAl_withErrorBit(to);
     al->m_statusCode = code;
     ++al->m_transitions;
     xethercatSlaveAlStore(slave);
@@ -261,8 +279,8 @@ bool XEtherCATSlaveAl_handleControl(XEtherCATSlave* slave, uint16_t controlValue
     if (!slave) return false;
     al = &slave->m_al;
     ack = (controlValue & XETHERCAT_AL_ACK_ERROR) != 0u;
-    requested = (uint8_t)((uint16_t)controlValue & XETHERCAT_AL_STATE_MASK);
-    current = (uint8_t)((uint16_t)al->m_state & XETHERCAT_AL_STATE_MASK);
+    requested = XEtherCATSlaveAl_targetState(controlValue);
+    current = XEtherCATSlaveAl_targetState(al->m_status);
     /* SOES esc.c 1113~1122：请求回 INIT（裸 0x01，不带 ACK 位）本身也视作
      * 错误确认——主站用一次裸 INIT 就能做错误恢复。 */
     if (requested == (uint8_t)XEtherCATState_Init) ack = true;
@@ -274,7 +292,7 @@ bool XEtherCATSlaveAl_handleControl(XEtherCATSlave* slave, uint16_t controlValue
      * （含 SAFEOP→SAFEOP 的同状态重校）在下面的分支里处理，不能在这里
      * 提前短路（SOES esc.c 同款：清错后仍进状态机分派）。 */
     if (ack) {
-        al->m_status = (uint16_t)((uint16_t)al->m_status & XETHERCAT_AL_STATE_MASK);
+        al->m_status = XEtherCATSlaveAl_clearErrorBit(al->m_status);
         al->m_statusCode = XETHERCAT_SLAVE_ALERR_NONE;
     }
 
@@ -416,4 +434,4 @@ uint16_t XEtherCATSlaveAl_code(const XEtherCATSlaveAl* al)
     return al ? al->m_statusCode : XETHERCAT_SLAVE_ALERR_NONE;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */

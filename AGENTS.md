@@ -54,11 +54,26 @@
 - **XEtherCAT 主站 + 从站栈（2026-12-13 起战役，进行中）**：库在
   `Src/Industry/XEtherCAT/`（**主站与从站栈同目录平铺**；从站栈文件名统一
   `XEtherCATSlave*`，2026-12-14 用户定案，不设单独 XEtherCATSlave 目录）；
-  适配层在 `Src/Industry/XEtherCATAdapter/`（`XEtherCATLink`=XIoLink 的
-  EtherCAT 后端；`XEtherCATIoModule`=通用 IO 模块基类，读厂家 ESI 自动生成
-  `XEtherCATSlaveSetup` 与 `XIoTable`，`XEtherCATZsDioIo`=厂家子类；适配层依赖
-  XIoTable 所以**不能**进协议核心目录）；平台钩子 `Drive/{windows,posix}/Device/EtherCAT/`。
-  分层铁律：协议核心不 include 任何 XIo*/平台头（`gate.ps1 layering` 把关）。
+  适配层在 `Src/Industry/XEtherCAT/Adapter/`（2026-12-15 并入同目录；
+  `XEtherCATLink`=XIoLink 的 EtherCAT 后端；`XEtherCATIoModule`=通用 IO 模块
+  基类，读厂家 ESI 自动生成 `XEtherCATSlaveSetup` 与 `XIoTable`，
+  `XEtherCATZsDioIo`=厂家子类；适配层依赖 XIoTable——layering 对
+  `Adapter/` 子目录豁免 XIo* 检查、平台头仍禁）；平台钩子
+  `Drive/{windows,posix}/Device/Eth/`。
+  分层铁律：协议核心（`XEtherCAT/` 下除 `Adapter/` 外）不 include 任何
+  XIo*/平台头（`gate.ps1 layering` 把关）。
+  **子模块裁剪开关 `XEtherCATConfig.h`**（2026-12-15）：MASTER/ESI/DIAG/
+  VIRTUAL/SLAVE/SLAVE_OBJECT 各自 `#ifndef` 缺省（派生自
+  XINDUSTRY_ETHERCAT_ON），产品在强制包含里提前覆盖；从站栈**不再细拆**
+  （Al/Coe/Emcy/Sii/Esc/软件 ESC 耦合为一条栈，拆细是假开关）；
+  `XEtherCAT_TEST_ON` 为派生锁（main.c 派发、XIndustryTest 声明、测试文件
+  三处同用，裁掉任一子模块回归自动消失不报链接错）。
+  **语义单源引擎（2026-12-15 抽取）**：`XEtherCATSlaveDc`（DC 寄存器引擎，
+  0x0900~0x09FF 语义；软件 ESC 与虚拟从站共同委托；0x0910 稳态抽象两端口径
+  ——RawWrite/OffsetAdjust——由 m_sysTimeMode 参数化）与 `XEtherCATSlaveEeprom`
+  （EEPROM/0x0502 状态机 + BUSY/NACK/R64 钩子单源，顺带补了 S10#3 软件版
+  钩子零用例的缺口——11d 段直接对引擎做单元回归）；AL 位操作原子
+  （targetState/clearErrorBit/withErrorBit）在 SlaveAl.h，虚拟从站 AL 共用。
   **门禁**：`.zcode/ecat-gate/gate.ps1 snapshot|diff|build|layering|test|selfcheck`
   （build=删 obj 全量重编；test=`--test xethercat`；EtherCAT 相关告警必须为 0）。
   **进度**（2026-12-14 S13 闭环收口）：S0~S12 完成（xethercat 回归 1410/0）；
@@ -104,6 +119,35 @@
   ③ stash-pop 文本级 3-way 把新旧两份 `waitRunState` 都留下（语义冲突、文本
   干净不报冲突）⇒ m512 测试删旧签名版。合并后**必须**全量重编 + `--test
   xethercat` 复验（本批以 gate 实测为准）。
+- **网络层统一 XDeviceEth + 收包异步化 + lwip 后端（2026-12-15 战役收口；
+  **全量细节/契约/根修清单/配方见 `docs/XDeviceEth.md`**）**：
+  XDeviceEtherCAT 泛化为 `XDeviceEth`（类别名 "eth"；win32=NpcapSession
+  动态加载会话层；posix=AF_PACKET+TAP 双形态，`m_kind` 选项；etherType
+  0=收全部）。**收包异步化三件套**：`XDeviceEth_waitable(fd)` 取平台可等
+  待内核就绪对象（posix=裸 fd；win32=pcap_getevent 事件 HANDLE）→
+  `XAbstractNetIoRing_RegisterPassiveWaitable(intptr_t,notify)` 被动通道
+  （与 PassiveOsFd 合一；消费方：串口/触摸/X11/lwip netif/探针）→ win32
+  RegisterWait→PostQueued 桥（标记完成包，deinit 先撤注册）→ lwip netif
+  惰性注册+notify 抽干+回落轮询。lwIP 定时器无 tick（LWIP_TIMERS_CUSTOM
+  逐个挂 TimeWheel；LWIP_TICK_MS 死宏已删）。**验证全绿**：gate 三连 +
+  WSL gcc 8TU + waitable 探针两段（桥/pcap 端到端 11 次逐包唤醒）+ 独立
+  lwip 树真跑（xdevice-network PASS、udp-directed **14/0**、百度
+  **HTTP 200 + HTTPS TLSv1.2 200**）+ 延迟实测（UDP 回环 p50 69µs，与 OS
+  栈同量级、尾延迟更平滑）。**铁律级 gotcha（细节见 docs §7/§8）**：
+  ① 宏屏蔽的子系统（lwip_win32/lwip 胶水）编译与运行两层脱节都能全绿
+  藏住——check_lwip_win32.bat 单 TU 专项编译 + 独立树真跑既有测试，
+  缺一不可；② pcap_t*/结构体指针当 OS 句柄是历史实锅家族（污染完成
+  端口/ERR_VAL）；③ 原生句柄不进 XFileDescriptor 表（fd 表=编号+元数据）；
+  ④ 双栈 Any 绑定（bindAny=Qt6.8 双栈 v6 型 ::）在 Raw pcb 必须归一为
+  IPADDR_TYPE_ANY；⑤ 回环队列交付 IP 层 pbuf，回环 netif input 必须挂
+  ip_input 而非 ethernet_input；⑥ NO_SYS 回环交付需主循环调
+  netif_poll_all（胶水 XDeviceNetwork_poll 已补）；⑦ lwip 后端错误码注入
+  五件套显式报不支持（防假绿）；⑧ NpcapSession_open/close 必须维护
+  m_open（曾恒 0 让 getEvent 守卫挡掉一切会话）；⑨ 验证件 exe 别落 TEMP
+  （360 拦新编 exe「拒绝访问」）。配方六 bat（build-hsf/）：
+  build_lwip_tree / build_lwip_host / run_lwip_probe / check_lwip_win32 /
+  build_probe / run_lat_probe；宿主 exe 门禁树与 lwip 树互相覆盖
+  （门禁原版备份 bin/XinYueC_Static.socketmode.bak）。
 - **Python 参考实现对齐**：HighSpeedFilter 的 C 服务端对齐
   `HighSpeedFilter/server_py`（现场模拟口径以
   `server_py/run_server_sim.bat` 即 `python -m hsfsrv --sim --port 6200`

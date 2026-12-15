@@ -16,6 +16,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+#include "XEtherCATConfig.h"
 #include"CXinYueConfig.h"
 #include <stdbool.h>
 #include "XTestMenu.h"
@@ -31,7 +32,7 @@ void XTestMenu_XIndustryTest(XTestMenu* root);
 	int XIndustryModbusTest_run(void);
 	void XIndustryModbusTest(XVariant* data);
 #endif
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_TEST_ON
 	/* EtherCAT 主站/链路回归（虚拟口 + ZS-DIO 虚拟从站，无硬件）。 */
 	bool XEtherCATTest_runAll(void);
 	void XEtherCATTest(XVariant* data);

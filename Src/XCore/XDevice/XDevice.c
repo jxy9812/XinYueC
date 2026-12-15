@@ -7,7 +7,7 @@
 #include "XDeviceDir.h"
 #include "XDeviceConsole.h"
 #include "XDeviceCan.h"
-#include "XDeviceEtherCAT.h"
+#include "XDeviceEth.h"
 #include "XDeviceUsbHost.h"
 #include "XDeviceUsbGadget.h"
 #include "XDeviceWiFi.h"
@@ -396,9 +396,9 @@ XFd XDevice_openClass(const char* className, const XDeviceOpenOptions* opts, int
 			device = XDevice_find(className);
 		}
 #endif
-#if XDEVICE_ON && XDEVICE_ETHERCAT_ON
-		if (!device && XStrcmp(className, "ethercat") == 0) {
-			XDeviceEtherCAT_register();
+#if XDEVICE_ON && XDEVICE_ETH_ON
+		if (!device && XStrcmp(className, "eth") == 0) {
+			XDeviceEth_register();
 			device = XDevice_find(className);
 		}
 #endif

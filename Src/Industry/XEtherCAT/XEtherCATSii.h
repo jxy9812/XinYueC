@@ -25,7 +25,8 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_MASTER_ON
 
 /**
  * @brief SII 固定区的身份四元组（对应 CoE 0x1018:1~4）。
@@ -93,7 +94,7 @@ bool XEtherCATSii_findCategory(const uint16_t* words, uint32_t wordCount,
 bool XEtherCATSii_string(const uint16_t* words, uint32_t wordCount, uint16_t stringIndex,
                          char* buf, uint32_t cap);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_MASTER_ON */
 
 #ifdef __cplusplus
 }

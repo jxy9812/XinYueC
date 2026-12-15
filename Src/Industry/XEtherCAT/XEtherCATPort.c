@@ -63,13 +63,6 @@ void XEtherCATPort_init(XEtherCATPort* port)
     port->m_opened = 0u;
 }
 
-void XEtherCATPort_deinit(XEtherCATPort* port)
-{
-    if (!port) return;
-    XEtherCATPort_close(port);
-    XClass_Deinit_Parent(XObject, (XObject*)port);
-}
-
 /* ==================== 配置 ==================== */
 
 bool XEtherCATPort_setInterfaceName(XEtherCATPort* port, const char* name)

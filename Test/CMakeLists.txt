@@ -252,6 +252,12 @@ list(REMOVE_ITEM TEST_FILE
 # io_uring 侧验证工具），不得卷入主程序（与 main.c 重复定义 main）。
 list(REMOVE_ITEM TEST_FILE
     "${CMAKE_CURRENT_LIST_DIR}/XDeviceTest/xdevice_iou_passive_probe.c")
+# xdevice_win_waitable_probe 同理：自带 main 的 Windows「被动等待令牌」通道
+# 探针独立可执行（XDeviceWinWaitableProbe 目标，2026-12-15 收包异步化批次
+# 的运行时验证件：段1=RegisterWait→PostQueued 桥，段2=pcap_getevent 端到端），
+# 不得卷入主程序（与 main.c 重复定义 main）。
+list(REMOVE_ITEM TEST_FILE
+    "${CMAKE_CURRENT_LIST_DIR}/XDeviceTest/xdevice_win_waitable_probe.c")
 # xprotocol_campaign_test 的旧剔除项随 2026-10-29 去 main 收编一并移除
 # （见上方五个闭环测试收编说明）。
 
@@ -422,6 +428,21 @@ if(UNIX)
     target_link_libraries(XDeviceIoUPassiveProbe ${EXPORT_NAME}S ${XINYUE_UNIX_THREAD_LIBS} ${XINYUE_UNIX_EXTRA_LIBS} mbedtls lwip zlib fatfs pcre2 ${EXPORT_NAME}S)
 else()
     message(STATUS "XDeviceIoUPassiveProbe：POSIX 专属（pipe/io_uring/epoll），Windows 构建跳过")
+endif()
+
+# ==================== Windows 被动等待令牌通道探针（独立可执行） ====================
+# 用法：XDeviceWinWaitableProbe（无参数）。段1=RegisterWaitForSingleObject
+# →PostQueued 桥（纯内核事件，不依赖 Npcap）；段2=pcap_getevent 令牌端到端
+# （需 Npcap）。[2026-12-15] 本探针**本质属 Windows**（RegisterWait/IOCP
+# 无 POSIX 对应）⇒ 目标只在 Windows 下创建，与 XDeviceIoUPassiveProbe 的
+# UNIX 门互为镜像。
+if(WIN32)
+    add_executable(XDeviceWinWaitableProbe
+        "${CMAKE_CURRENT_LIST_DIR}/XDeviceTest/xdevice_win_waitable_probe.c"
+    )
+    target_link_libraries(XDeviceWinWaitableProbe ${EXPORT_NAME}S ws2_32)
+else()
+    message(STATUS "XDeviceWinWaitableProbe：Windows 专属（RegisterWait/IOCP 桥），非 Windows 构建跳过")
 endif()
 
 # ==================== 安卓真机 Modbus TCP 主站轮询探针（独立可执行） ====================

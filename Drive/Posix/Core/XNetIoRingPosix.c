@@ -387,7 +387,7 @@ typedef struct XNetIoRingPosix {
      * 才能继续监听（见 ioArmPassive）。 */
     struct {
         int  m_osFd;               /**< 裸 OS fd（内核编号空间）。 */
-        void (*m_notify)(int);    /**< 就绪回调（NULL=仅唤醒不通知）。 */
+        void (*m_notify)(intptr_t); /**< 就绪回调（NULL=仅唤醒不通知；2026-12-15 令牌合一为 intptr_t）。 */
         XEventContext m_ctx;      /**< 专属完成上下文（user_data 指向它）。 */
         bool m_armed;              /**< POLL_ADD 是否在飞。 */
         bool m_multiFailed;        /**< 一次性形态也被内核拒 ⇒ 彻底放弃该 fd。 */
@@ -405,7 +405,7 @@ typedef struct XNetIoRingPosix {
      * 只作为「可读即唤醒事件循环」的等待项。就绪时按记录回调 notify。 */
     struct {
         int  m_osFd;               /**< 裸 OS fd（内核编号空间）。 */
-        void (*m_notify)(int);    /**< 就绪回调（NULL=仅唤醒不通知）。 */
+        void (*m_notify)(intptr_t); /**< 就绪回调（NULL=仅唤醒不通知；2026-12-15 令牌合一为 intptr_t）。 */
     } m_passive[XNET_PASSIVE_MAX];
     int     m_passiveCount;       /**< 已注册被动 fd 数。 */
 #endif /* XNET_BUILD_EPOLL */
@@ -417,11 +417,11 @@ typedef struct XNetIoRingPosix {
 static XFd   VXNetIoRingPosix_getEventFd(XAbstractNetIoRing* self);
 static void  VXNetIoRingPosix_pollPlatform(XAbstractNetIoRing* self);
 static bool  VXNetIoRingPosix_registerEvent(XAbstractNetIoRing* self, XFd fd);
-static bool  VXNetIoRingPosix_registerPassiveOsFd(XAbstractNetIoRing* self,
-                                                   int osFd,
-                                                   void (*notify)(int osFd));
-static bool  VXNetIoRingPosix_unregisterPassiveOsFd(XAbstractNetIoRing* self,
-                                                     int osFd);
+static bool  VXNetIoRingPosix_registerPassiveWaitable(XAbstractNetIoRing* self,
+                                                       intptr_t token,
+                                                       void (*notify)(intptr_t token));
+static bool  VXNetIoRingPosix_unregisterPassiveWaitable(XAbstractNetIoRing* self,
+                                                         intptr_t token);
 static void  VXNetIoRingPosix_waitForEvents(XAbstractNetIoRing* self, int timeoutMs);
 static void  VXNetIoRingPosix_wakeUp(XAbstractNetIoRing* self);
 static void  VXNetIoRingPosix_deinit(XAbstractNetIoRing* obj);
@@ -556,7 +556,7 @@ static void ioAdvanceCq(XNetIoRingPosix* posix) {
  *          在 io_uring 引擎上**注册成功但永不触发**（静默失聪），调用方只能
  *          回落轮询兜底 ⇒ 串口无法接入事件等待集。改为②后，5.10 与 5.13+
  *          行为一致（都是「就绪 ⇒ 通知 ⇒ 重挂」），epoll 引擎天然就是②的语义，
- *          两个引擎就此统一（见 registerPassiveOsFd 的口径说明）。
+ *          两个引擎就此统一（见 registerPassiveWaitable 的口径说明）。
  *
  *          ② 的重挂纪律：完成分派里通知属主**之后**才重挂（属主先把数据读空
  *          ⇒ 重挂不会立即就绪 ⇒ 无 CQ 风暴）；属主未读空时重挂会立即再就绪，
@@ -606,7 +606,7 @@ static bool ioArmPassive(XNetIoRingPosix* posix, int idx) {
  * @param flags CQE 标志（IORING_CQE_F_MORE 等）；用于判定 multishot 仍在生效。
  */
 static void ioDispatchPassive(XNetIoRingPosix* posix, int idx, int res, unsigned flags) {
-    void (*notify)(int);
+    void (*notify)(intptr_t);
     int osFd;
     if (!posix || idx < 0 || idx >= posix->m_passiveIoCount) return;
     RINGDBG("dispatch idx=%d osFd=%d res=%d flags=%u more=%d",
@@ -655,7 +655,7 @@ static void ioDispatchPassive(XNetIoRingPosix* posix, int idx, int res, unsigned
     notify = posix->m_passiveIo[idx].m_notify;
     osFd = posix->m_passiveIo[idx].m_osFd;
     RINGDBG("notify osFd=%d", osFd);
-    if (notify) notify(osFd);
+    if (notify) notify((intptr_t)osFd);
     /* [S4 根修 2026-10-31] 纯 HUP/ERR（对端已关闭、无 IN）：multishot 被
      * 内核终止（CQE 无 F_MORE 属正常语义而非「内核不支持」），且对持续
      * HUP 的 fd 一次性重挂会立即再完成 ⇒ 无限重挂风暴（S4 实证：单场景
@@ -1066,7 +1066,7 @@ static void epPollPlatform(XNetIoRingPosix* posix, XAbstractNetIoRing* self) {
         }
         {
             /* [S4 根修 2026-10-31] 被动可读 fd（串口/触摸等待集通道）分派：
-             * registerPassiveOsFd 的 epoll 分支把 fd 记账进 m_passive 表并
+             * registerPassiveWaitable 的 epoll 分支把 fd 记账进 m_passive 表并
              * epoll_ctl ADD 成功，但事件分派此前缺失——EPOLLIN 到达后
              * epTakePending 查无网络 pending 即被静默丢弃，串口在 epoll
              * 引擎上永久失聪且无轮询兜底（S4@WSL2 实证：帧上线、从站
@@ -1077,7 +1077,7 @@ static void epPollPlatform(XNetIoRingPosix* posix, XAbstractNetIoRing* self) {
             for (pi = 0; pi < posix->m_passiveCount; ++pi) {
                 if (posix->m_passive[pi].m_osFd == fd) {
                     if (posix->m_passive[pi].m_notify)
-                        posix->m_passive[pi].m_notify(fd);
+                        posix->m_passive[pi].m_notify((intptr_t)fd);
                     passiveFd = true;
                     break;
                 }
@@ -1199,11 +1199,13 @@ static bool VXNetIoRingPosix_registerEvent(XAbstractNetIoRing* self, XFd fd) {
  *          记录表容量上限 XNET_PASSIVE_MAX；重复注册同一 fd 幂等（更新
  *          回调指针，不重复 ADD）。
  */
-static bool VXNetIoRingPosix_registerPassiveOsFd(XAbstractNetIoRing* self,
-                                                  int osFd,
-                                                  void (*notify)(int osFd)) {
+static bool VXNetIoRingPosix_registerPassiveWaitable(XAbstractNetIoRing* self,
+                                                      intptr_t token,
+                                                      void (*notify)(intptr_t token)) {
     XNetIoRingPosix* posix = (XNetIoRingPosix*)self;
-    if (!posix || osFd < 0) return false;
+    /* posix 令牌 = 裸 OS fd（引擎内部按 int 记账；2026-12-15 通道合一）。 */
+    int osFd = (int)token;
+    if (!posix || token <= 0) return false;
 #if XNET_BUILD_IO_URING
     if (posix->m_mode == XNET_MODE_IOURING) {
         int i;
@@ -1284,9 +1286,10 @@ static bool VXNetIoRingPosix_registerPassiveOsFd(XAbstractNetIoRing* self,
  *          等待集里留一个即将失效的 fd，会让事件循环在其他 fd 就绪时
  *          读到已关闭 fd（EBADF / fd 号复用风险）。
  */
-static bool VXNetIoRingPosix_unregisterPassiveOsFd(XAbstractNetIoRing* self,
-                                                    int osFd) {
+static bool VXNetIoRingPosix_unregisterPassiveWaitable(XAbstractNetIoRing* self,
+                                                         intptr_t token) {
     XNetIoRingPosix* posix = (XNetIoRingPosix*)self;
+    int osFd = (int)token;
     if (!posix) return true;
 #if XNET_BUILD_IO_URING
     if (posix->m_mode == XNET_MODE_IOURING) {
@@ -1354,8 +1357,8 @@ static void epDispatchPassive(XNetIoRingPosix* posix, int fd) {
     if (!posix) return;
     for (i = 0; i < posix->m_passiveCount; ++i) {
         if (posix->m_passive[i].m_osFd == fd) {
-            void (*notify)(int) = posix->m_passive[i].m_notify;
-            if (notify) notify(fd);
+            void (*notify)(intptr_t) = posix->m_passive[i].m_notify;
+            if (notify) notify((intptr_t)fd);
             return;
         }
     }
@@ -1549,8 +1552,8 @@ XVtable* XNetIoRingPosix_class_init(void) {
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_GetEventFd,    VXNetIoRingPosix_getEventFd);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_PollPlatform,  VXNetIoRingPosix_pollPlatform);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_RegisterEvent, VXNetIoRingPosix_registerEvent);
-    XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_RegisterPassiveOsFd, VXNetIoRingPosix_registerPassiveOsFd);
-    XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_UnregisterPassiveOsFd, VXNetIoRingPosix_unregisterPassiveOsFd);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_RegisterPassiveWaitable, VXNetIoRingPosix_registerPassiveWaitable);
+    XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_UnregisterPassiveWaitable, VXNetIoRingPosix_unregisterPassiveWaitable);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_WaitForEvents, VXNetIoRingPosix_waitForEvents);
     XVTABLE_OVERLOAD_DEFAULT(EXAbstractNetIoRing_WakeUp,        VXNetIoRingPosix_wakeUp);
     XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXNetIoRingPosix_deinit);

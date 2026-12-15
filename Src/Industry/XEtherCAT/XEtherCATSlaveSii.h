@@ -32,7 +32,8 @@ extern "C" {
 #include "XEtherCATTypes.h"
 #include "XEtherCATSlave_config.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 /** @brief ZS-DIO 演示型号字符串（缺省镜像的类别 10 / OD 0x1008 同源）。 */
 #define XETHERCAT_SLAVE_MODEL_DEFAULT "ZS-DIO-R-5A-8-ETHERCAT"
@@ -77,7 +78,7 @@ bool XEtherCATSlaveSii_buildImage(const XEtherCATSlaveSiiConfig* config,
 bool XEtherCATSlaveSii_writeIdentity(const uint32_t identity[4],
                                      uint16_t* words, uint32_t wordCount);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */
 
 #ifdef __cplusplus
 }

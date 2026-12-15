@@ -62,6 +62,11 @@ extern "C" {
 	void XTestMenu_XFileDescriptorTest(XTestMenu* root);
 	void XPWMDeviceTest();
 #endif // DEMOTEST_ON
+	/* 百度外网测试（lwIP DNS + TCP80 + HTTP GET；--test xsocket-baidu 派发）。
+	 * 无条件声明：main.c 的命名入口在 DEMOTEST_ON 外也要可见。 */
+	void XSocketTest_Baidu(void);
+	/* 百度 HTTPS 测试（XSslSocket/mbedTLS；--test xsocket-baidu-https 派发）。 */
+	void XSocketTest_BaiduHttps(void);
 
 #ifdef __cplusplus
 }

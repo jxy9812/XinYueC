@@ -28,7 +28,8 @@ extern "C" {
 #include "XEtherCATSlave.h"
 #include "XObject.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_OBJECT_ON
 
 XCLASS_DEFINE_BEGING(XEtherCATSlaveObject)
 XCLASS_DEFINE_EXTEND_END(XEtherCATSlaveObject, XObject)
@@ -135,7 +136,7 @@ void* XEtherCATSlaveObject_emergencyRaised_signal(XEtherCATSlaveObject* obj);
 void* XEtherCATSlaveObject_syncPulse_signal(XEtherCATSlaveObject* obj, uint8_t syncIndex,
                                             uint32_t count);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_OBJECT_ON */
 
 #ifdef __cplusplus
 }

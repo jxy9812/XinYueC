@@ -1,25 +1,26 @@
 /**
  * @file XDeviceNetwork_lwip.c
- * @brief lwIP ??????(???? + Raw API ????)
+ * @brief lwIP 平台适配层（网卡接入 + Raw API 套接字封装）
  *
- * ????:
- *   XDeviceNetwork.h                             -> ????????
- *   +-- XDeviceNetwork_win32.c                   -> Windows IOCP ??
- *   +-- XDeviceNetwork_lwip.c(???)          -> lwIP ???(????)
- *       +-- XDeviceNetwork_lwip_win32.c          -> Npcap ????(Windows ??)
+ * 分层结构:
+ *   XDeviceNetwork.h                             -> 统一网络设备接口
+ *   +-- XDeviceNetwork_win32.c                   -> Windows IOCP 实现
+ *   +-- XDeviceNetwork_lwip.c(本文件)          -> lwIP 平台胶水（平台无关）
+ *       +-- XDeviceNetwork_lwip_win32.c          -> Npcap 网卡实现（Windows 平台）
+ *       +-- XDeviceNetwork_lwip_posix.c          -> TAP 网卡实现（Linux 平台）
  *
- * ????:
- *   1. lwip_init() ??? lwIP ???
- *   2. XTimeWheelGroup ???? LWIP_TICK_MS ????(?? 5ms),
- *      a) ?????????(XDeviceNetworkLwip_pollPcap)
- *      b) lwIP ???? LWIP_TIMERS_CUSTOM ???? XTimeWheelGroup,????
- *      c) ???????????
- *   3. ?????? Raw API ??,sys_arch_protect ???????
+ * 驱动机制（2026-12-15 澄清；旧的「LWIP_TICK_MS 周期 tick」架构已不存在）:
+ *   1. lwip_init() 完成 lwIP 初始化
+ *   2. 收包：XAbstractNetIoRing_pollLwip / XDeviceNetwork_poll 在事件循环
+ *      每次迭代被调（XDeviceNetworkLwip_pollPcap 抽干网卡）；接了被动等待
+ *      通道的平台（win32 pcap_getevent 桥）包到即醒即抽干，其余平台由事件
+ *      循环节拍兜底
+ *   3. 定时器：LWIP_TIMERS_CUSTOM=1——lwIP 每个周期定时器逐个单发挂进
+ *      XTimeWheelGroup，到期精确触发（sys_check_timeouts 为空操作，无轮询）
+ *   4. 套接字层 Raw API 封装，sys_arch_protect 保证线程安全
  *
- * ?? XSync + XMemory ????,?????
- * ???????? XMalloc_System / XRealloc_System / XFree_System?
- * ????? XTimeWheelGroup ??????
- * ????? XRandomGenerator_system()?
+ * 内存约定：统一走 XMalloc_System / XRealloc_System / XFree_System；
+ * 定时器走 XTimeWheelGroup；随机数走 XRandomGenerator_system()。
  */
 
 #include "XNetwork_config.h"
@@ -117,8 +118,6 @@ typedef int XNetLwipCoreLock;
  * ?????
  * ================================================================ */
 #define L4P(p) ((XDeviceNetworkContextLwip*)(p))
-/* lwIP ??????,??? XNETWORK_LWIP_TICK_MS ?? */
-#define LWIP_TICK_MS XNETWORK_LWIP_TICK_MS
 
 typedef struct XDeviceNetworkContextLwip XDeviceNetworkContextLwip;
 
@@ -262,7 +261,11 @@ static void push_socket_cq(XDeviceNetworkContextLwip* s, uint32_t actType) {
         .m_fd = fd,
         .m_events = actType,
         .m_sourceType = XAbstractNetIoRing_Source_Netif,
-        .m_fdType = XFD_TYPE_SOCKET
+        /* [2026-12-15 根修] fdType 必须与 fd 表实型一致：网络设备 fd 经
+         * XDeviceNetwork.c:310 以 XFD_TYPE_CLASS 分配，硬编码 XFD_TYPE_SOCKET
+         * 会被 dispatchCQEntry 的类型比对静默丢弃 ⇒ readyRead 永不发射
+         * （XUdpDirectedTest lwip 模式真跑暴露）。 */
+        .m_fdType = XFd_type(fd)
     };
     XAbstractNetIoRing_pushCompletion(ring, &cq);
 #else
@@ -284,6 +287,14 @@ static void addr_to_ip(const XHostAddress* a, ip_addr_t* ip) {
     if (XHostAddress_protocol(a) == XHostAddress_IPv6Protocol) {
         IP_SET_TYPE_VAL(*ip, IPADDR_TYPE_V6);
         XHostAddress_toIPv6Address(a, (void*)ip_2_ip6(ip));
+        /* [2026-12-15 根修] 双栈 Any（:: 全零）→ IPADDR_TYPE_ANY：框架的
+         * bindAny 走 Qt 6.8 对齐「Any=双栈」（OS 侧 AF_INET6+V6ONLY=0），
+         * 但 lwIP Raw pcb 是单地址族——绑具体 v6 型会让 v4 目的
+         * udp_sendto 报 ERR_VAL（IP_ADDR_PCB_VERSION_MATCH 版本不匹配）、
+         * v4 包 demux 也跳过该 pcb。lwIP 的双栈等价物 = ANY 型 pcb
+         * （匹配宏对它两族豁免）；具体 IPv6 地址不受影响。 */
+        if (ip6_addr_isany(ip_2_ip6(ip)))
+            IP_SET_TYPE_VAL(*ip, IPADDR_TYPE_ANY);
     } else
 #endif
     {
@@ -876,15 +887,43 @@ void XDeviceNetwork_cleanup(void) {
 }
 
 void XDeviceNetwork_poll(void) {
+    /* [2026-12-15 补齐] NO_SYS 回环交付：lwIP core 明文「callback 模式下
+     * 由用户主循环负责调 netif_poll」（netif.c:1109-1111）——127.0.0.1 的
+     * UDP/TCP 经 netif_loop_output 排队后必须有人 poll 才 input，此前全
+     * 移植无人调 ⇒ 回环包永远交付不了（XUdpDirectedTest 真跑暴露）。
+     * netif_poll_all 交付所有 netif 的回环队列，零成本空转。 */
+    netif_poll_all();
     XDeviceNetworkLwip_pollPcap();
 }
 
-/* ???? */
-int XDeviceNetwork_lastError(void) { return g_state.lastError; }
+/* [2026-12-15] 原 XDeviceNetwork_lastError(void) 死函数已删：该名经
+ * XDeviceNetwork.h:577 的宏映射展开为 XDevice_lastError（Core 带参版），
+ * 两处定义在 lwip 模式下符号冲突；本文件内部需要最近错误码时直接读
+ * g_state.lastError。 */
 char* XDeviceNetwork_errorString(int errorCode) {
     char* s = (char*)XMalloc_System(64);
     if (s) snprintf(s, 64, "lwIP error: %d", errorCode);
     return s;
+}
+
+/* [2026-12-15 补齐] lwip 模式此前缺失的两个平台钩子（socket 模式在
+ * XDeviceNetwork_win32/_posix.c 实现，lwip 胶水一直没接——Core 引用它们
+ * 时 lwip 模式链接失败，本机 lwip 后端真跑验证暴露）。
+ * platformLastError：本域错误码（win32=GetLastError，其余=errno）。 */
+int XDeviceNetwork_platformLastError(void)
+{
+#if defined(_WIN32)
+    return (int)GetLastError();
+#else
+    return errno;
+#endif
+}
+
+/* GSSAPI 代理认证释放钩子：lwip 模式不支持 GSSAPI 代理（握手会在认证步
+ * 失败），释放路径按 no-op 收口——ctx 指针由调用方持有，置空防悬垂。 */
+void XDeviceNetwork_gssapiRelease(void** context)
+{
+    if (context) *context = NULL;
 }
 
 /* ================================================================
@@ -959,7 +998,13 @@ uint16_t XDeviceNetwork_socketBind(XFd xfd, const XHostAddress* address,
 
     /* ???? */
     ip_addr_t bindAddr;
-    if (address) addr_to_ip(address, &bindAddr); else bindAddr = *IP_ADDR_ANY;
+    if (address) addr_to_ip(address, &bindAddr);
+    else {
+        /* 无地址 = 双栈 Any：IP_ADDR_ANY 在 dual-stack 构建是 v6 型 any
+         * （会踩 ERR_VAL/匹配缺口），必须用 ANY 型（见 addr_to_ip 根修）。 */
+        memset(&bindAddr, 0, sizeof(bindAddr));
+        IP_SET_TYPE_VAL(bindAddr, IPADDR_TYPE_ANY);
+    }
 
     err_t err;
     if (sockType == XDeviceNetwork_Tcp) {
@@ -1306,7 +1351,7 @@ bool XDeviceNetwork_socketHandleEvent(XFd xfd, void* event) {
     XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
     if (!priv || !event) return false;
     XEvent* e = (XEvent*)event;
-    if (e->type != XEVENT_TYPE_SOCK_ACT) return false;
+    if (e->m_type != XEVENT_TYPE_SOCK_ACT) return false;
 
     XEventSockAct* sockAct = (XEventSockAct*)e;
     XDeviceNetworkContextLwip* s = L4P(priv);
@@ -1614,12 +1659,12 @@ XNetworkInterface* XDeviceNetwork_enumInterfacesNext(XDeviceNetworkInterfaceIter
     } else { iface->m_type = XNetworkInterface_Ethernet; }
     if (!ip_addr_isany(&nif->ip_addr)) {
         XNetworkAddressEntry entry; XNetworkAddressEntry_init(&entry);
-        ip_to_addr(&nif->ip_addr, &entry.ip); ip_to_addr(&nif->netmask, &entry.netmask);
+        ip_to_addr(&nif->ip_addr, &entry.m_ip); ip_to_addr(&nif->netmask, &entry.m_netmask);
         if (nif->flags & NETIF_FLAG_BROADCAST) {
             uint32_t ipVal = ip4_addr_get_u32(ip_2_ip4(&nif->ip_addr));
             uint32_t maskVal = ip4_addr_get_u32(ip_2_ip4(&nif->netmask));
-            XHostAddress_setAddressIPv4(&entry.broadcast, lwip_ntohl(ipVal | ~maskVal));
-            entry.broadcastIsValid = true;
+            XHostAddress_setAddressIPv4(&entry.m_broadcast, lwip_ntohl(ipVal | ~maskVal));
+            entry.m_broadcastIsValid = true;
         }
         XVector_push_back_move_1_base(iface->m_addressEntries, &entry);
         XClassDeinit(&entry);

@@ -32,7 +32,8 @@ extern "C" {
 #include "XEtherCATTypes.h"
 #include "XEtherCATPortVirtual.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_VIRTUAL_ON
 
 struct XEtherCATVirtualSlave;
 
@@ -134,7 +135,7 @@ void XEtherCATVirtualNetwork_bindClock(XEtherCATVirtualNetwork* net,
 uint32_t XEtherCATVirtualNetwork_exchange(void* user, const uint8_t* frame, uint32_t len,
                                           uint8_t* response, uint32_t cap);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_VIRTUAL_ON */
 
 #ifdef __cplusplus
 }

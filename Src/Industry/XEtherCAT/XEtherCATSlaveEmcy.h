@@ -31,7 +31,8 @@ extern "C" {
 #include "XEtherCATSlave_config.h"
 #include "XCircularQueue.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 #if !XCircularQueue_ON
 #error "XEtherCATSlaveEmcy 需要框架 XCircularQueue（XContainerConfig.h）"
@@ -97,7 +98,7 @@ uint32_t XEtherCATSlaveEmcy_sent(const XEtherCATSlaveEmcy* emcy);
  */
 uint8_t XEtherCATSlaveEmcy_nextCounter(XEtherCATSlaveEmcy* emcy);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */
 
 #ifdef __cplusplus
 }

@@ -1162,7 +1162,7 @@ static bool xpfi_pump(void* userData); /**< 前向声明（被动就绪回调引
  *             读失败（设备热拔）不在此处理：xpfi_pump 内已有一次性告警 +
  *             摘除逻辑，抽干失败由它统一兜底。
  */
-static void xpfi_onPassiveReady(int osFd)
+static void xpfi_onPassiveReady(intptr_t osFd)
 {
     xpfi_pump(NULL);
 }
@@ -1384,8 +1384,8 @@ bool XPlatformFbInput_register(void)
     {
         XAbstractNetIoRing* ring = XAbstractNetIoRing_global();
         if (ring &&
-            XAbstractNetIoRing_registerPassiveOsFd_base(ring, g_xpfiFd,
-                                                        xpfi_onPassiveReady))
+            XAbstractNetIoRing_registerPassiveWaitable_base(ring, g_xpfiFd,
+                                                            xpfi_onPassiveReady))
         {
             g_xpfiPassiveRegistered = true;
         }
@@ -1414,7 +1414,7 @@ void XPlatformFbInput_unregister(void)
     {
         XAbstractNetIoRing* ring = XAbstractNetIoRing_global();
         if (ring)
-            XAbstractNetIoRing_unregisterPassiveOsFd_base(ring, g_xpfiFd);
+            XAbstractNetIoRing_unregisterPassiveWaitable_base(ring, g_xpfiFd);
         g_xpfiPassiveRegistered = false;
     }
 #endif

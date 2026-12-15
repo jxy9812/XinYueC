@@ -4,7 +4,8 @@
  */
 #include "XEtherCATSii.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_MASTER_ON
 
 #include <string.h>
 
@@ -106,4 +107,4 @@ bool XEtherCATSii_string(const uint16_t* words, uint32_t wordCount, uint16_t str
     return false;
 }
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_MASTER_ON */

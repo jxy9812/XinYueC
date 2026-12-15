@@ -2630,7 +2630,7 @@ static void* xpwn_x11WakeWatch(void* arg)
  * @param      osFd 就绪的 OS fd（X11 连接 fd）。
  */
 #if XAbstractNetIoRing_ON
-static void xpwn_x11OnPassiveReady(int osFd)
+static void xpwn_x11OnPassiveReady(intptr_t osFd)
 {
     static int64_t lastWakeMs = 0;
     int64_t nowMs;
@@ -2672,8 +2672,8 @@ static bool xpwn_x11WakeWatchRegister(void)
     xfd = XConnectionNumber(g_xpwnDisplay);
     if (xfd < 0)
         return false;
-    if (!XAbstractNetIoRing_registerPassiveOsFd_base(ring, xfd,
-                                                      xpwn_x11OnPassiveReady))
+    if (!XAbstractNetIoRing_registerPassiveWaitable_base(ring, xfd,
+                                                         xpwn_x11OnPassiveReady))
         return false;
     g_xpwnWatchXfd = xfd; /* 供回退路径/注销使用。 */
     return true;

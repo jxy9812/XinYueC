@@ -33,7 +33,8 @@ extern "C" {
 #include "XEtherCATTypes.h"
 #include "XEtherCATSlave_config.h"
 
-#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
+#include "XEtherCATConfig.h"
+#if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON
 
 /**
  * @brief CoE/SDO 服务器实例（计数 + 在途分段状态）。
@@ -76,7 +77,7 @@ bool XEtherCATSlaveCoe_handleMailbox(XEtherCATSlave* slave, const uint8_t* reque
                                      uint32_t requestLen, uint8_t* response,
                                      uint32_t responseCapacity, uint32_t* responseLen);
 
-#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON */
+#endif /* XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON && XETHERCAT_SLAVE_ON */
 
 #ifdef __cplusplus
 }
