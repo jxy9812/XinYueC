@@ -14,7 +14,7 @@
  *               [8..9] 错误码 u16   [10] 错误寄存器 u8   [11..] 厂商数据
  *
  *             队列缓冲是 XCircularQueue_init 分配的一小块堆内存
- *             （XEtherCATSlave_deinit 释放）；除此之外不分配、不阻塞、
+ *             （释放走框架类析构 XClassDeinit，不自写 _deinit）；除此之外不分配、不阻塞、
  *             不建线程。
  */
 #ifndef XETHERCAT_SLAVE_EMCY_H
@@ -64,11 +64,10 @@ typedef struct XEtherCATSlaveEmcy {
     uint8_t  m_reserved0[2];/**< 对齐。 */
 } XEtherCATSlaveEmcy;
 
-/** @brief 初始化（分配队列缓冲；容量 0 = OOM，之后 push 全部拒绝）。 */
+/** @brief 初始化（分配队列缓冲；容量 0 = OOM，之后 push 全部拒绝）。
+ *  @note  可重入：上次缓冲未释放时 init 先释放。实例废弃的释放走框架类
+ *         析构——对 m_queue 调 XClassDeinit（本模块不自写 _deinit，仓库约定）。 */
 void XEtherCATSlaveEmcy_init(XEtherCATSlaveEmcy* emcy);
-
-/** @brief 反初始化（释放队列缓冲；实例可再 init）。 */
-void XEtherCATSlaveEmcy_deinit(XEtherCATSlaveEmcy* emcy);
 
 /**
  * @brief 压入一条 EMCY（队满丢最旧并记数）。

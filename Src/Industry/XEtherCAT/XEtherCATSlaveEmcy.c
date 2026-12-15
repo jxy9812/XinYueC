@@ -30,19 +30,15 @@ static const XContainer* xethercatSlaveEmcyQueueConst(const XEtherCATSlaveEmcy* 
 void XEtherCATSlaveEmcy_init(XEtherCATSlaveEmcy* emcy)
 {
     if (!emcy) return;
+    /* 可重入：上次 init 的缓冲还没释放就先释放（仓库约定不自写 _deinit，
+     * 释放走框架类析构；实例最终废弃时由持有方对 m_queue 调 XClassDeinit）。 */
+    if (emcy->m_ready) XClassDeinit(&emcy->m_queue);
     memset(emcy, 0, sizeof(*emcy));
     XCircularQueue_init(&emcy->m_queue, sizeof(XEtherCATSlaveEmcyMsg),
                         XETHERCAT_SLAVE_EMCY_CAPACITY);
     /* OOM 时 init 内部直接返回（容量 0）：记下可用位，push/pop 全部拒绝。 */
     emcy->m_ready =
         (XContainer_capacity_base(xethercatSlaveEmcyQueueConst(emcy)) > 0u) ? 1u : 0u;
-}
-
-void XEtherCATSlaveEmcy_deinit(XEtherCATSlaveEmcy* emcy)
-{
-    if (!emcy) return;
-    XClassDeinit(&emcy->m_queue);
-    emcy->m_ready = 0u;
 }
 
 bool XEtherCATSlaveEmcy_push(XEtherCATSlaveEmcy* emcy, uint16_t code, uint8_t reg,

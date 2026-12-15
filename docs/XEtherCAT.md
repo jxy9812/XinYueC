@@ -36,7 +36,8 @@ XEtherCATAdapter/          适配层（依赖 XIoTable，不能进协议核心�
 
 **从站栈裸机纪律**：`XEtherCATSlave.h` 一族是普通 C 结构体（值语义、栈上可用），
 只依赖 `<stdint.h>/<stdbool.h>/<stddef.h>` 与容量配置头；不分配堆内存
-（除 EMCY 队列一小块）、不阻塞、不建线程。桌面/服务器集成用
+（除 EMCY 队列一小块；释放走框架类析构 `XClassDeinit(&s.m_emcy.m_queue)`，
+**不自写 `_deinit`**——仓库约定）、不阻塞、不建线程。桌面/服务器集成用
 `XEtherCATSlaveObject`（XObject 包装，定时器驱动 run + 信号）。
 
 ## 2. S13 闭环（主站 × 产品从站栈）
@@ -55,7 +56,7 @@ XEtherCATAdapter/          适配层（依赖 XIoTable，不能进协议核心�
 - **21d DC**：主站 DC（ESI AssignActivate 0x300）+ 从站同源假时钟 → 偏移
   收敛 0、0x0910 稳态读 = M、SYNC0 计数前进、0x0981 = 同步单元|SYNC0。
 - **21e XObject**：定时器 run 推进 AL/CoE/EMCY、stateChanged/emergencyRaised
-  信号、stopRun、create/delete 两形态。
+  信号、stopRun、create（堆）/init（栈）两形态，释放走 XClassDelete/XClassDeinit。
 
 ## 3. S13 闭环抓出的四个真缺陷（都已根修）
 
@@ -82,7 +83,8 @@ XEtherCATAdapter/          适配层（依赖 XIoTable，不能进协议核心�
 
 ## 4. S13 XObject 包装（XEtherCATSlaveObject）
 
-- `XEtherCATSlaveObject_init/create/delete`（栈/堆两形态）；内嵌
+- `XEtherCATSlaveObject_init/create`（栈/堆两形态；释放走框架类析构：
+  堆 `XClassDelete`、栈 `XClassDeinit`，**不自写 _deinit/_delete**）；内嵌
   `XEtherCATSlave`，`XEtherCATSlaveObject_slave()` 拿普通结构体出口。
 - `startRun(runMs)`/`stopRun`：定时器到期只是调 `XEtherCATSlave_run`——
   **同一 run 入口**，与手工推进可混用；已在跑时 startRun 拒绝（不静默换周期）。

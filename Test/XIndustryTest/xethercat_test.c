@@ -9154,8 +9154,8 @@ static bool xethercatTestSlaveMailbox(int* pass, int* fail)
     }
 
     /* S12 起实例持有 EMCY 队列缓冲（XCircularQueue）：测试结束显式释放。 */
-    XEtherCATSlave_deinit(&slave);
-    XEtherCATSlave_deinit(&slave2);
+    XClassDeinit(&slave.m_emcy.m_queue);
+    XClassDeinit(&slave2.m_emcy.m_queue);
 
     return (*fail == 0);
 }
@@ -9438,8 +9438,8 @@ static bool xethercatTestSlavePdoWatchdog(int* pass, int* fail)
                     !XEtherCATSlave_setInputs(&slave2, data, 1u),
                     "11c-a8 未配 SM3 的实例 setInputs 拒绝");
 
-    XEtherCATSlave_deinit(&slave);
-    XEtherCATSlave_deinit(&slave2);
+    XClassDeinit(&slave.m_emcy.m_queue);
+    XClassDeinit(&slave2.m_emcy.m_queue);
     return (*fail == 0);
 }
 
@@ -9616,7 +9616,7 @@ static bool xethercatTestSlaveDc(int* pass, int* fail)
     XETHERCAT_CHECK(pass, fail, cond,
                     "11c-b10 DC 能力关闭：SYNC0/1 计数为 0（负路径）");
 
-    XEtherCATSlave_deinit(&slave);
+    XClassDeinit(&slave.m_emcy.m_queue);
     return (*fail == 0);
 }
 
@@ -9817,7 +9817,7 @@ static bool xethercatTestSlaveSiiImage(int* pass, int* fail)
     XETHERCAT_CHECK(pass, fail, !XEtherCATSlaveSii_buildImage(&cfg, words, 128u),
                     "11c-c8 buildImage 缺型号字符串失败");
 
-    XEtherCATSlave_deinit(&slave);
+    XClassDeinit(&slave.m_emcy.m_queue);
     return (*fail == 0);
 }
 
@@ -9869,7 +9869,7 @@ static bool xethercatTestSlaveEmcy(int* pass, int* fail)
                XEtherCATSlave_emcySent(&slaveHold) == 0u;
         XETHERCAT_CHECK(pass, fail, cond,
                         "11c-d2 INIT 状态扣住不发（SM1 不满、发送计数 0）");
-        XEtherCATSlave_deinit(&slaveHold);
+        XClassDeinit(&slaveHold.m_emcy.m_queue);
     }
 
     /* 第一条：服务 0x01 + 错误码/寄存器/数据 + 计数器 1。 */
@@ -9939,7 +9939,7 @@ static bool xethercatTestSlaveEmcy(int* pass, int* fail)
     XETHERCAT_CHECK(pass, fail, cond,
                     "11c-d7 len 超上限 / NULL 数据指针拒绝（队列不变）");
 
-    XEtherCATSlave_deinit(&slave);
+    XClassDeinit(&slave.m_emcy.m_queue);
     return (*fail == 0);
 }
 
@@ -10063,7 +10063,7 @@ static bool xethercatTestSlaveWdRegs(int* pass, int* fail)
     XETHERCAT_CHECK(pass, fail, cond,
                     "11c-e6 受控场景超时：SAFEOP|ERR + 0x001B");
 
-    XEtherCATSlave_deinit(&slave);
+    XClassDeinit(&slave.m_emcy.m_queue);
     return (*fail == 0);
 }
 
@@ -10262,7 +10262,7 @@ static void xethercatTestLoopDeinit(XethercatLoopFixture* fx)
 {
     /* 网段是普通结构体（无虚表），要用它自己的 delete（XClassDelete 会崩）。 */
     if (fx->m_master) XClassDelete(fx->m_master);
-    if (fx->m_slaveOk) XEtherCATSlave_deinit(&fx->m_slave);
+    if (fx->m_slaveOk) XClassDeinit(&fx->m_slave.m_emcy.m_queue);
     if (fx->m_net) XEtherCATVirtualNetwork_delete(fx->m_net);
     if (fx->m_vport) XClassDelete(fx->m_vport);
     memset(fx, 0, sizeof(*fx));
@@ -10795,7 +10795,7 @@ static bool xethercatTestSlaveObjectWrap(int* pass, int* fail)
     XEtherCATSlaveObject_stopRun(&obj);
     XETHERCAT_CHECK(pass, fail, !XEtherCATSlaveObject_running(&obj),
                     "21e stopRun 停定时器");
-    XEtherCATSlaveObject_deinit(&obj);
+    XClassDeinit((XClass*)&obj);
 
     /* d. 堆形态 create/delete + setIdentity 转发（OD 0x1018 同步）。 */
     heap = XEtherCATSlaveObject_create(NULL, NULL, NULL);
@@ -10807,11 +10807,11 @@ static bool xethercatTestSlaveObjectWrap(int* pass, int* fail)
                abortCode == 0u && value == 0x00000111u;
         XETHERCAT_CHECK(pass, fail, cond,
                         "21e setIdentity 转发写进 OD 0x1018:1");
-        XEtherCATSlaveObject_delete(heap);
+        XClassDelete((XClass*)heap);
     }
     heap = XEtherCATSlaveObject_create(NULL, NULL, NULL);
     XETHERCAT_CHECK(pass, fail, heap != NULL, "21e 重建堆对象（前一个已释放）");
-    if (heap) XEtherCATSlaveObject_delete(heap);
+    if (heap) XClassDelete((XClass*)heap);
     return (*fail == 0);
 }
 

@@ -24,8 +24,9 @@
  *             本结构是普通 C 结构体（可在单片机单独包含；桌面/服务器集成
  *             的 XObject 包装见 XEtherCATSlaveObject，2026-12-14 S13 已落地）：
  *             除 EMCY 队列的一小块缓冲外不分配堆内存、不阻塞、不建线程，
- *             所有推进由调用方在事件循环里调 run；不再使用时调 deinit
- *             释放队列缓冲。
+ *             所有推进由调用方在事件循环里调 run；不再使用时对队列缓冲
+ *             调 XClassDeinit(&s.m_emcy.m_queue) 释放（框架类析构；本模块
+ *             不自写 _deinit——仓库约定，同 XAutoController 收口方式）。
  */
 #ifndef XETHERCAT_SLAVE_H
 #define XETHERCAT_SLAVE_H
@@ -94,7 +95,8 @@ typedef void (*XEtherCATSlaveEmcyHook)(void* ctx, uint16_t code, uint8_t reg,
 /**
  * @brief EtherCAT 从站协议栈实例（固定容量，可放栈/全局区）。
  * @note  对象字典 m_od 只借用不拥有；内置软件 ESC 时 m_softEsc 由本结构
- *        持有；m_emcy 的队列缓冲由 init 分配、deinit 释放。
+ *        持有；m_emcy 的队列缓冲由 init 分配（init 可重入，旧缓冲先释放）、
+ *        释放走框架类析构 XClassDeinit(&s.m_emcy.m_queue)。
  */
 typedef struct XEtherCATSlave {
     XEtherCATSlaveEsc m_esc;            /**< ESC 访问器（内置软件 ESC 或外部后端）。 */
@@ -102,7 +104,7 @@ typedef struct XEtherCATSlave {
     const XEtherCATSlaveOd* m_od;       /**< 对象字典（借用）。 */
     XEtherCATSlaveAl m_al;              /**< AL 状态机。 */
     XEtherCATSlaveCoe m_coe;            /**< CoE/SDO 服务器。 */
-    XEtherCATSlaveEmcy m_emcy;          /**< EMCY 队列（deinit 释放缓冲）。 */
+    XEtherCATSlaveEmcy m_emcy;          /**< EMCY 队列（缓冲经框架 XClassDeinit 释放）。 */
     uint32_t m_identity[4];             /**< 身份四元组（Vendor/Product/Revision/Serial，32 位）。 */
     XEtherCATSlaveTimeFn m_timeFn;      /**< 注入时间源；NULL = 软件 ESC 内部计数。 */
     void* m_timeCtx;                    /**< 时间源上下文。 */
@@ -148,11 +150,9 @@ typedef struct XEtherCATSlave {
 bool XEtherCATSlave_init(XEtherCATSlave* slave, const XEtherCATSlaveOd* od,
                          const XEtherCATSlaveEscOps* ops, void* ctx);
 
-/**
- * @brief 释放实例持有的资源（EMCY 队列缓冲）；之后可重新 init。
- * @param slave 实例；NULL = 忽略。
- */
-void XEtherCATSlave_deinit(XEtherCATSlave* slave);
+/* 释放：不设 _deinit（仓库约定，不自写反初始化函数）——对队列缓冲调
+ * XClassDeinit(&s.m_emcy.m_queue) 即可（框架类析构，同 XAutoController
+ * 释放嵌入 XCircularQueue 的口径）；之后可重新 init（init 也可重入）。 */
 
 /**
  * @brief 事件驱动推进一次（无循环、无阻塞）。

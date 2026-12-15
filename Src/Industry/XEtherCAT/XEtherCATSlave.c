@@ -659,24 +659,24 @@ bool XEtherCATSlave_init(XEtherCATSlave* slave, const XEtherCATSlaveOd* od,
         /* 内置软件 ESC：先建缺省寄存器/DPRAM/字典，再把访问器绑到它上面。 */
         XEtherCATSlaveSoftwareEsc_init(&slave->m_softEsc);
         if (!XEtherCATSlaveSoftwareEsc_bindEsc(&slave->m_softEsc, &slave->m_esc)) {
-            XEtherCATSlave_deinit(slave);
+            XClassDeinit(&slave->m_emcy.m_queue);
             return false;
         }
         slave->m_usesSoftEsc = 1u;
         slave->m_od = od != NULL ? od : &slave->m_softEsc.m_odState.m_od;
     } else {
         if (od == NULL) {
-            XEtherCATSlave_deinit(slave);
+            XClassDeinit(&slave->m_emcy.m_queue);
             return false;
         }
         if (!XEtherCATSlaveEsc_init(&slave->m_esc, ops, ctx)) {
-            XEtherCATSlave_deinit(slave);
+            XClassDeinit(&slave->m_emcy.m_queue);
             return false;
         }
         slave->m_od = od;
     }
     if (!slave->m_od) {
-        XEtherCATSlave_deinit(slave);
+        XClassDeinit(&slave->m_emcy.m_queue);
         return false;
     }
 
@@ -684,12 +684,6 @@ bool XEtherCATSlave_init(XEtherCATSlave* slave, const XEtherCATSlaveOd* od,
     xethercatSlaveReadIdentityOd(slave);
     xethercatSlaveBuildDefaultSii(slave);
     return true;
-}
-
-void XEtherCATSlave_deinit(XEtherCATSlave* slave)
-{
-    if (!slave) return;
-    XEtherCATSlaveEmcy_deinit(&slave->m_emcy);
 }
 
 void XEtherCATSlave_run(XEtherCATSlave* slave)

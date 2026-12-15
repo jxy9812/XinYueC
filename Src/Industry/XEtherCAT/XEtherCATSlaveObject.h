@@ -64,18 +64,15 @@ bool XEtherCATSlaveObject_init(XEtherCATSlaveObject* obj, const XEtherCATSlaveOd
                                const XEtherCATSlaveEscOps* ops, void* ctx);
 
 /**
- * @brief 堆上创建从站对象（不使用时 XEtherCATSlaveObject_delete）。
+ * @brief 堆上创建从站对象。
  * @return 对象；参数非法/栈 init 失败/分配失败 NULL。
+ * @note  释放走框架类析构（仓库约定不自写 _deinit/_delete）：堆形态
+ *        XClassDelete((XClass*)obj)、栈形态 XClassDeinit((XClass*)obj)——
+ *        两者都经 EXClass_Deinit 虚槽停定时器并释放协议栈队列缓冲。
  */
 XEtherCATSlaveObject* XEtherCATSlaveObject_create(const XEtherCATSlaveOd* od,
                                                   const XEtherCATSlaveEscOps* ops,
                                                   void* ctx);
-
-/** @brief 释放资源（停定时器 + 协议栈 deinit + 基类 deinit）。 */
-void XEtherCATSlaveObject_deinit(XEtherCATSlaveObject* obj);
-
-/** @brief 释放堆上对象。 */
-void XEtherCATSlaveObject_delete(XEtherCATSlaveObject* obj);
 
 /* ==================== 定时器驱动 ==================== */
 

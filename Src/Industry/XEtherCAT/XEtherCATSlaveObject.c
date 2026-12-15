@@ -64,12 +64,24 @@ static void VXEtherCATSlaveObject_timerEvent(XObject* object, XTimerEvent* event
 
 /* ==================== 类四件套 ==================== */
 
+/* 析构虚槽（EXClass_Deinit）：堆形态由 XClassDelete 调用（析构+回收），
+ * 栈形态由持有方 XClassDeinit 调用（只析构）。不自写公开 _deinit/_delete
+ * ——仓库约定（同 XAutoController 收口嵌入 XCircularQueue 的方式）。 */
+static void VXEtherCATSlaveObject_deinit(XObject* obj)
+{
+    XEtherCATSlaveObject* self = (XEtherCATSlaveObject*)obj;
+    if (!self) return;
+    XEtherCATSlaveObject_stopRun(self);
+    XClassDeinit(&self->m_slave.m_emcy.m_queue);
+    XClass_Deinit_Parent(XObject, obj);
+}
+
 XVtable* XEtherCATSlaveObject_class_init(void)
 {
     XVTABLE_INIT_DEFAULT(XEtherCATSlaveObject)
     XVTABLE_INHERIT_XCLASS(XObject);
     XVTABLE_OVERLOAD_DEFAULT(EXObject_TimerEvent, VXEtherCATSlaveObject_timerEvent);
-    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, XEtherCATSlaveObject_deinit);
+    XVTABLE_OVERLOAD_DEFAULT(EXClass_Deinit, VXEtherCATSlaveObject_deinit);
     XCLASS_SHOW_SIZE_DEFAULT(XEtherCATSlaveObject);
     return XVTABLE_DEFAULT;
 }
@@ -110,21 +122,6 @@ XEtherCATSlaveObject* XEtherCATSlaveObject_create(const XEtherCATSlaveOd* od,
     Set_Class_Memory((XObject*)obj, XCLASS_DEFAULT_MEMORY_TYPE);
     Set_Class_IsHeap((XObject*)obj, 1);
     return obj;
-}
-
-void XEtherCATSlaveObject_deinit(XEtherCATSlaveObject* obj)
-{
-    if (!obj) return;
-    XEtherCATSlaveObject_stopRun(obj);
-    XEtherCATSlave_deinit(&obj->m_slave);
-    XClass_Deinit_Parent(XObject, (XObject*)obj);
-}
-
-void XEtherCATSlaveObject_delete(XEtherCATSlaveObject* obj)
-{
-    if (!obj) return;
-    XEtherCATSlaveObject_deinit(obj);
-    XMemory_free(obj, XCLASS_DEFAULT_MEMORY_TYPE);
 }
 
 /* ==================== 定时器驱动 ==================== */

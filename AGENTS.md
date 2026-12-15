@@ -81,6 +81,12 @@
   事件切片内同步跑完，两段式从站应答要等下一拍 run——「EMCY 挡路」路径必须
   先 pump 到 `emcySent` 前进再发 SDO；`XEtherCATVirtualNetwork` 释放用
   `_delete`（XClassDelete 会崩）。
+  **不自写 `_deinit`（2026-12-15 用户订正，仓库约定）**：嵌入框架件
+  （XCircularQueue 等）的释放走框架类析构——`XClassDeinit(&成员)`；XObject
+  所有者在 `EXClass_Deinit` 虚槽收口，用户侧堆 `XClassDelete`/栈
+  `XClassDeinit`（`XAutoController` 同款）。S13 曾自写
+  Slave/Emcy/SlaveObject 三层 `_deinit`/`_delete` 已全部收编
+  （`Emcy_init` 做成可重入：旧缓冲未释放时 init 先释放）。
   **另记（2026-12-14 Linux 实测）**：`--test xiodata` 在 Linux gcc 下中途崩
   （`free(): invalid pointer`，①d 解码段）——与 EtherCAT 无关（该测试只依赖
   XIoData+XCoreApplication；且拉取时的 pristine 树在 Linux 本来就编不过），
