@@ -61,10 +61,31 @@
   分层铁律：协议核心不 include 任何 XIo*/平台头（`gate.ps1 layering` 把关）。
   **门禁**：`.zcode/ecat-gate/gate.ps1 snapshot|diff|build|layering|test|selfcheck`
   （build=删 obj 全量重编；test=`--test xethercat`；EtherCAT 相关告警必须为 0）。
-  **进度**：第一批 S0~S3、第二批 S4~S8 完成（xethercat 回归 988/0；S9A 收口
-  「自动恢复 SYNC 重试死锁」）；第三批 S9B（通用 IO 基类）/S10（从站骨架：
-  ESC 抽象/软件 ESC/对象字典）/S11（邮箱/SDO 服务器/AL 状态机）已过门禁与评审，
-  S12 过程数据/DC/SII/EMCY 与 S13 闭环/S14 文档进行中（动态工作流跑批）。
+  **进度**（2026-12-14 S13 闭环收口）：S0~S12 完成（xethercat 回归 1410/0）；
+  **S13 闭环**=主站×产品从站栈端到端回归（`xethercat_test.c` 第 21 节：
+  `XEtherCATSlave` 内置软件 ESC 挂虚拟网段当节点，扫描/两轮配置/过程数据/
+  SDO/SII/EMCY/看门狗/DC 全链路）+ S13-2 `XEtherCATSlaveObject`（XObject
+  包装：定时器 run + stateChanged/emergencyRaised/syncPulse 信号，同一 run
+  入口；核心新增 `XEtherCATSlave_setEmcyHook` 回调）+ **S14 文档**
+  `docs/XEtherCAT.md`；回归 1478/0。
+  **S13 闭环抓出并根修的四个真缺陷**（详见 docs/XEtherCAT.md §3）：
+  ① 主站 SDO 轮询重试读陈旧快照——每个邮箱请求只发一帧 SM1 状态读，
+     异步应答从站（真机/两段式从站栈）必超时（VirtualSlave 全同步所以从未
+     暴露）；修法=POLL 相定时器重发轮询帧。② 从站看门狗超时 OP 不降级
+     SAFEOP|ERR（ETG/SOES 口径；11c-a6/a7 锁旧行为的用例随订正）。③ 从站
+     SM1 满时覆写未读走帧——修法=满邮箱扣住请求不消费（真 ESC PDI 语义）。
+     ④ 主站无 EMCY 通道——SDO 读回识别 EMCY → lastEmcy + emcyReceived
+     信号 + 统计，回 POLL 不判邮箱失败。另修 `XEtherCATSlaveEsc.h` 缺
+     `<stddef.h>`（Linux/gcc 编不过，MSVC 靠别的头拉进 NULL 没暴露）。
+  **闭环用例的确定性时序**（docs/XEtherCAT.md §6）：主站邮箱事务链在一个
+  事件切片内同步跑完，两段式从站应答要等下一拍 run——「EMCY 挡路」路径必须
+  先 pump 到 `emcySent` 前进再发 SDO；`XEtherCATVirtualNetwork` 释放用
+  `_delete`（XClassDelete 会崩）。
+  **另记（2026-12-14 Linux 实测）**：`--test xiodata` 在 Linux gcc 下中途崩
+  （`free(): invalid pointer`，①d 解码段）——与 EtherCAT 无关（该测试只依赖
+  XIoData+XCoreApplication；且拉取时的 pristine 树在 Linux 本来就编不过），
+  属第 4 代 XIoData 的 Linux 既有问题待修。本机 Linux 构建树：
+  `out/ecat1314-build`（Unix Makefiles + gcc，产物 `bin/XinYueC_Static`）。
   `XEtherCATVirtualSlave` 是主站回归的**测试从站模型**，不是产品从站栈。
   **2026-12-14 拉取合并实锅三件**：① 本机 SDK 10.0.26100 的
   `UIAutomationCore.h` 对 `ProviderOptions/NavigateDirection/UiaRect` 只有

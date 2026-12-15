@@ -21,9 +21,11 @@
  *             - EMCY：raiseEmergency 进容量 8 的队列（队满丢最旧），SM1
  *               空闲时由 run 发出。
  *
- *             本结构是普通 C 结构体（S13 再包 XObject）：除 EMCY 队列的
- *             一小块缓冲外不分配堆内存、不阻塞、不建线程，所有推进由调用
- *             方在事件循环里调 run；不再使用时调 deinit 释放队列缓冲。
+ *             本结构是普通 C 结构体（可在单片机单独包含；桌面/服务器集成
+ *             的 XObject 包装见 XEtherCATSlaveObject，2026-12-14 S13 已落地）：
+ *             除 EMCY 队列的一小块缓冲外不分配堆内存、不阻塞、不建线程，
+ *             所有推进由调用方在事件循环里调 run；不再使用时调 deinit
+ *             释放队列缓冲。
  */
 #ifndef XETHERCAT_SLAVE_H
 #define XETHERCAT_SLAVE_H
@@ -78,6 +80,18 @@ typedef void (*XEtherCATSlaveOutputHook)(void* ctx, const uint8_t* data, uint16_
 typedef void (*XEtherCATSlaveSyncHook)(void* ctx, uint8_t syncIndex, uint32_t count);
 
 /**
+ * @brief EMCY 受理回调：raiseEmergency 把一条告警排进队列后调用（每条一次；
+ *        队列只是缓冲，「发出」发生在 run 把它写进 SM1 时）。
+ * @param ctx 注册时给的上下文。
+ * @param code 错误码（u16）。
+ * @param reg 错误寄存器（u8）。
+ * @param data 厂商数据（借用到回调返回）。
+ * @param len 厂商数据字节数。
+ */
+typedef void (*XEtherCATSlaveEmcyHook)(void* ctx, uint16_t code, uint8_t reg,
+                                       const uint8_t* data, uint8_t len);
+
+/**
  * @brief EtherCAT 从站协议栈实例（固定容量，可放栈/全局区）。
  * @note  对象字典 m_od 只借用不拥有；内置软件 ESC 时 m_softEsc 由本结构
  *        持有；m_emcy 的队列缓冲由 init 分配、deinit 释放。
@@ -96,6 +110,8 @@ typedef struct XEtherCATSlave {
     void* m_outputCtx;                  /**< 输出回调上下文。 */
     XEtherCATSlaveSyncHook m_syncHook;  /**< SYNC 脉冲回调；NULL = 无。 */
     void* m_syncCtx;                    /**< SYNC 回调上下文。 */
+    XEtherCATSlaveEmcyHook m_emcyHook;  /**< EMCY 受理回调；NULL = 无。 */
+    void* m_emcyCtx;                    /**< EMCY 回调上下文。 */
     uint64_t m_outputEventSeen;         /**< 上次处理的软件 ESC 输出事件计数。 */
     uint64_t m_wdStampNs;               /**< SM 看门狗上次重置时刻（时间源口径）。 */
     uint32_t m_sync0Seen;               /**< 上次发出的 SYNC0 计数（脉冲回调去重）。 */
@@ -172,6 +188,10 @@ void XEtherCATSlave_setTimeFn(XEtherCATSlave* slave, XEtherCATSlaveTimeFn fn, vo
 
 /** @brief 注册 SYNC0/SYNC1 脉冲回调（NULL = 注销）。 */
 void XEtherCATSlave_setSyncHook(XEtherCATSlave* slave, XEtherCATSlaveSyncHook hook,
+                                void* ctx);
+
+/** @brief 注册 EMCY 受理回调（NULL = 注销）。 */
+void XEtherCATSlave_setEmcyHook(XEtherCATSlave* slave, XEtherCATSlaveEmcyHook hook,
                                 void* ctx);
 
 /**

@@ -6,7 +6,8 @@
  *             run 观察到（run 读 0x0120 并与上次处理值比较）。这满足主站
  *             的状态机（每次请求/确认都写不同的控制值：0x02/0x04/0x08/0x12
  *             …），且不需要把协议层指针塞进软件 ESC 后端（保持“ESC 后端只
- *             认识寄存器/DPRAM”的分层）。S13 包 XObject 后仍按同一入口推进。
+ *             认识寄存器/DPRAM”的分层）。S13 的 XObject 包装
+ *             （XEtherCATSlaveObject）同样按本入口推进。
  *
  *             过程数据路径：软件 ESC 只认识 DPRAM（每次 LRW/LWR 命中输出
  *             FMMU 就把 m_outputEvents +1）；协议层 run 比对计数，把 SM2
@@ -361,8 +362,9 @@ static void xethercatSlaveRunOutputs(XEtherCATSlave* slave)
 /**
  * @brief SM 看门狗检查：SM2 控制字节 bit6 且 0x0420 非 0 才受控。
  * @details 0x0420 的单位是 100 µs 拍（主站写「毫秒 × 10」，见主站 S8）；
- *          超时置 AL 错误 0x001B（状态位 + 状态码，状态不变）并落输出
- *          安全值。首帧输出过程数据之前不计时（真机在 SM 访问时重置）。
+ *          超时置 AL 错误 0x001B（状态位 + 状态码）并落输出安全值；OP 态
+ *          同时降级到 SAFEOP|ERR（ETG/SOES 口径）。首帧输出过程数据之前
+ *          不计时（真机在 SM 访问时重置）。
  */
 static void xethercatSlaveRunWatchdog(XEtherCATSlave* slave)
 {
@@ -392,6 +394,20 @@ static void xethercatSlaveRunWatchdog(XEtherCATSlave* slave)
     slave->m_wdTimedOut = 1u;
     xethercatSlaveSafeOutputs(slave);
     memset(slave->m_processDataSnapshot, 0, sizeof(slave->m_processDataSnapshot));
+    /* OP 下看门狗超时降级到 SAFEOP|ERR（ETG/SOES 口径：SM 看门狗过期把 OP
+     * 拉回 SAFEOP，输出已落安全值；S13 闭环抓出——原实现只打错误位留在 OP，
+     * 主站的周期状态轮转看不到降级）。非 OP 态（SAFEOP 预发期）状态不变。 */
+    if (slave->m_al.m_state == XEtherCATState_Op) {
+        XEtherCATState from = slave->m_al.m_state;
+        slave->m_al.m_state = XEtherCATState_SafeOp;
+        /* m_status 是寄存器镜像（RaiseCode 按 OR 错误位落盘），必须随状态
+         * 一起改，否则落盘的还是 OP|ERR（S13 闭环抓出）。 */
+        slave->m_al.m_status = (uint16_t)((uint16_t)XEtherCATState_SafeOp |
+                                          XETHERCAT_AL_ERROR_BIT);
+        ++slave->m_al.m_transitions;
+        if (slave->m_al.m_hook != NULL && from != XEtherCATState_SafeOp)
+            slave->m_al.m_hook(slave->m_al.m_hookCtx, from, XEtherCATState_SafeOp);
+    }
     xethercatSlaveAlRaiseCode(slave, XETHERCAT_SLAVE_ALERR_WATCHDOG);
     /* 安全值也通知应用（回调带全零数据），应用据此感知输出已进安全态。 */
     n = slave->m_processDataLen;
@@ -435,6 +451,18 @@ static void xethercatSlaveRunMailbox(XEtherCATSlave* slave)
      * 不夹取的话 CoE 服务器会按 SM1 实际长度写越界应答缓冲。 */
     if (sm0Len > XETHERCAT_MAX_MAILBOX) sm0Len = XETHERCAT_MAX_MAILBOX;
     if (sm1Len > XETHERCAT_MAX_MAILBOX) sm1Len = XETHERCAT_MAX_MAILBOX;
+
+    /* SM1 还满着（上一帧——比如 EMCY——主站还没读走）：真实 ESC 的 PDI
+     * 写不进满邮箱，这里同样扣住请求不消费（留在 pending），否则应答会把
+     * SM1 里没被读走的帧（EMCY）覆掉。主站邮箱事务的轮询会读走 SM1，
+     * 下一拍 run 再处理这个请求。 */
+    {
+        uint8_t sm1Status = 0u;
+        if (XEtherCATSlaveEsc_read8(&slave->m_esc, (uint16_t)XEtherCATReg_Sm1Status,
+                                    &sm1Status) &&
+            (sm1Status & XETHERCAT_SM_STATUS_MAILBOX_FULL) != 0u)
+            return;
+    }
 
     memset(request, 0, sizeof(request));
     if (!XEtherCATSlaveEsc_readBlock(&slave->m_esc, sm0Start, request,
@@ -749,6 +777,14 @@ void XEtherCATSlave_setSyncHook(XEtherCATSlave* slave, XEtherCATSlaveSyncHook ho
     slave->m_syncCtx = ctx;
 }
 
+void XEtherCATSlave_setEmcyHook(XEtherCATSlave* slave, XEtherCATSlaveEmcyHook hook,
+                                void* ctx)
+{
+    if (!slave) return;
+    slave->m_emcyHook = hook;
+    slave->m_emcyCtx = ctx;
+}
+
 bool XEtherCATSlave_setInputs(XEtherCATSlave* slave, const uint8_t* data, uint32_t len)
 {
     uint16_t start = 0u;
@@ -767,7 +803,11 @@ bool XEtherCATSlave_raiseEmergency(XEtherCATSlave* slave, uint16_t code, uint8_t
                                    const uint8_t* data, uint8_t len)
 {
     if (!slave) return false;
-    return XEtherCATSlaveEmcy_push(&slave->m_emcy, code, reg, data, len);
+    if (!XEtherCATSlaveEmcy_push(&slave->m_emcy, code, reg, data, len)) return false;
+    /* 受理回调在 push 成功后调用（队列满丢最旧也算受理——最新告警保住了）。 */
+    if (slave->m_emcyHook != NULL)
+        slave->m_emcyHook(slave->m_emcyCtx, code, reg, data, len);
+    return true;
 }
 
 uint32_t XEtherCATSlave_emcyDropped(const XEtherCATSlave* slave)

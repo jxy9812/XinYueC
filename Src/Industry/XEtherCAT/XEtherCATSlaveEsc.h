@@ -10,7 +10,7 @@
  *             地址 + 长度越过 16 位 ESC 地址空间（0x0000~0xFFFF）都返回 false，
  *             不触碰后端。
  *
- *             本文件只依赖 <stdint.h>/<stdbool.h> 与容量配置头，可在裸机工程
+ *             本文件只依赖 <stdint.h>/<stdbool.h>/<stddef.h> 与容量配置头，可在裸机工程
  *             单独包含；不依赖 XObject/XIoData/平台头。
  */
 #ifndef XETHERCAT_SLAVE_ESC_H
@@ -22,6 +22,7 @@ extern "C" {
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #include "XEtherCATSlave_config.h"
 

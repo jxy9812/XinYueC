@@ -315,6 +315,8 @@ typedef struct XEtherCATMaster {
     uint16_t m_siiRetries;              /**< NACK 重试次数。 */
     uint16_t m_siiConfigMode;           /**< 1 = 启动期身份读取（完成后推进配置阶段）。 */
     XEtherCATSiiResult m_lastSii;       /**< 最近 SII 结果。 */
+    uint32_t m_emcySerial;              /**< 收到的 Emergency 序号（1 起）。 */
+    XEtherCATEmcyInfo m_lastEmcy;       /**< 最近收到的从站 Emergency。 */
     /* ---- 启动期配置态 SDO / PDO 核对 ---- */
     uint8_t  m_sdoConfig;               /**< 1 = 当前在途 SDO 是启动期配置态请求。 */
     uint8_t  m_sdoSavedValid;           /**< 1 = m_sdoSaved 有效（配置态期间暂存公开结果）。 */
@@ -618,6 +620,20 @@ bool XEtherCATMaster_lastSiiResult(const XEtherCATMaster* master, XEtherCATSiiRe
 
 /** @brief SII 读取完成信号（结果经 XEtherCATMaster_lastSiiResult 读取）。 */
 void* XEtherCATMaster_siiCompleted_signal(XEtherCATMaster* master);
+
+/**
+ * @brief 取最近一次收到的从站 Emergency（拷贝）。
+ * @param master 主站。
+ * @param out 输出；不能为 NULL。
+ * @return 收到过 true；一次都没有 false。
+ * @note  邮箱是单帧通道：EMCY 在邮箱事务（SDO/SII/寄存器）的 SM1 读取里
+ *        顺带收到——主站没有独立的「空闲收邮箱」轮询。同批多台的 EMCY
+ *        逐条送达（每条一次信号），lastEmcy 只保留最近一条。
+ */
+bool XEtherCATMaster_lastEmcy(const XEtherCATMaster* master, XEtherCATEmcyInfo* out);
+
+/** @brief 收到从站 Emergency 信号（内容经 XEtherCATMaster_lastEmcy 读取）。 */
+void* XEtherCATMaster_emcyReceived_signal(XEtherCATMaster* master);
 
 /* ==================== 运行期健壮性（状态监视 / 寄存器读写 / 恢复） ==================== */
 

@@ -40,7 +40,7 @@ extern "C" {
 /** @brief EMCY 队列容量（条）。 */
 #define XETHERCAT_SLAVE_EMCY_CAPACITY 8u
 /** @brief 单条 EMCY 厂商数据的最大字节数（超出整条拒绝，不截断）。 */
-#define XETHERCAT_SLAVE_EMCY_DATA_MAX 8u
+#define XETHERCAT_SLAVE_EMCY_DATA_MAX XETHERCAT_EMCY_DATA_MAX
 
 /**
  * @brief 一条 EMCY（队列元素，值语义）。

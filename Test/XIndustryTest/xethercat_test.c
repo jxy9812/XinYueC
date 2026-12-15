@@ -193,6 +193,19 @@
  *                镜像外字地址读 0、buildImage 参数/容量 fail-closed）；
  *                EMCY（raise → run → SM1 邮箱服务 0x01/错误码/寄存器/数据/
  *                计数器回显、容量 8 队满丢最旧并计数、超长/空数据拒绝）。
+ *             21) S13 闭环：主站 × 产品从站栈（XEtherCATSlave 的软件 ESC 挂
+ *                虚拟网段，不是 VirtualSlave 测试模型）——扫描/两轮配置/
+ *                过程数据（输出→SM2→OD 映射+回调、输入→SM3→主站镜像、
+ *                WKC=3）/SDO 读-写-回读（产品 CoE 服务器）/SII 身份 8 字
+ *                （OD→镜像→主站 SII 引擎）/EMCY（raise → SM1 → 主站邮箱
+ *                事务收下：信号+记录+统计，SDO 不被邮箱失败打断，单帧通道
+ *                分批带走）/SM 看门狗（主站停发 → 从站栈超时 SAFEOP|ERR +
+ *                0x001B + 输出安全值回调 → 主站重启恢复）/DC（同源假时钟
+ *                偏移收敛 0、0x0910 稳态读 = M、SYNC0/1 计数前进、0x0981
+ *                激活位）。21e 从站栈包 XObject（XEtherCATSlaveObject）：
+ *                定时器 run 推进 AL/CoE/EMCY、stateChanged 与
+ *                emergencyRaised 信号、stopRun、create/delete 两形态与
+ *                setIdentity 转发。
  */
 #include "XIndustry_config.h"
 #if XINDUSTRY_ON && XINDUSTRY_ETHERCAT_ON
@@ -207,6 +220,7 @@
 #include "XEtherCATSlaveOd.h"
 #include "XEtherCATSlaveSoftwareEsc.h"
 #include "XEtherCATSlave.h"
+#include "XEtherCATSlaveObject.h"
 #include "XCoreApplication.h"
 #include "XPrintf.h"
 #include "XFile.h"
@@ -9373,11 +9387,11 @@ static bool xethercatTestSlavePdoWatchdog(int* pass, int* fail)
     XEtherCATSlave_run(&slave);
     (void)XEtherCATSlaveEsc_read16(&slave.m_esc, (uint16_t)XEtherCATReg_AlStatus,
                                    &status);
-    cond = XEtherCATSlave_state(&slave) == XEtherCATState_Op &&
+    cond = XEtherCATSlave_state(&slave) == XEtherCATState_SafeOp &&
            XEtherCATSlave_stateCode(&slave) == XETHERCAT_SLAVE_ALERR_WATCHDOG &&
-           status == 0x0018u;
+           status == 0x0014u;
     XETHERCAT_CHECK(pass, fail, cond,
-                    "11c-a6 看门狗超时：状态仍 OP、错误位 + 0x001B");
+                    "11c-a6 看门狗超时：OP 降级 SAFEOP|ERR + 0x001B（ETG/SOES 口径，S13 订正）");
     abortCode = 0u;
     cond = XEtherCATSlaveOd_read(slave.m_od, 0x7000u, 1u, &value, &bits, &abortCode) &&
            abortCode == 0u && value == 0u;
@@ -9405,11 +9419,11 @@ static bool xethercatTestSlavePdoWatchdog(int* pass, int* fail)
                                    &status);
     abortCode = 0u;
     cond = cond && XEtherCATSlave_stateCode(&slave) == XETHERCAT_SLAVE_ALERR_NONE &&
-           status == 0x0008u &&
+           status == 0x0004u &&
            XEtherCATSlaveOd_read(slave.m_od, 0x7000u, 1u, &value, &bits, &abortCode) &&
            abortCode == 0u && value == 0x56u;
     XETHERCAT_CHECK(pass, fail, cond,
-                    "11c-a7 重发 LRW 清 0x001B 且输出恢复（0x56）");
+                    "11c-a7 重发 LRW 清 0x001B 且输出恢复（0x56；状态留 SAFEOP，回 OP 走主站 AL 控制）");
     cond = g_outHookCount == 3 && g_outHookData[0] == 0x56u && g_outHookData[1] == 0x78u;
     XETHERCAT_CHECK(pass, fail, cond, "11c-a7 输出回调第三次带恢复后的数据");
 
@@ -10050,6 +10064,767 @@ static bool xethercatTestSlaveWdRegs(int* pass, int* fail)
                     "11c-e6 受控场景超时：SAFEOP|ERR + 0x001B");
 
     XEtherCATSlave_deinit(&slave);
+    return (*fail == 0);
+}
+
+/* ==================== S13 闭环：主站 × 产品从站栈（XEtherCATSlave） ==================== */
+
+/** @brief 21c 看门狗用例的注入时间源（ns；用例手动推进）。 */
+static uint64_t g_xethercatLoopClockNs = 0u;
+
+static uint64_t xethercatTestLoopTimeWd(void* ctx)
+{
+    (void)ctx;
+    return g_xethercatLoopClockNs;
+}
+
+/** @brief 21a 输出回调记录（SM2 → OD 映射后由从站 run 调用）。 */
+static uint8_t g_xethercatLoopOut[16];
+static uint16_t g_xethercatLoopOutLen;
+static uint32_t g_xethercatLoopOutCalls;
+
+static void xethercatTestLoopOutput(void* ctx, const uint8_t* data, uint16_t len)
+{
+    (void)ctx;
+    ++g_xethercatLoopOutCalls;
+    g_xethercatLoopOutLen = 0u;
+    if (data && len > 0u) {
+        g_xethercatLoopOutLen = (uint16_t)(len < 16u ? len : 16u);
+        memcpy(g_xethercatLoopOut, data, (size_t)g_xethercatLoopOutLen);
+    }
+}
+
+/** @brief EMCY 信号计数槽（21b）。 */
+static int g_xethercatLoopEmcySignals;
+static void xethercatTestLoopOnEmcy(XObject* sender, XVarList* args)
+{
+    (void)sender;
+    (void)args;
+    ++g_xethercatLoopEmcySignals;
+}
+
+/**
+ * @brief S13 闭环夹具：产品从站栈（内置软件 ESC）挂虚拟网段 1 号位 + 主站。
+ * @note  与 2/7~10 号用例的差别只有一处：网段节点不是 XEtherCATVirtualSlave
+ *        测试模型，而是产品从站栈 XEtherCATSlave 的软件 ESC——扫描/两轮配置/
+ *        过程数据/邮箱/DC 全链路对的是将来要上真机的同一份协议栈。
+ */
+typedef struct XethercatLoopFixture {
+    XEtherCATPort* m_vport;
+    XEtherCATVirtualNetwork* m_net;
+    XEtherCATMaster* m_master;
+    XEtherCATSlave m_slave;
+    int m_slaveOk;
+} XethercatLoopFixture;
+
+/** @brief 推进主站事件循环并推进从站栈 run（所有等待都必须走这里）。 */
+static void xethercatTestLoopPump(XethercatLoopFixture* fx, int ms)
+{
+    int left = ms;
+    while (left > 0) {
+        int slice = left > 5 ? 5 : left;
+        XCoreApplication_processEventsWithMaxTime(XEventLoop_AllEvents, slice);
+        XEtherCATSlave_run(&fx->m_slave);
+        left -= slice;
+    }
+}
+
+static bool xethercatTestLoopWaitOp(XethercatLoopFixture* fx, int timeoutMs)
+{
+    int waited = 0;
+    while (waited < timeoutMs) {
+        xethercatTestLoopPump(fx, 1);
+        ++waited;
+        if (XEtherCATMaster_isOperational(fx->m_master) &&
+            XEtherCATSlave_state(&fx->m_slave) == XEtherCATState_Op)
+            return true;
+    }
+    return false;
+}
+
+/** @brief 等一次 SDO 完成（按 reqId 归属；等待期间持续推进从站栈 run）。 */
+static bool xethercatTestLoopWaitSdo(XethercatLoopFixture* fx, uint32_t reqId,
+                                     XEtherCATSdoResult* out, int timeoutMs)
+{
+    int waited = 0;
+    XEtherCATSdoResult tmp;
+    if (out) memset(out, 0, sizeof(*out));
+    while (waited < timeoutMs) {
+        xethercatTestLoopPump(fx, 1);
+        ++waited;
+        if (XEtherCATMaster_lastSdoResult(fx->m_master, &tmp) && tmp.m_reqId == reqId) {
+            if (out) *out = tmp;
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @brief 受理并等待一次 SDO 读（忙/在途按拍重试；每次 pump 推进从站栈）。 */
+static bool xethercatTestLoopSdoRead(XethercatLoopFixture* fx, uint32_t reqId,
+                                     uint16_t index, uint8_t sub,
+                                     XEtherCATSdoResult* out, int timeoutMs)
+{
+    int waited = 0;
+    if (out) memset(out, 0, sizeof(*out));
+    while (waited < timeoutMs) {
+        if (XEtherCATMaster_sdoRead(fx->m_master, reqId, index, sub, 1000u))
+            return xethercatTestLoopWaitSdo(fx, reqId, out, timeoutMs);
+        xethercatTestLoopPump(fx, 1);
+        ++waited;
+    }
+    return false;
+}
+
+/** @brief 受理并等待一次 SDO 写（忙/在途按拍重试；每次 pump 推进从站栈）。 */
+static bool xethercatTestLoopSdoWrite(XethercatLoopFixture* fx, uint32_t reqId,
+                                      uint16_t index, uint8_t sub,
+                                      const uint8_t* data, uint32_t len,
+                                      XEtherCATSdoResult* out, int timeoutMs)
+{
+    int waited = 0;
+    if (out) memset(out, 0, sizeof(*out));
+    while (waited < timeoutMs) {
+        if (XEtherCATMaster_sdoWrite(fx->m_master, reqId, index, sub, data, len, 1000u))
+            return xethercatTestLoopWaitSdo(fx, reqId, out, timeoutMs);
+        xethercatTestLoopPump(fx, 1);
+        ++waited;
+    }
+    return false;
+}
+
+/** @brief 等一次 SII 完成（等待期间持续推进从站栈 run）。 */
+static bool xethercatTestLoopWaitSii(XethercatLoopFixture* fx, uint32_t reqId,
+                                     XEtherCATSiiResult* out, int timeoutMs)
+{
+    int waited = 0;
+    XEtherCATSiiResult tmp;
+    if (out) memset(out, 0, sizeof(*out));
+    while (waited < timeoutMs) {
+        xethercatTestLoopPump(fx, 1);
+        ++waited;
+        if (XEtherCATMaster_lastSiiResult(fx->m_master, &tmp) && tmp.m_reqId == reqId) {
+            if (out) *out = tmp;
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief 夹具构建：产品从站栈挂网段 + 主站启动（DC/看门狗触发位可指定）。
+ * @param srcMac 主站口 MAC（各用例独占，避免网段层串味）。
+ * @param nodeMac 从站节点 MAC。
+ * @param dcEnabled true = 带 ESI 的 AssignActivate 0x0300 启动 DC。
+ * @param watchdogTrigger true = SM2 控制字补看门狗触发位（bit6）。
+ * @param wdSmMs 过程数据看门狗毫秒（0 = 不配置）。
+ */
+static bool xethercatTestLoopInit(XethercatLoopFixture* fx, const uint8_t srcMac[6],
+                                  const uint8_t nodeMac[6], bool dcEnabled,
+                                  bool watchdogTrigger, uint32_t wdSmMs)
+{
+    XEtherCATSlaveSetup setup;
+
+    memset(fx, 0, sizeof(*fx));
+    fx->m_vport = XEtherCATPortVirtual_create();
+    fx->m_net = XEtherCATVirtualNetwork_create();
+    if (!fx->m_vport || !fx->m_net) return false;
+    /* 产品从站栈：缺省对象字典（ZS-DIO 布局）+ 内置软件 ESC + SII 缺省镜像。 */
+    if (!XEtherCATSlave_init(&fx->m_slave, NULL, NULL, NULL)) return false;
+    fx->m_slaveOk = 1;
+    XEtherCATSlaveSoftwareEsc_setMac(&fx->m_slave.m_softEsc, nodeMac);
+    XEtherCATSlave_setOutputHook(&fx->m_slave, xethercatTestLoopOutput, NULL);
+    if (watchdogTrigger) XEtherCATSlave_setTimeFn(&fx->m_slave, xethercatTestLoopTimeWd, NULL);
+    XEtherCATVirtualNetwork_setNodeCount(fx->m_net, 1u);
+    XEtherCATVirtualNetwork_setNode(fx->m_net, 0u, XEtherCATSlaveSoftwareEsc_exchange,
+                                    &fx->m_slave.m_softEsc);
+    XEtherCATPortVirtual_setSlave((XEtherCATPortVirtual*)fx->m_vport,
+                                  XEtherCATVirtualNetwork_exchange, fx->m_net);
+    fx->m_master = XEtherCATMaster_create(fx->m_vport);
+    if (!fx->m_master) return false;
+    XEtherCATMaster_setDcClock(fx->m_master, xethercatTestDcClock, NULL);
+    (void)XEtherCATMaster_setDcEnabled(fx->m_master, dcEnabled);
+    xethercatTestZsDioSetup(&setup);
+    if (dcEnabled) {
+        /* 既有用例的口径把 DC 三字段清零；DC 闭环用例补回 ESI 的 AssignActivate。 */
+        setup.m_dcAssignActivate = 0x0300u;
+        setup.m_dcCycle0Ns = 0u;
+        setup.m_dcCycle1Ns = 0u;
+    }
+    if (watchdogTrigger) setup.m_outputCtrl = (uint8_t)(setup.m_outputCtrl | 0x40u);
+    if (!XEtherCATMaster_setSlaveSetups(fx->m_master, &setup, 1)) return false;
+    if (wdSmMs > 0u) XEtherCATMaster_setWatchdogMs(fx->m_master, wdSmMs, 0u);
+    if (!XEtherCATMaster_start(fx->m_master, 2u)) return false;
+    return true;
+}
+
+static void xethercatTestLoopDeinit(XethercatLoopFixture* fx)
+{
+    /* 网段是普通结构体（无虚表），要用它自己的 delete（XClassDelete 会崩）。 */
+    if (fx->m_master) XClassDelete(fx->m_master);
+    if (fx->m_slaveOk) XEtherCATSlave_deinit(&fx->m_slave);
+    if (fx->m_net) XEtherCATVirtualNetwork_delete(fx->m_net);
+    if (fx->m_vport) XClassDelete(fx->m_vport);
+    memset(fx, 0, sizeof(*fx));
+}
+
+/**
+ * @brief 21a 扫描/两轮配置/过程数据/SDO/SII 全链路闭环（DC 关）。
+ */
+static bool xethercatTestClosedLoopBasic(int* pass, int* fail)
+{
+    static const uint8_t kSrcMac[6] = { 0x02u, 0xE1u, 0x00u, 0x00u, 0x00u, 0x01u };
+    static const uint8_t kNodeMac[6] = { 0x02u, 0xE1u, 0x00u, 0x00u, 0x00u, 0x02u };
+    XethercatLoopFixture fx;
+    XEtherCATSlaveInfo info;
+    XEtherCATSdoResult sdo;
+    XEtherCATSiiResult sii;
+    uint8_t out[2];
+    uint8_t in[4];
+    uint8_t wd;
+    uint16_t wkc;
+    bool ok;
+
+    XPrintf("========== 21a. 闭环：扫描/两轮配置/过程数据/SDO/SII（产品从站栈） ==========\n");
+    g_xethercatLoopOutCalls = 0u;
+    ok = xethercatTestLoopInit(&fx, kSrcMac, kNodeMac, false, false, 0u);
+    XETHERCAT_CHECK(pass, fail, ok, "21a 夹具：从站栈/网段/主站创建并启动");
+    if (!ok) {
+        xethercatTestLoopDeinit(&fx);
+        return false;
+    }
+    XETHERCAT_CHECK(pass, fail, xethercatTestLoopWaitOp(&fx, 3000),
+                    "21a 两轮配置后主站与从站栈都进入 OP");
+
+    /* a. 扫描结果：1 台、身份四元组来自 OD→SII 链路。 */
+    XETHERCAT_CHECK(pass, fail, XEtherCATMaster_slaveCount(fx.m_master) == 1,
+                    "21a 发现 1 台从站");
+    memset(&info, 0, sizeof(info));
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_slaveInfo(fx.m_master, 0, &info) &&
+                    info.m_vendorId == 0x00000B95u && info.m_productCode == 0x00000008u &&
+                    info.m_revisionNo == 0x00000001u,
+                    "21a 身份四元组（OD 0x1018 → SII 镜像 → 主站扫描）一致");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_state(&fx.m_slave) == XEtherCATState_Op &&
+                    XEtherCATSlave_stateCode(&fx.m_slave) == 0u,
+                    "21a 从站栈 AL 状态 OP / 状态码 0");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_outputBytes(fx.m_master) == 2u &&
+                    XEtherCATMaster_inputBytes(fx.m_master) == 2u,
+                    "21a 布局：输出/输入镜像各 2 字节（ZS-DIO 声明）");
+
+    /* b. 过程数据闭环：主站写输出 → SM2 → OD 映射 + 输出回调；从站写输入 →
+     *    SM3 → 主站输入镜像。 */
+    out[0] = 0xA5u;
+    out[1] = 0x3Cu;
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_writeOutputs(fx.m_master, 0u, out, 2u),
+                    "21a 主站写输出镜像 2 字节");
+    xethercatTestLoopPump(&fx, 10);
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_processData(&fx.m_slave, in, sizeof(in)) == 2u &&
+                    in[0] == 0xA5u && in[1] == 0x3Cu,
+                    "21a 输出经 LRW 落到从站 SM2（快照逐字节一致）");
+    XETHERCAT_CHECK(pass, fail,
+                    g_xethercatLoopOutCalls >= 1u && g_xethercatLoopOutLen == 2u &&
+                    g_xethercatLoopOut[0] == 0xA5u && g_xethercatLoopOut[1] == 0x3Cu,
+                    "21a 输出回调（应用面）收到同样的 2 字节");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlaveEsc_read8(&fx.m_slave.m_esc, 0x1101u, &wd) && wd == 0x3Cu,
+                    "21a OD 0x7000:02 变量与 SM2 同源（别名落 DPRAM）");
+    in[0] = 0x5Au;
+    in[1] = 0x81u;
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlave_setInputs(&fx.m_slave, in, 2u),
+                    "21a 从站应用更新输入 2 字节");
+    xethercatTestLoopPump(&fx, 10);
+    memset(in, 0, sizeof(in));
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_readInputs(fx.m_master, 0u, in, 2u) == 2u &&
+                    in[0] == 0x5Au && in[1] == 0x81u,
+                    "21a 输入经 LRW 回到主站镜像（逐字节一致）");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_lastWkc(fx.m_master) == 3u &&
+                    XEtherCATMaster_cycleCount(fx.m_master) > 0u,
+                    "21a 周期 WKC = 3（2 写 + 1 读）且周期计数前进");
+    XETHERCAT_CHECK(pass, fail, !XEtherCATSlave_setInputs(&fx.m_slave, in, 5u),
+                    "21a setInputs 超出 SM3 窗口被拒（fail-closed）");
+
+    /* c. CoE 闭环：产品 CoE 服务器 ↔ 主站 SDO（expedited 读/写/回读）。 */
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestLoopSdoRead(&fx, 0x411u, 0x1018u, 1u, &sdo, 2000) &&
+                    sdo.m_status == 0 && sdo.m_len == 4u &&
+                    XEtherCAT_readU32(sdo.m_data) == 0x00000B95u,
+                    "21a SDO 读 0x1018:1 厂商 ID = 0x0B95（产品 CoE 服务器）");
+    in[0] = 0x01u;
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestLoopSdoWrite(&fx, 0x412u, 0x1C00u, 1u, in, 1u, &sdo, 2000) &&
+                    sdo.m_status == 0,
+                    "21a SDO 写 0x1C00:1（SM 通信类型 RW 对象）受理");
+    memset(in, 0, sizeof(in));
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestLoopSdoRead(&fx, 0x413u, 0x1C00u, 1u, &sdo, 2000) &&
+                    sdo.m_status == 0 && sdo.m_len == 1u && sdo.m_data[0] == 0x01u,
+                    "21a SDO 回读 0x1C00:1 = 1（写读往返一致）");
+
+    /* d. SII 闭环：主站 SII 引擎读从站栈的缺省 EEPROM 镜像（身份 8 字）。 */
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestSiiReadRetry(fx.m_master, 0, 0x414u, 0x0008u, 8u,
+                                              1000u, 5) &&
+                    xethercatTestLoopWaitSii(&fx, 0x414u, &sii, 2000) &&
+                    sii.m_status == 0 && sii.m_wordsDone == 8u,
+                    "21a SII 读身份 8 字完成");
+    XETHERCAT_CHECK(pass, fail,
+                    sii.m_words[0] == 0x0B95u && sii.m_words[1] == 0x0000u &&
+                    sii.m_words[2] == 0x0008u && sii.m_words[3] == 0x0000u &&
+                    sii.m_words[4] == 0x0001u,
+                    "21a SII 身份字与 OD 四元组一致（vendor/product/revision）");
+
+    /* e. 运行期监视：主站轮转读 AL 状态与从站栈一致。 */
+    xethercatTestLoopPump(&fx, 30);
+    wd = 0xFFu;
+    {
+        uint16_t code = 0xFFFFu;
+        XETHERCAT_CHECK(pass, fail,
+                        XEtherCATMaster_slaveState(fx.m_master, 0, &wd, &code) &&
+                        wd == (uint8_t)XEtherCATState_Op && code == 0u,
+                        "21a 主站轮转读 AL 状态 = OP / 码 0");
+    }
+
+    xethercatTestLoopDeinit(&fx);
+    return (*fail == 0);
+}
+
+/**
+ * @brief 21b EMCY 闭环：从站栈 raise → SM1 → 主站邮箱事务收下（信号+记录）。
+ */
+static bool xethercatTestClosedLoopEmcy(int* pass, int* fail)
+{
+    static const uint8_t kSrcMac[6] = { 0x02u, 0xE1u, 0x00u, 0x00u, 0x00u, 0x03u };
+    static const uint8_t kNodeMac[6] = { 0x02u, 0xE1u, 0x00u, 0x00u, 0x00u, 0x04u };
+    XethercatLoopFixture fx;
+    XEtherCATSdoResult sdo;
+    XEtherCATEmcyInfo emcy;
+    uint8_t data3[3];
+    bool ok;
+
+    XPrintf("========== 21b. 闭环：EMCY（从站栈 raise → 主站邮箱事务收下） ==========\n");
+    g_xethercatLoopEmcySignals = 0;
+    ok = xethercatTestLoopInit(&fx, kSrcMac, kNodeMac, false, false, 0u);
+    XETHERCAT_CHECK(pass, fail, ok, "21b 夹具创建并启动");
+    if (!ok) {
+        xethercatTestLoopDeinit(&fx);
+        return false;
+    }
+    XETHERCAT_CHECK(pass, fail, xethercatTestLoopWaitOp(&fx, 3000), "21b 进入 OP");
+    (void)XObject_connect_2((XObject*)fx.m_master,
+                            XSignal(XEtherCATMaster_emcyReceived_signal),
+                            xethercatTestLoopOnEmcy);
+
+    /* a. 从站 raise 一条 EMCY；随后一次 SDO 读（邮箱事务）把它带回来：
+     *    主站收下 EMCY（不判邮箱失败），继续轮询拿到 SDO 应答。 */
+    data3[0] = 0x11u;
+    data3[1] = 0x22u;
+    data3[2] = 0x33u;
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_raiseEmergency(&fx.m_slave, 0x5002u, 0x11u, data3, 3u),
+                    "21b 从站 raise EMCY（0x5002/0x11/3 字节数据）");
+    /* 等从站 run 把 EMCY 写进 SM1（emcySent 前进）——这样后面的 SDO 请求
+     * 才会撞上「SM1 满」的互操作路径：主站先读走 EMCY（emcyReceived），从站
+     * 扣住请求（SM1 满不消费），EMCY 排空后再应答。 */
+    {
+        int wait3 = 0;
+        while (wait3 < 500 && XEtherCATSlave_emcySent(&fx.m_slave) == 0u) {
+            xethercatTestLoopPump(&fx, 1);
+            ++wait3;
+        }
+    }
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlave_emcySent(&fx.m_slave) == 1u,
+                    "21b EMCY 已写进 SM1（emcySent=1，等主站读走）");
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestLoopSdoRead(&fx, 0x421u, 0x1000u, 0u, &sdo, 2000) &&
+                    sdo.m_status == 0,
+                    "21b EMCY 在途时 SDO 读照常完成（不被邮箱失败打断）");
+    memset(&emcy, 0, sizeof(emcy));
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_lastEmcy(fx.m_master, &emcy) &&
+                    emcy.m_serial == 1u && emcy.m_slaveIndex == 0u &&
+                    emcy.m_code == 0x5002u && emcy.m_reg == 0x11u && emcy.m_len == 3u &&
+                    emcy.m_data[0] == 0x11u && emcy.m_data[1] == 0x22u &&
+                    emcy.m_data[2] == 0x33u && emcy.m_counter >= 1u,
+                    "21b lastEmcy：序号/来源/错误码/寄存器/数据/计数器逐项一致");
+    {
+        const XEtherCATMasterStats* stats = XEtherCATMaster_stats(fx.m_master);
+        XETHERCAT_CHECK(pass, fail,
+                        stats->m_emcyReceived == 1u && g_xethercatLoopEmcySignals == 1,
+                        "21b 统计 m_emcyReceived=1 且 emcyReceived 信号发过 1 次");
+    }
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_emcySent(&fx.m_slave) == 1u &&
+                    XEtherCATSlave_emcyDropped(&fx.m_slave) == 0u,
+                    "21b 从站侧 emcySent=1 / dropped=0");
+
+    /* b. 队列语义：连 raise 两条，SM1 单帧通道下分两次邮箱事务各带走一条。 */
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_raiseEmergency(&fx.m_slave, 0x2200u, 0x01u, NULL, 0u) &&
+                    XEtherCATSlave_raiseEmergency(&fx.m_slave, 0x8110u, 0x20u, data3, 2u),
+                    "21b 再 raise 两条（0x2200 无数据 / 0x8110 带 2 字节）");
+    /* 与第一条同款确定性时序：先等 0x2200 进 SM1（emcySent=2），SDO 才会
+     * 撞上「SM1 满」的互操作路径（主站先收 EMCY、从站扣住请求）。 */
+    {
+        int wait4 = 0;
+        while (wait4 < 500 && XEtherCATSlave_emcySent(&fx.m_slave) < 2u) {
+            xethercatTestLoopPump(&fx, 1);
+            ++wait4;
+        }
+    }
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestLoopSdoRead(&fx, 0x422u, 0x1000u, 0u, &sdo, 2000) &&
+                    sdo.m_status == 0,
+                    "21b 第一次 SDO：带走队头 0x2200");
+    memset(&emcy, 0, sizeof(emcy));
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_lastEmcy(fx.m_master, &emcy) &&
+                    emcy.m_serial == 2u && emcy.m_code == 0x2200u &&
+                    emcy.m_reg == 0x01u && emcy.m_len == 0u,
+                    "21b lastEmcy = 0x2200/0x01/无数据");
+    {
+        int wait5 = 0;
+        while (wait5 < 500 && XEtherCATSlave_emcySent(&fx.m_slave) < 3u) {
+            xethercatTestLoopPump(&fx, 1);
+            ++wait5;
+        }
+    }
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestLoopSdoRead(&fx, 0x423u, 0x1000u, 0u, &sdo, 2000) &&
+                    sdo.m_status == 0,
+                    "21b 第二次 SDO：带走 0x8110");
+    memset(&emcy, 0, sizeof(emcy));
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_lastEmcy(fx.m_master, &emcy) &&
+                    emcy.m_serial == 3u && emcy.m_code == 0x8110u &&
+                    emcy.m_len == 2u && emcy.m_data[0] == 0x11u && emcy.m_data[1] == 0x22u,
+                    "21b lastEmcy = 0x8110/2 字节数据");
+    {
+        const XEtherCATMasterStats* stats = XEtherCATMaster_stats(fx.m_master);
+        XETHERCAT_CHECK(pass, fail,
+                        stats->m_emcyReceived == 3u && g_xethercatLoopEmcySignals == 3,
+                        "21b 三条 EMCY 全部送达（统计与信号各 3）");
+    }
+
+    /* 连接挂在主站对象上，deinit 随对象一起销毁，无需显式断开。 */
+    xethercatTestLoopDeinit(&fx);
+    return (*fail == 0);
+}
+
+/**
+ * @brief 21c 看门狗闭环：主站配置 0x0420 → 停发过程数据 → 从站栈超时落安全值
+ *        → 主站重启 → 重配恢复 OP。
+ */
+static bool xethercatTestClosedLoopWatchdog(int* pass, int* fail)
+{
+    static const uint8_t kSrcMac[6] = { 0x02u, 0xE1u, 0x00u, 0x00u, 0x00u, 0x05u };
+    static const uint8_t kNodeMac[6] = { 0x02u, 0xE1u, 0x00u, 0x00u, 0x00u, 0x06u };
+    XethercatLoopFixture fx;
+    XEtherCATSdoResult sdo;
+    uint8_t out[2];
+    uint8_t in[2];
+    uint16_t wdTicks;
+    uint16_t alStatus;
+    bool ok;
+
+    XPrintf("========== 21c. 闭环：SM 看门狗（主站停发 → 从站栈超时安全值 → 重启恢复） ==========\n");
+    g_xethercatLoopClockNs = 0u;
+    g_xethercatLoopOutCalls = 0u;
+    ok = xethercatTestLoopInit(&fx, kSrcMac, kNodeMac, false, true, 50u);
+    XETHERCAT_CHECK(pass, fail, ok, "21c 夹具（SM2 触发位 + 0x0420=50ms）");
+    if (!ok) {
+        xethercatTestLoopDeinit(&fx);
+        return false;
+    }
+    XETHERCAT_CHECK(pass, fail, xethercatTestLoopWaitOp(&fx, 3000), "21c 进入 OP");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlaveEsc_read16(&fx.m_slave.m_esc, XETHERCAT_SLAVE_REG_WD_SM,
+                                             &wdTicks) &&
+                    wdTicks != 0u,
+                    "21c 主站把 0x0420 写成非 0（看门狗生效）");
+
+    /* a. 停发过程数据：主站 stop 后从站栈按注入时钟超时 → SAFEOP|ERR + 0x001B
+     *    + 输出安全值（OD 输出与 SM2 清零 + 带全零的输出回调）。 */
+    out[0] = 0x11u;
+    out[1] = 0x22u;
+    (void)XEtherCATMaster_writeOutputs(fx.m_master, 0u, out, 2u);
+    xethercatTestLoopPump(&fx, 10);
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_processData(&fx.m_slave, in, sizeof(in)) == 2u &&
+                    in[0] == 0x11u,
+                    "21c 基线：输出已到从站");
+    XEtherCATMaster_stop(fx.m_master);
+    g_xethercatLoopClockNs += 100000000u; /* 100 ms = 2× 50ms 超时 */
+    xethercatTestLoopPump(&fx, 10);
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlaveEsc_read16(&fx.m_slave.m_esc,
+                                             (uint16_t)XEtherCATReg_AlStatus,
+                                             &alStatus) &&
+                    alStatus == 0x0014u,
+                    "21c 超时后 AL 状态 = SAFEOP|ERR");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_stateCode(&fx.m_slave) == XETHERCAT_SLAVE_ALERR_WATCHDOG,
+                    "21c 状态码 0x001B（SM 看门狗）");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_processData(&fx.m_slave, in, sizeof(in)) == 2u &&
+                    in[0] == 0u && in[1] == 0u,
+                    "21c 输出安全值：SM2 快照清零");
+    XETHERCAT_CHECK(pass, fail,
+                    g_xethercatLoopOutCalls >= 1u && g_xethercatLoopOutLen == 2u &&
+                    g_xethercatLoopOut[0] == 0u && g_xethercatLoopOut[1] == 0u,
+                    "21c 输出回调收到全零安全值");
+
+    /* b. 主站重启：重新扫描/配置（重写 0x0420）→ 回 OP；恢复后的 LRW 清
+     *    看门狗错误，输出恢复跟随。 */
+    XETHERCAT_CHECK(pass, fail, XEtherCATMaster_start(fx.m_master, 2u),
+                    "21c 主站重启受理");
+    XETHERCAT_CHECK(pass, fail, xethercatTestLoopWaitOp(&fx, 3000),
+                    "21c 重启后回到 OP");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_stateCode(&fx.m_slave) == XETHERCAT_SLAVE_ALERR_NONE,
+                    "21c 看门狗错误已清（状态码 0）");
+    out[0] = 0x33u;
+    out[1] = 0x44u;
+    (void)XEtherCATMaster_writeOutputs(fx.m_master, 0u, out, 2u);
+    xethercatTestLoopPump(&fx, 10);
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlave_processData(&fx.m_slave, in, sizeof(in)) == 2u &&
+                    in[0] == 0x33u && in[1] == 0x44u,
+                    "21c 恢复后输出重新跟随");
+    /* SDO 也照常（重启后邮箱通道完好）。 */
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestLoopSdoRead(&fx, 0x431u, 0x1018u, 1u, &sdo, 2000) &&
+                    sdo.m_status == 0,
+                    "21c 重启后 SDO 通道照常");
+
+    xethercatTestLoopDeinit(&fx);
+    return (*fail == 0);
+}
+
+/**
+ * @brief 21d DC 闭环：主站 DC（ESI 0x300）+ 从站栈同源时钟 → 偏移收敛、
+ *        0x0910 稳态读 = 主站时间、SYNC0/SYNC1 惰性计数随周期前进。
+ */
+static bool xethercatTestClosedLoopDc(int* pass, int* fail)
+{
+    static const uint8_t kSrcMac[6] = { 0x02u, 0xE1u, 0x00u, 0x00u, 0x00u, 0x07u };
+    static const uint8_t kNodeMac[6] = { 0x02u, 0xE1u, 0x00u, 0x00u, 0x00u, 0x08u };
+    XethercatLoopFixture fx;
+    XEtherCATSlaveInfo info;
+    uint64_t dcTime = 0u;
+    int64_t dcOffset = 0;
+    uint8_t buf[8];
+    uint16_t wkc = 0u;
+    uint32_t sync0a;
+    uint32_t sync0b;
+    bool ok;
+
+    XPrintf("========== 21d. 闭环：分布式时钟（主站 DC × 从站栈同源时钟） ==========\n");
+    g_xethercatDcClockNs = 1000000000000ULL;
+    ok = xethercatTestLoopInit(&fx, kSrcMac, kNodeMac, true, false, 0u);
+    XETHERCAT_CHECK(pass, fail, ok, "21d 夹具（DC 开 + AssignActivate 0x300）");
+    if (!ok) {
+        xethercatTestLoopDeinit(&fx);
+        return false;
+    }
+    /* 从站栈时间源 = 主站同一只假时钟：DC 收敛后偏移应为 0。 */
+    XEtherCATSlave_setTimeFn(&fx.m_slave, xethercatTestDcClock, NULL);
+    XETHERCAT_CHECK(pass, fail, xethercatTestLoopWaitOp(&fx, 3000), "21d DC 配置后进入 OP");
+    memset(&info, 0, sizeof(info));
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_slaveInfo(fx.m_master, 0, &info) &&
+                    info.m_hasDc == 1u,
+                    "21d slaveInfo.m_hasDc = 1（0x0008 bit2 来自从站栈）");
+    xethercatTestLoopPump(&fx, 10);
+
+    /* a. 系统时间稳态读 = 主站参考时间 M（偏移收敛为 0：两端同一只钟）。 */
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestNetRegRead(fx.m_net, kSrcMac, 1u,
+                                            (uint16_t)XEtherCATReg_DcSysTime, buf, 8u,
+                                            &wkc) &&
+                    wkc == 1u,
+                    "21d 读从站栈 0x0910（FPRD 经网段）");
+    XETHERCAT_CHECK(pass, fail,
+                    ((uint64_t)XEtherCAT_readU32(buf) |
+                     ((uint64_t)XEtherCAT_readU32(buf + 4u) << 32)) ==
+                        g_xethercatDcClockNs,
+                    "21d 0x0910 稳态读 = 主站时间 M（同钟收敛，偏移 0）");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATMaster_dcTime(fx.m_master, &dcTime) &&
+                    XEtherCATMaster_dcOffset(fx.m_master, &dcOffset) &&
+                    dcTime == g_xethercatDcClockNs && dcOffset == 0,
+                    "21d dcTime = M 且 dcOffset = 0");
+
+    /* b. SYNC0 惰性计数：推进假时钟后计数前进（起始时间在激活后 +100ms 的整
+     *    周期边界，周期 = 主站周期 2ms；ESI AssignActivate 0x300 = 仅 SYNC0，
+     *    0x0981 高字节 = 0x03（同步单元 + SYNC0），SYNC1 位不置）。 */
+    sync0a = XEtherCATSlave_sync0Count(&fx.m_slave);
+    g_xethercatDcClockNs += 400000000u; /* 400 ms = 200 个 2ms 周期（跨过 +100ms 起始） */
+    xethercatTestLoopPump(&fx, 10);
+    sync0b = XEtherCATSlave_sync0Count(&fx.m_slave);
+    XETHERCAT_CHECK(pass, fail, sync0b > sync0a,
+                    "21d SYNC0 计数随时钟前进");
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlave_sync1Count(&fx.m_slave) == 0u,
+                    "21d SYNC1 未激活（AssignActivate 0x300 无 bit10）");
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestNetRegRead(fx.m_net, kSrcMac, 1u,
+                                            (uint16_t)XEtherCATReg_DcSyncActivate,
+                                            buf, 1u, &wkc) &&
+                    wkc == 1u && (buf[0] & 0x03u) == 0x03u && (buf[0] & 0x04u) == 0u,
+                    "21d 0x0981 = 同步单元|SYNC0（bit0|bit1），SYNC1 位清");
+
+    xethercatTestLoopDeinit(&fx);
+    return (*fail == 0);
+}
+
+/**
+ * @brief 21e 从站栈包 XObject（XEtherCATSlaveObject）：定时器 run + 信号桥 +
+ *        堆/栈两形态。协议层推进语义不变（同一 run 入口）。
+ */
+static int g_loopObjStateSignals;
+static int g_loopObjEmcySignals;
+
+static void xethercatTestLoopObjOnState(XObject* sender, XVarList* args)
+{
+    (void)sender;
+    (void)args;
+    ++g_loopObjStateSignals;
+}
+
+static void xethercatTestLoopObjOnEmcy(XObject* sender, XVarList* args)
+{
+    (void)sender;
+    (void)args;
+    ++g_loopObjEmcySignals;
+}
+
+static bool xethercatTestSlaveObjectWrap(int* pass, int* fail)
+{
+    XEtherCATSlaveObject obj;
+    XEtherCATSlaveObject* heap;
+    uint8_t frame[XETHERCAT_MAX_MAILBOX];
+    uint8_t recv[XETHERCAT_MAX_MAILBOX];
+    uint16_t payload;
+    uint16_t service;
+    uint16_t got;
+    uint64_t value = 0u;
+    uint32_t bits = 0u;
+    uint32_t abortCode = 0u;
+    bool cond;
+
+    XPrintf("========== 21e. 闭环：从站栈包 XObject（定时器 run + 信号桥） ==========\n");
+    g_loopObjStateSignals = 0;
+    g_loopObjEmcySignals = 0;
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveObject_init(&obj, NULL, NULL, NULL),
+                    "21e 栈上 init（缺省 ZS-DIO 字典 + 软件 ESC）");
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlaveObject_state(&obj) == XEtherCATState_Init &&
+                    !XEtherCATSlaveObject_running(&obj),
+                    "21e 初态 INIT 且 run 定时器未启动");
+    XETHERCAT_CHECK(pass, fail, XEtherCATSlaveObject_startRun(&obj, 1u),
+                    "21e startRun(1ms) 受理");
+    XETHERCAT_CHECK(pass, fail, !XEtherCATSlaveObject_startRun(&obj, 5u),
+                    "21e 已在跑时 startRun 拒绝（不静默换周期）");
+
+    (void)XObject_connect_2((XObject*)&obj,
+                            XSignal(XEtherCATSlaveObject_stateChanged_signal),
+                            xethercatTestLoopObjOnState);
+    (void)XObject_connect_2((XObject*)&obj,
+                            XSignal(XEtherCATSlaveObject_emergencyRaised_signal),
+                            xethercatTestLoopObjOnEmcy);
+
+    /* 真 ESC 口径：INIT→PREOP 迁移校验 SM0/SM1 配置与 EEPROM 归属，先编程。 */
+    XETHERCAT_CHECK(pass, fail,
+                    xethercatTestSlaveSmBlock(&obj.m_slave, (uint16_t)XEtherCATReg_Sm0,
+                                              0x1000u, 128u, 0x26u) &&
+                    xethercatTestSlaveSmBlock(&obj.m_slave, (uint16_t)XEtherCATReg_Sm1,
+                                              0x1080u, 128u, 0x22u) &&
+                    XEtherCATSlaveEsc_write8(&obj.m_slave.m_esc,
+                                             (uint16_t)XEtherCATReg_EepromConfig, 0x01u),
+                    "21e 先编程 SM0/SM1 邮箱窗口 + EEPROM 归 PDI（PREOP 校验前提）");
+
+    /* a. 定时器驱动的 run：写 AL 控制后不手工调 run，pump 等定时器推进。 */
+    (void)XEtherCATSlaveEsc_write16(&obj.m_slave.m_esc,
+                                    (uint16_t)XEtherCATReg_AlControl, 0x0002u);
+    xethercatTestPumpMs(20);
+    XETHERCAT_CHECK(pass, fail,
+                    XEtherCATSlaveObject_state(&obj) == XEtherCATState_PreOp &&
+                    g_loopObjStateSignals >= 1,
+                    "21e 定时器 run 推进 AL 到 PREOP 且 stateChanged 信号发出");
+
+    /* b. 邮箱路径也由定时器 run 推进：写 SM0 请求（不手工 run）→ pump →
+     *    SM1 出现 expedited 上传应答。 */
+    /* 请求帧长 10 = CoE 头 2 + 命令 1 + 索引 2 + 子索引 1 + expedited 数据 4。 */
+    xethercatTestSlaveMbxFrame(frame, 10u, 1u,
+                               (uint16_t)XEtherCATCoeService_SdoRequest,
+                               (uint8_t)XEtherCATSdoCommand_UploadRequest,
+                               0x1000u, 0u, NULL, 0u);
+    cond = XEtherCATSlaveEsc_writeBlock(&obj.m_slave.m_esc, 0x1000u, frame,
+                                        (uint32_t)XETHERCAT_MBX_HEADER_LEN + 10u);
+    xethercatTestPumpMs(20);
+    cond = cond && xethercatTestSlaveMailboxFull(&obj.m_slave) &&
+           (got = xethercatTestSlaveMbxRecv(&obj.m_slave, recv, sizeof(recv))) >= 10u &&
+           (service = (uint16_t)((XEtherCAT_readU16(recv + 6u) >> 12) & 0x0Fu)) ==
+               (uint16_t)XEtherCATCoeService_SdoResponse &&
+           recv[11] == 0u && XEtherCAT_readU32(recv + 12u) == 0x00000008u;
+    XETHERCAT_CHECK(pass, fail, cond,
+                    "21e 定时器 run 推进 CoE：0x1000:0 expedited 应答（值 8）");
+
+    /* c. EMCY 受理信号 + 由 run 发进 SM1：先读走上一帧 CoE 应答腾出 SM1，
+     *    再 raise → 信号 → run 把 EMCY 打包写进 SM1。 */
+    (void)xethercatTestSlaveMbxRecv(&obj.m_slave, recv, sizeof(recv)); /* 腾 SM1 */
+    cond = XEtherCATSlaveObject_raiseEmergency(&obj, 0x5002u, 0x11u, NULL, 0u) &&
+           g_loopObjEmcySignals == 1;
+    xethercatTestPumpMs(20);
+    got = xethercatTestSlaveMbxRecv(&obj.m_slave, recv, sizeof(recv));
+    /* 无厂商数据的 EMCY：负载 = 固定 5 字节（服务 + 错误码 + 寄存器）。 */
+    cond = cond && got >= 5u &&
+           ((XEtherCAT_readU16(recv + 6u) >> 12) & 0x0Fu) ==
+               (uint16_t)XEtherCATCoeService_Emergency &&
+           XEtherCAT_readU16(recv + 8u) == 0x5002u && recv[10] == 0x11u &&
+           XEtherCATSlave_emcySent(&obj.m_slave) == 1u;
+    XETHERCAT_CHECK(pass, fail, cond,
+                    "21e raise → emergencyRaised 信号 → run 写 SM1（CoE 服务 0x01）");
+
+    XEtherCATSlaveObject_stopRun(&obj);
+    XETHERCAT_CHECK(pass, fail, !XEtherCATSlaveObject_running(&obj),
+                    "21e stopRun 停定时器");
+    XEtherCATSlaveObject_deinit(&obj);
+
+    /* d. 堆形态 create/delete + setIdentity 转发（OD 0x1018 同步）。 */
+    heap = XEtherCATSlaveObject_create(NULL, NULL, NULL);
+    XETHERCAT_CHECK(pass, fail, heap != NULL, "21e create 堆对象");
+    if (heap) {
+        XEtherCATSlaveObject_setIdentity(heap, 0x00000111u, 2u, 3u, 4u);
+        cond = XEtherCATSlaveOd_read(XEtherCATSlaveObject_slave(heap)->m_od, 0x1018u, 1u,
+                                     &value, &bits, &abortCode) &&
+               abortCode == 0u && value == 0x00000111u;
+        XETHERCAT_CHECK(pass, fail, cond,
+                        "21e setIdentity 转发写进 OD 0x1018:1");
+        XEtherCATSlaveObject_delete(heap);
+    }
+    heap = XEtherCATSlaveObject_create(NULL, NULL, NULL);
+    XETHERCAT_CHECK(pass, fail, heap != NULL, "21e 重建堆对象（前一个已释放）");
+    if (heap) XEtherCATSlaveObject_delete(heap);
+    return (*fail == 0);
+}
+
+/**
+ * @brief S13 闭环分派：21a 基础 / 21b EMCY / 21c 看门狗 / 21d DC / 21e XObject。
+ */
+static bool xethercatTestClosedLoop(int* pass, int* fail)
+{
+    (void)xethercatTestClosedLoopBasic(pass, fail);
+    (void)xethercatTestClosedLoopEmcy(pass, fail);
+    (void)xethercatTestClosedLoopWatchdog(pass, fail);
+    (void)xethercatTestClosedLoopDc(pass, fail);
+    (void)xethercatTestSlaveObjectWrap(pass, fail);
     return (*fail == 0);
 }
 
@@ -10741,6 +11516,9 @@ bool XEtherCATTest_runAll(void)
     (void)xethercatTestSlaveSiiImage(&pass, &fail);
     (void)xethercatTestSlaveEmcy(&pass, &fail);
     (void)xethercatTestSlaveWdRegs(&pass, &fail);
+
+    /* ---- 21. S13 闭环：主站 × 产品从站栈（扫描/过程数据/SDO/SII/EMCY/看门狗/DC） ---- */
+    (void)xethercatTestClosedLoop(&pass, &fail);
 
 #if XINDUSTRY_CHANNEL_ON
     g_zsDioIo = NULL;

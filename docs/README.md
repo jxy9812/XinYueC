@@ -28,12 +28,14 @@
 | [cross-compile.md](cross-compile.md) | [活文档][代码]（RK3568/RK3506/MCGS armel 三章合一；Tools 脚本与代码注释已改指 chapter-1~3） |
 | [esp8266_minimal_port.md](esp8266_minimal_port.md) | [活文档] |
 
-## 三、架构与设计（2）
+## 三、架构与设计（4）
 
 | 文档 | 引用 |
 |---|---|
 | [xgui/architecture/架构与设计合订本.md](xgui/architecture/架构与设计合订本.md) | [活文档][代码]（10 章：平台/渲染/文本/控件/剪贴板/XI2/渐变 + XCanOpen/XVfd/依赖映射） |
 | [HSF相机RTSP接入_设计方案_20261119.md](HSF相机RTSP接入_设计方案_20261119.md) | [AGENTS] |
+| [XIoData.md](XIoData.md) | [活文档][代码]（第 4 代全异步 IO：XIoLink/XIoDataGroup/声明表；AGENTS「XIoData 第 4 代」） |
+| [XEtherCAT.md](XEtherCAT.md) | [活文档][代码]（主站+从站栈+适配层契约；S0~S13 批次、闭环抓出的四个真缺陷根修；AGENTS「XEtherCAT 主站 + 从站栈」） |
 
 ## 四、性能根因（1）
 

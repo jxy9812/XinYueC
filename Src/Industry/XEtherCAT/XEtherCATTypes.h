@@ -461,6 +461,26 @@ typedef struct XEtherCATSiiResult {
 } XEtherCATSiiResult;
 
 /**
+ * @brief 主站收到的从站 Emergency（CoE EMCY，服务 0x01）。
+ * @details 邮箱是单帧通道：从站把 EMCY 写进 SM1 后，主站在邮箱事务（SDO/
+ *          SII/寄存器）的 SM1 读取里收到它。EMCY 不是当前请求的应答——
+ *          主站收下记录（本结构 + emcyReceived 信号）后回到轮询继续等
+ *          真正的应答，不把这次邮箱事务判失败。
+ */
+#define XETHERCAT_EMCY_DATA_MAX 8u /**< 单条 EMCY 厂商数据上限（两端同值）。 */
+
+typedef struct XEtherCATEmcyInfo {
+    uint32_t m_serial;            /**< 完成序号（1 起；0 = 尚无）。 */
+    uint16_t m_slaveIndex;        /**< 来源从站下标。 */
+    uint8_t  m_counter;           /**< 邮箱类型字节的 4 位计数器（类型字高半字节）。 */
+    uint8_t  m_len;               /**< 厂商数据字节数（≤ XETHERCAT_EMCY_DATA_MAX）。 */
+    uint16_t m_code;              /**< 错误码。 */
+    uint8_t  m_reg;               /**< 错误寄存器。 */
+    uint8_t  m_data[XETHERCAT_EMCY_DATA_MAX]; /**< 厂商数据（超长截断，不判失败）。 */
+    uint8_t  m_reserved[4];       /**< 对齐。 */
+} XEtherCATEmcyInfo;
+
+/**
  * @brief 主站运行统计。
  */
 typedef struct XEtherCATMasterStats {
@@ -474,6 +494,7 @@ typedef struct XEtherCATMasterStats {
     uint64_t m_dcWkcErrors;       /**< FRMW 的 WKC 与期望值不符的周期数（不影响过程数据）。 */
     uint64_t m_pollErrors;        /**< 周期帧里轮转 AL 状态读 WKC 不为 1 的次数。 */
     uint64_t m_recovers;          /**< 自动恢复尝试次数（每次尝试 +1，失败重试也计）。 */
+    uint64_t m_emcyReceived;      /**< 收到的从站 Emergency 条数。 */
 } XEtherCATMasterStats;
 
 /**

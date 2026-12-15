@@ -4367,8 +4367,17 @@ static void VXEtherCATMaster_timerEvent(XObject* obj, XTimerEvent* event)
             self->m_timerMode = XETHERCAT_TIMER_NONE;
             if (self->m_recoverActive && self->m_phase != XETHERCAT_PHASE_SYNC)
                 xethercatMasterRecoverStep(self);
-            else if (self->m_sdoActive)
-                xethercatMasterSdoStep(self);
+            else if (self->m_sdoActive) {
+                /* POLL 相的重试必须重发 SM1 状态轮询帧：m_cfgData[0] 是上一
+                 * 帧的快照，只靠它循环会永远读到旧值——异步应答的从站（真机
+                 * /两段式从站栈：exchange 置 pending、协议层稍后产应答）首次
+                 * poll 时还没写 SM1，之后所有重试都在读同一个 0（S13 闭环
+                 * 抓出）。sendPoll 的完成回调会带着新状态回到 POLL 分支。 */
+                if (self->m_sdoPhase == XETHERCAT_SDO_POLL)
+                    xethercatMasterSdoSendPoll(self);
+                else
+                    xethercatMasterSdoStep(self);
+            }
             else if (self->m_siiActive)
                 xethercatMasterSiiStep(self);
             else
@@ -5006,7 +5015,46 @@ bool XEtherCATMaster_lastSiiResult(const XEtherCATMaster* self, XEtherCATSiiResu
     return self->m_lastSii.m_serial != 0u;
 }
 
+bool XEtherCATMaster_lastEmcy(const XEtherCATMaster* master, XEtherCATEmcyInfo* out)
+{
+    if (!master || !out) return false;
+    *out = master->m_lastEmcy;
+    return master->m_lastEmcy.m_serial != 0u;
+}
+
 /* ==================== SDO 推进 ==================== */
+
+/**
+ * @brief 收下一条从站主动 Emergency（CoE EMCY，SM1 读回缓冲里）。
+ * @param self 主站。
+ * @param mbxLen 邮箱长度字段（SM1 窗口的长度头；合法性由调用方校验）。
+ * @details 布局照从站 XEtherCATSlave 的发送端：头 6 字节 + CoE 头 2 字节 +
+ *          错误码 2 + 寄存器 1 + 厂商数据（≤ XETHERCAT_EMCY_DATA_MAX，
+ *          超长截断不判失败）。同批多台的 EMCY 逐条送达。
+ */
+static void xethercatMasterEmcyReceive(XEtherCATMaster* self, uint16_t mbxLen)
+{
+    struct XEtherCATMasterSdoReq* req;
+    uint16_t dataLen;
+    uint16_t i;
+
+    if (!self) return;
+    memset(&self->m_lastEmcy, 0, sizeof(self->m_lastEmcy));
+    self->m_lastEmcy.m_serial = ++self->m_emcySerial;
+    req = xethercatMasterSdoAt(self, self->m_sdoQueueHead);
+    self->m_lastEmcy.m_slaveIndex = req ? req->m_slaveIndex : 0u;
+    self->m_lastEmcy.m_counter =
+        (uint8_t)((self->m_cfgData[5] >> XETHERCAT_MBX_TYPE_COUNTER_SHIFT) & 0x0Fu);
+    self->m_lastEmcy.m_code = XEtherCAT_readU16(self->m_cfgData + 8u);
+    self->m_lastEmcy.m_reg = self->m_cfgData[10];
+    dataLen = (uint16_t)(mbxLen >= 5u ? mbxLen - 5u : 0u);
+    if (dataLen > XETHERCAT_EMCY_DATA_MAX) dataLen = XETHERCAT_EMCY_DATA_MAX;
+    self->m_lastEmcy.m_len = (uint8_t)dataLen;
+    for (i = 0u; i < dataLen; ++i)
+        self->m_lastEmcy.m_data[i] = self->m_cfgData[11u + i];
+    ++self->m_stats.m_emcyReceived;
+    XEtherCATMaster_emcyReceived_signal(self);
+}
 
 static void xethercatMasterSdoStep(XEtherCATMaster* self)
 {
@@ -5076,6 +5124,17 @@ static void xethercatMasterSdoStep(XEtherCATMaster* self)
         }
         coeService = (uint8_t)((XEtherCAT_readU16(self->m_cfgData + 6u) >> 12) & 0x0Fu);
         command = self->m_cfgData[8];
+        if (coeService == (uint8_t)XEtherCATCoeService_Emergency) {
+            /* 从站主动 Emergency（不是本请求的应答）：收下上报，回到轮询
+             * 等真正的 SDO 应答——邮箱每次只放一帧，EMCY 被读走后 SM1
+             * 空出，从站的应答（或重发）随后到达。轮询预算重置：EMCY
+             * 排队不应吃掉本次 SDO 的等待次数。 */
+            xethercatMasterEmcyReceive(self, mbxLen);
+            self->m_sdoPhase = XETHERCAT_SDO_POLL;
+            self->m_pollRetries = 0u;
+            xethercatMasterScheduleDelay(self, XETHERCAT_SDO_POLL_MS);
+            return;
+        }
         if (coeService != (uint8_t)XEtherCATCoeService_SdoResponse) {
             xethercatMasterSdoFail(self, XEtherCATError_Mailbox);
             xethercatMasterSdoBeginNext(self);
@@ -5903,6 +5962,12 @@ void* XEtherCATMaster_sdoCompleted_signal(XEtherCATMaster* self)
 void* XEtherCATMaster_siiCompleted_signal(XEtherCATMaster* self)
 {
     XEmitSignal(self, XEtherCATMaster_siiCompleted_signal, NULL, NULL, NULL,
+                XEVENT_PRIORITY_NORMAL);
+}
+
+void* XEtherCATMaster_emcyReceived_signal(XEtherCATMaster* self)
+{
+    XEmitSignal(self, XEtherCATMaster_emcyReceived_signal, NULL, NULL, NULL,
                 XEVENT_PRIORITY_NORMAL);
 }
 
