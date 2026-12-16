@@ -129,12 +129,13 @@ static bool posixPacketOpen(XDeviceEthPosix* self)
         int flags = fcntl(fd, F_GETFL, 0);
         if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
-#ifdef PACKET_IGNORE_OUTGOING
-    {
-        int one = 1;
-        setsockopt(fd, SOL_PACKET, PACKET_IGNORE_OUTGOING, &one, sizeof(one));
-    }
-#endif
+    /* [PACKET_IGNORE_OUTGOING 移除 2026-12-16] 本机自滤由消费方的源 MAC
+     * 软件过滤负责（XEtherCATPortDevice 的 poll 里 memcmp(srcMac)——Npcap
+     * 同款口径），这里**不能再开** IGNORE_OUTGOING：内核把 TAP fd 注入的
+     * 帧标为 outgoing，同机线端对端（TAP + AF_PACKET 主站）的应答会被这
+     * 个选项连回程一起吃掉——2026-12-16 真内核 L2 复验实抓（旁听者
+     * ETH_P_ALL 能看到应答、绑协议号的套接字看不到）。
+     * 真网卡上多收自己的 TX 帧无害（源 MAC 过滤在消费方）。 */
     memset(&addr, 0, sizeof(addr));
     addr.sll_family = AF_PACKET;
     addr.sll_protocol = htons(self->m_etherType != 0u ? self->m_etherType

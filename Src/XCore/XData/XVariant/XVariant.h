@@ -24,6 +24,19 @@ typedef struct XVariant
 	size_t m_dataSize;        ///< 数据大小（字节数）
 	void* m_data;             ///< 数据指针（指向实际存储的数据）
 }XVariant;
+
+/**
+* @brief 「死对象」哨兵类型（deinit 后写入，白名单 0..User 之外的负值）。
+* @details [栈槽复用误 free 根修 2026-12-16] VXVariant_deinit 释放载荷后
+*          把 m_type 写成此哨兵：同一栈槽被下一帧复用时，残值（vtable 真 +
+*          m_data 被别的帧局部量盖成任意指针）不再满足 init 的已初始化
+*          三判据 ⇒ init 走整块 memset，绝不 free 残值。2026-12-16 Linux
+*          实锅：同槽连用两次 decInt，上一帧 check() 的 .text 字符串指针
+*          盖进 m_data、残留的 vtable/m_type 又过判据 ⇒ XFree_System(.text)
+*          ⇒ glibc「free(): invalid pointer」abort（ASan 栈布局碰巧无害
+*          所以没暴露）。
+*/
+#define XVariantType_Dead (-1)
 /**
 * @brief 初始化XVariant类的虚函数表
 * @return 指向XVariant类虚函数表的指针

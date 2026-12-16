@@ -697,7 +697,12 @@ void VXVariant_deinit(XVariant* var)
 	 * 其余语义保持：本函数只在正常对象上调用（XClass_deinit_base 已确认
 	 * 虚表非 NULL），先按类型操作表析构载荷，再释放托管块。 */
 	if (var == NULL|| XVariant_DataPtr(var)==NULL)
+	{
+		/* 畸形态也置死标记：本函数是对象死亡的唯一出口，两条路径都必须
+		 * 让「同槽复用」的下一轮 init 认出对象已死（不释放残值）。 */
+		if (var) var->m_type = XVariantType_Dead;
 		return;
+	}
 	ops = XVariantTypeOps_forType(var->m_type);
 	if (ops)
 	{
@@ -706,6 +711,12 @@ void VXVariant_deinit(XVariant* var)
 	}
 	XFree_System(XVariant_DataPtr(var));
 	XVariant_DataPtr(var) = NULL;
+	/* [栈槽复用误 free 根修 2026-12-16] 写死标记（XVariantType_Dead，
+	 * 白名单外）：原先只清载荷，vtable/m_type 残留 ⇒ 同栈槽被下一帧
+	 * 复用时，init 的三判据仍成立而 m_data 已被别的帧局部量盖成任意
+	 * 指针 ⇒ XFree_System(.text/栈地址) ⇒ glibc abort（Linux 实锅，
+	 * 见 XVariant.h 哨兵注释）。白名单外的 m_type 使守卫必然失效。 */
+	var->m_type = XVariantType_Dead;
 }
 
 bool XVariant_isValid(const XVariant* var)

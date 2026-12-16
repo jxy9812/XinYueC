@@ -23,6 +23,7 @@
  * 定时器走 XTimeWheelGroup；随机数走 XRandomGenerator_system()。
  */
 
+#include <errno.h>
 #include "XNetwork_config.h"
 #ifdef XNETWORK_USE_LWIP
 
@@ -869,7 +870,7 @@ void XDeviceNetwork_ensureInit(void) {
 
     g_state.inited = 1;
     g_state.ref = 1;
-    LWIP_DBG("[lwIP???] ??,????=%d\n", g_state.ref);
+    LWIP_DBG("[lwip] 平台已初始化，引用计数=%d\n", g_state.ref);
 }
 
 void XDeviceNetwork_cleanup(void) {
@@ -1095,9 +1096,9 @@ static bool ensure_network_ready(uint32_t timeoutMs) {
     }
 
     if (hasIp) {
-        LWIP_DBG("[????] DHCP???,?????IP\n");
+        LWIP_DBG("[网络] DHCP 完成，已获得 IP\n");
     } else {
-        LWIP_DBG("[????] ??DHCP??(%dms),???IP\n", (int)timeoutMs);
+        LWIP_DBG("[网络] DHCP 超时(%dms)，未获得 IP\n", (int)timeoutMs);
     }
 
     /* ??????? */
@@ -1169,7 +1170,7 @@ static bool lwip_resolve_name(const char* name, ip_addr_t* outIp, uint32_t timeo
         while (!ctx.done) {
             uint32_t elapsed = (uint32_t)(XDateTime_currentMSecsSinceEpoch() & 0xFFFFFFFF) - start;
             if (elapsed >= timeoutMs) {
-                LWIP_DBG("[DNS] ????(%dms): %s\n", (int)timeoutMs, name);
+                LWIP_DBG("[DNS] 查询超时(%dms): %s\n", (int)timeoutMs, name);
                 return false;
             }
 #if NO_SYS
@@ -1188,7 +1189,7 @@ static bool lwip_resolve_name(const char* name, ip_addr_t* outIp, uint32_t timeo
             LWIP_DBG("[DNS] ????: %s -> %s\n", name, ipaddr_ntoa(outIp));
             return true;
         }
-        LWIP_DBG("[DNS] ????(?????): %s\n", name);
+        LWIP_DBG("[DNS] 查询失败(未命中): %s\n", name);
         return false;
     }
 
@@ -1197,7 +1198,7 @@ static bool lwip_resolve_name(const char* name, ip_addr_t* outIp, uint32_t timeo
         *outIp = ip;
         return true;
     }
-    LWIP_DBG("[DNS] dns_gethostbyname??=%d: %s\n", (int)e, name);
+    LWIP_DBG("[DNS] dns_gethostbyname 返回=%d: %s\n", (int)e, name);
     return false;
 }
 
@@ -1233,8 +1234,8 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
             return false;
         }
     }
-    LWIP_DBG("[??] ??IP????\n");
-    LWIP_DBG("[??] ????=%s\n",
+    LWIP_DBG("[连接] 域名解析失败\n");
+    LWIP_DBG("[连接] 本机地址=%s\n",
              netif_default ? ip4addr_ntoa(ip_2_ip4(&netif_default->ip_addr)) : "NULL");
 
     err_t err;
@@ -1249,7 +1250,7 @@ bool XDeviceNetwork_socketConnect(XFd xfd, const XString* hostName,
         tcp_err(s->tpcb, tcpErrCb);
         tcp_poll(s->tpcb, tcpPollCb, 2);  /* ? 1 ??? */
         err = tcp_connect(s->tpcb, &ip, port, tcpConnectedCb);
-        LWIP_DBG("[??] tcp_connect??=%d\n", (int)err);
+        LWIP_DBG("[TCP] tcp_connect 返回=%d\n", (int)err);
         if (err != ERR_OK) { dispose_tcp_pcb(&s->tpcb); return false; }
     } else {
         /* UDP:?? PCB ????????? */
@@ -1593,6 +1594,60 @@ XDeviceNetworkSocketHandle XDeviceNetwork_serverGetAcceptedSocket(XFd xfd,
     if (clientPort && cs->tpcb) *clientPort = cs->tpcb->remote_port;
     LWIP_DBG("[TCP??] ?????Socket=%p\n", (void*)cs);
     return (XDeviceNetworkSocketHandle)cs->fd;
+}
+
+/* [2026-12-16 补齐] 诊断钩子族（XLinkQualityTest extern 直呼；socket 后端
+ * 同名实现，lwip 胶水此前缺 ⇒ 链接失败）。按 lwip 本域状态诚实映射：
+ * 读侧「在飞」=读环还有未搬完的数据（rxTotal>rxPos）；读/写原始结果用
+ * lastError（0=无错）与 writeFinished 累计； ArmTick 概念 lwip 无（0）。 */
+bool XDeviceNetwork_socketReadPendingDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    XDeviceNetworkContextLwip* s = priv ? L4P(priv) : NULL;
+    return s ? (s->rxTotal > s->rxPos) : false;
+}
+
+size_t XDeviceNetwork_socketReadFinishedDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    XDeviceNetworkContextLwip* s = priv ? L4P(priv) : NULL;
+    return s ? (size_t)(s->rxTotal - s->rxPos) : 0;
+}
+
+uint64_t XDeviceNetwork_socketReadArmTickDiag(XFd xfd)
+{
+    (void)xfd;
+    return 0u;   /* lwip 模式无读重挂 tick 概念 */
+}
+
+int64_t XDeviceNetwork_socketReadResultDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    XDeviceNetworkContextLwip* s = priv ? L4P(priv) : NULL;
+    if (!s || !s->hasError) return INT64_MIN;        /* 无错误记录：哨兵 */
+    return -(int64_t)s->lastErr;
+}
+
+int64_t XDeviceNetwork_socketWriteResultDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    XDeviceNetworkContextLwip* s = priv ? L4P(priv) : NULL;
+    if (!s || s->writeFinished == 0 || !s->hasWriteDone) return INT64_MIN;
+    return (int64_t)s->writeFinished;   /* lwip 写无错误结果概念：报完成字节数 */
+}
+
+size_t XDeviceNetwork_socketWriteFinishedDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    XDeviceNetworkContextLwip* s = priv ? L4P(priv) : NULL;
+    return s ? s->writeFinished : 0;
+}
+
+bool XDeviceNetwork_socketConnectedDiag(XFd xfd)
+{
+    XDeviceNetworkContext* priv = (XDeviceNetworkContext*)XDevice_handle(xfd);
+    XDeviceNetworkContextLwip* s = priv ? L4P(priv) : NULL;
+    return s ? (bool)s->base.m_connected : false;
 }
 
 XVector* XDeviceNetwork_lookupName(const XString* name) {

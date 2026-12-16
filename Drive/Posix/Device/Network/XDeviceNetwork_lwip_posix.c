@@ -39,11 +39,15 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <net/if.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
 #include "XDeviceNetwork.h"
 #include "XDeviceEth.h"
+#if defined(XAbstractNetIoRing_ON) && XAbstractNetIoRing_ON
+#include "XAbstractNetIoRing.h"
+#endif
 
 /* 仅供 lwIP 平台网卡实现使用；不暴露到 XDeviceNetwork 公共头。 */
 struct netif* XDeviceNetworkLwip_platform_init(void);
@@ -136,6 +140,14 @@ typedef struct tap_ctx_t {
     bool          dhcpEnabled;   /* 是否已启用 DHCP */
     uint32_t      dhcpStartTime; /* DHCP 启动时间 */
     int           index;         /* 上下文索引 */
+    int           m_isPacket;    /* 1 = AF_PACKET 绑真实网口（deinit **不得**
+                                     tap_delete——会删掉用户的真实网卡！）
+                                     [PACKET 形态 2026-12-16] */
+    /* [被动等待通道 2026-12-15 posix 补齐] 与 win32 Npcap 同款：惰性注册
+     * 就绪事件到事件环，收包由 notify 驱动；pollPcap 保留兜底抽干。 */
+    intptr_t      waitToken;     /* XDeviceEth_waitable 返回的令牌（posix=裸 fd） */
+    int           waitRegistered;/* 1 = 已注册（幂等：重复注册不再登记） */
+    int           waitFailed;    /* 1 = 确定失败（永久回落轮询，不再重试） */
 } tap_ctx_t;
 
 /* ================================================================
@@ -387,6 +399,42 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
      * 预建口（lwip0），静态模式显式命名 tap0..tapN（已附着的口 open 失败，
      * 直接换下一个名字）。 */
     int tapCount = 0;
+    /* [缺省形态 2026-12-16 用户定案：Linux 上 lwip 缺省走 PACKET 真网卡，
+     * win32 Npcap 同款架构] 形态选择四级：
+     *   ① 环境变量 XNETWORK_LWIP_DEV=<网口名> → 绑指定网口（PACKET）；
+     *   ② 未设置 → getifaddrs 枚举：取首个 UP/RUNNING、有 IPv4、非 lo
+     *      的口（桌面/板端即 ens33/eth0）；
+     *   ③ XNETWORK_LWIP_TAP=1 → 强制 TAP（沙箱/无网卡环境显式要求）；
+     *   ④ 枚举不到可用口 → 回落 TAP（容器/沙箱兜底，行为与旧版一致）。 */
+    const char* packetDev = getenv("XNETWORK_LWIP_DEV");
+    const char* tapEnv = getenv("XNETWORK_LWIP_TAP");
+    int forceTap = (tapEnv != NULL && tapEnv[0] == '1');
+    char autoDev[IFNAMSIZ];
+    autoDev[0] = '\0';
+    if (!packetDev && !forceTap) {
+        /* 枚举：首个 UP/RUNNING、有 IPv4、非 lo 的网口（getifaddrs 顺序即
+         * 内核序，桌面/板端首口即默认口）。 */
+        struct ifaddrs* ifa = NULL;
+        if (getifaddrs(&ifa) == 0) {
+            struct ifaddrs* it;
+            for (it = ifa; it != NULL; it = it->ifa_next) {
+                if (!it->ifa_name || !it->ifa_addr) continue;
+                if (it->ifa_addr->sa_family != AF_INET) continue;
+                if (strncmp(it->ifa_name, "lo", 2) == 0) continue;
+                if ((it->ifa_flags & IFF_UP) == 0u ||
+                    (it->ifa_flags & IFF_RUNNING) == 0u) continue;
+                snprintf(autoDev, sizeof(autoDev), "%s", it->ifa_name);
+                break;
+            }
+            freeifaddrs(ifa);
+        }
+    }
+    const char* packetDev2 = packetDev;
+    if (packetDev2 == NULL && autoDev[0] != '\0') packetDev2 = autoDev;
+    int packetMode = (!forceTap && packetDev2 != NULL && packetDev2[0] != '\0');
+    if (packetMode)
+        LWIP_DBG("[NIC] lwip 缺省 PACKET 形态：绑定网口 %s%s\n",
+                 packetDev2, packetDev ? "（XNETWORK_LWIP_DEV 指定）" : "（枚举首口）");
 #if defined(LWIP_USE_DHCP)
     /* DHCP 模式：只使用一个 TAP 设备（由主机预先创建） */
     #define TAP_MAX_CREATE 1
@@ -412,11 +460,24 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
         snprintf(ifName, sizeof(ifName), "tap%d", tapCount);
 #endif
 
+        int isPacket = packetMode && tapCount == 0;
+        if (isPacket)
+            snprintf(ifName, sizeof(ifName), "%s", packetDev2);
+
         devTarget = XString_create_utf8(ifName);
         XDeviceEthOpenOptions_init(&ethOptions);
         if (devTarget) ethOptions.m_base.m_target = devTarget;
-        ethOptions.m_kind = XDEVICE_ETH_KIND_TAP;
+        ethOptions.m_kind = isPacket ? XDEVICE_ETH_KIND_PACKET
+                                     : XDEVICE_ETH_KIND_TAP;
         ethOptions.m_etherType = 0u;   /* 不限协议（TAP fd 收主机写入的全部帧） */
+        if (isPacket) {
+            ethOptions.m_flags = XDEVICE_ETH_OPENFLAG_PROMISCUOUS;
+            /* 随机本地管理 MAC（gen_lwip_mac，win32 同款）：真网卡 MAC 已
+             * 归主机栈，DHCP 服务器按 MAC 记忆会把主机那个 IP 再发给 lwip
+             * ⇒ 同线双栈 IP 冲突；随机 MAC 让 lwip 独立成第二身份，混杂
+             * 模式保证广播/多播（ARP/DHCP）照收。 */
+            gen_lwip_mac(ethOptions.m_sourceMac);
+        }
         ethFd = XDeviceEth_open(&ethOptions, &openErr);
         XClassDelete(devTarget);
         if (ethFd == XFD_INVALID) {
@@ -428,11 +489,15 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
         ctx->fd = ethFd;
         strncpy(ctx->if_name, ifName, sizeof(ctx->if_name) - 1);
         ctx->if_name[sizeof(ctx->if_name) - 1] = '\0';
-        snprintf(ctx->winDesc, sizeof(ctx->winDesc), "TAP-%s", ifName);
+        snprintf(ctx->winDesc, sizeof(ctx->winDesc),
+                 isPacket ? "NIC-%s" : "TAP-%s", ifName);
         ctx->index = tapCount;
+        ctx->m_isPacket = isPacket;
 
-        /* 设置主机侧 TAP 接口 IP 地址 */
-        tap_set_iface_addr(ifName, "192.168.200.1", "255.255.255.0");
+        /* 设置主机侧 TAP 接口 IP 地址（PACKET 形态跳过：真实网口的 IP 归
+         * 主机栈，lwip 侧地址走 DHCP/静态配置，与 win32 真网卡同款） */
+        if (!isPacket)
+            tap_set_iface_addr(ifName, "192.168.200.1", "255.255.255.0");
 
         struct netif* n = (struct netif*)XMalloc_System(sizeof(struct netif));
         if (n) {
@@ -450,6 +515,14 @@ struct netif* XDeviceNetworkLwip_platform_init(void)
                 netif_set_status_callback(result, tap_status_callback);
                 g_tapCtxCount++;
                 tapCount++;
+                if (packetMode) {
+                    /* [PACKET 形态 2026-12-16] 只用指定真实网口一个口：
+                     * netif 建好即收口（静态模式的多 TAP 会带出主机路由
+                     * 污染；open 失败时下面的失败分支本就 break——不静默
+                     * 回落成 TAP，用户点名的是真实网口）。 */
+                    LWIP_DBG("[NIC] 使用真实网口 %s（PACKET 形态）\n", ifName);
+                    break;
+                }
                 LWIP_DBG("[TAP] 创建虚拟网卡: %c%c%d (if_name=%s)\n",
                          result->name[0], result->name[1], result->num, ifName);
 
@@ -559,7 +632,22 @@ void XDeviceNetworkLwip_platform_deinit(void)
     for (int i = 0; i < g_tapCtxCount; i++) {
         tap_ctx_t* ctx = &g_tapCtxs[i];
         if (ctx->fd != XFD_INVALID) {
-            tap_delete(ctx->if_name);
+#if defined(XAbstractNetIoRing_ON) && XAbstractNetIoRing_ON
+            /* 先注销再关 fd（被动通道纪律：close 后 notify 回调会摸已释放
+             * 的令牌）。注册从未成功就无需撤。 */
+            if (ctx->waitRegistered) {
+                XAbstractNetIoRing* ring = XAbstractNetIoRing_global();
+                if (ring)
+                    (void)XAbstractNetIoRing_unregisterPassiveWaitable_base(
+                        ring, ctx->waitToken);
+            }
+            ctx->waitRegistered = 0;
+            ctx->waitToken = 0;
+#endif
+            /* PACKET 形态绑的是**真实网口**，绝不可 tap_delete（那会删掉
+             * 用户的网卡——本形态的安全红线） */
+            if (!ctx->m_isPacket)
+                tap_delete(ctx->if_name);
             XDeviceEth_close(ctx->fd);
             ctx->fd = XFD_INVALID;
         }
@@ -581,13 +669,57 @@ void XDeviceNetworkLwip_platform_deinit(void)
  * 数据包轮询
  * ================================================================ */
 
+#if defined(XAbstractNetIoRing_ON) && XAbstractNetIoRing_ON
+/* 就绪回调（事件环完成分派点 = 主线程）：按令牌找到属主 TAP 并抽干。
+ * posix 令牌 = 裸 fd（水平触发），不抽干 = 忙唤醒——纪律与 win32 Npcap
+ * 同款。lwIP NO_SYS=1 的单线程契约因此保住：喂栈动作永远发生在主线程。 */
+static void lwipTapReadyNotify(intptr_t token)
+{
+    int i;
+    for (i = 0; i < g_tapCtxCount; i++) {
+        tap_ctx_t* ctx = &g_tapCtxs[i];
+        if (ctx->waitRegistered && ctx->waitToken == token) {
+            (void)XDeviceEth_dispatchBatch(ctx->fd, tapif_input_callback, ctx, 0);
+            return;
+        }
+    }
+}
+
+/* 惰性注册：环全局单例在事件循环建立时才 setGlobal，可能晚于 TAP 打开
+ * ⇒ 每拍在 pollPcap 里试到成功/确定失败为止。两类确定失败（永久回落
+ * 轮询）：拿不到令牌 / ring 后端不支持被动通道。 */
+static void lwipTapTryRegister(tap_ctx_t* ctx)
+{
+    XAbstractNetIoRing* ring;
+    intptr_t token;
+    if (ctx->waitRegistered || ctx->waitFailed) return;
+    ring = XAbstractNetIoRing_global();
+    if (!ring) return;
+    token = XDeviceEth_waitable(ctx->fd);
+    if (token < 0) { ctx->waitFailed = 1; return; }
+    if (!XAbstractNetIoRing_registerPassiveWaitable_base(ring, token, lwipTapReadyNotify)) {
+        ctx->waitFailed = 1;
+        return;
+    }
+    ctx->waitToken = token;
+    ctx->waitRegistered = 1;
+    LWIP_DBG("[TAP] 就绪事件已挂入事件环（fd=%d），收包走就绪驱动\n", (int)ctx->fd);
+}
+#endif
+
 void XDeviceNetworkLwip_pollPcap(void)
 {
     /* TAP 模式：经 XDeviceEth 批量抽干（非阻塞 recv 语义到 EAGAIN），
-     * 逐帧喂 lwIP netif；与 win32 的 Npcap pcap_dispatch 同口径。 */
+     * 逐帧喂 lwIP netif；与 win32 的 Npcap pcap_dispatch 同口径。
+     * [被动等待通道 posix 补齐] 注册成功后收包由事件环就绪回调驱动
+     * （延迟 ~0），本函数保留兜底抽干（空读立返，零额外开销）+ 惰性
+     * 注册重试。 */
     for (int i = 0; i < g_tapCtxCount; i++) {
         tap_ctx_t* ctx = &g_tapCtxs[i];
         if (ctx->fd == XFD_INVALID || !ctx->netif) continue;
+#if defined(XAbstractNetIoRing_ON) && XAbstractNetIoRing_ON
+        lwipTapTryRegister(ctx);
+#endif
         (void)XDeviceEth_dispatchBatch(ctx->fd, tapif_input_callback, ctx, 0);
     }
 }

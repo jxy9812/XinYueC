@@ -258,6 +258,11 @@ list(REMOVE_ITEM TEST_FILE
 # 不得卷入主程序（与 main.c 重复定义 main）。
 list(REMOVE_ITEM TEST_FILE
     "${CMAKE_CURRENT_LIST_DIR}/XDeviceTest/xdevice_win_waitable_probe.c")
+# xdevice_eth_wire_probe 同理：自带 main 的 AF_PACKET/TAP 线缆复验探针
+# （XDeviceEthWireProbe 目标，2026-12-16），不得卷入主程序（与 main.c
+# 重复定义 main）。
+list(REMOVE_ITEM TEST_FILE
+    "${CMAKE_CURRENT_LIST_DIR}/XDeviceTest/xdevice_eth_wire_probe.c")
 # xprotocol_campaign_test 的旧剔除项随 2026-10-29 去 main 收编一并移除
 # （见上方五个闭环测试收编说明）。
 
@@ -443,6 +448,23 @@ if(WIN32)
     target_link_libraries(XDeviceWinWaitableProbe ${EXPORT_NAME}S ws2_32)
 else()
     message(STATUS "XDeviceWinWaitableProbe：Windows 专属（RegisterWait/IOCP 桥），非 Windows 构建跳过")
+endif()
+
+# ==================== Linux AF_PACKET/TAP EtherCAT 线缆复验探针（独立可执行） ====================
+# [2026-12-16 XDeviceEth §9 待办收口] 回归闭环跑进程内虚拟网段；本探针把主站
+# （XEtherCATPortDevice=AF_PACKET 绑 tap0）与产品从站栈（线端对端进程持
+# /dev/net/tun fd 应答）搬到真内核 L2 路径——等价「没接从站的真机冒烟」。
+# 用法见探针头注释（unshare -Urn 配方；需内核 tun 模块与 root/CAP_NET_ADMIN，
+# 本机无 root 时容器/沙箱里用 unshare -Urn）。Linux 专属：/dev/net/tun +
+# AF_PACKET 无 POSIX 对应，与 XDeviceWinWaitableProbe 的 WIN32 门互为镜像。
+if(UNIX AND NOT APPLE)
+    add_executable(XDeviceEthWireProbe
+        "${CMAKE_CURRENT_LIST_DIR}/XDeviceTest/xdevice_eth_wire_probe.c"
+    )
+    target_link_libraries(XDeviceEthWireProbe XinYueIndustry ${EXPORT_NAME}S
+        ${XINYUE_UNIX_THREAD_LIBS} ${XINYUE_UNIX_EXTRA_LIBS} ${EXPORT_NAME}S)
+else()
+    message(STATUS "XDeviceEthWireProbe：Linux 专属（TUN/AF_PACKET），非 Linux 构建跳过")
 endif()
 
 # ==================== 安卓真机 Modbus TCP 主站轮询探针（独立可执行） ====================

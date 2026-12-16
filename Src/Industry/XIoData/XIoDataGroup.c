@@ -449,6 +449,18 @@ static uint32_t groupWriteVariant(XIoDataGroup* self, uint16_t role,
     uint32_t byteCount;
     uint32_t reqId;
     uint8_t format;
+    /* [作用域悬挂根修 2026-12-16] wd.m_data 会指向下面这些缓冲，而
+     * XIoLink_write_base 在函数末尾才被调——原先声明在分支块内，
+     * 写的时候块已关闭（ASan stack-use-after-scope；Linux glibc 表现为
+     * 读栈垃圾 → free(): invalid pointer）。全部提升到函数作用域。 */
+    uint8_t bitByte = 0u;
+    uint8_t host[8];
+    uint8_t encoded[8];
+    uint8_t mask[8];
+
+    memset(host, 0, sizeof(host));
+    memset(encoded, 0, sizeof(encoded));
+    memset(mask, 0, sizeof(mask));
 
     if (!self || !value) return 0;
     pt = groupPoint(self, role);
@@ -467,14 +479,12 @@ static uint32_t groupWriteVariant(XIoDataGroup* self, uint16_t role,
     if (format == (uint8_t)XIoFormat_Bit ||
         (format == (uint8_t)XIoFormat_Bits && desc->m_bitLength == 1u)) {
         /* 单位写：一个位，值 = 工程值的「非 0 即真」（Bit 不允许带标度）。 */
-        uint8_t bitByte = XVariant_toBool(value) ? 1u : 0u;
+        bitByte = XVariant_toBool(value) ? 1u : 0u;
         wd.m_bitOffset = offset * 8u + (uint32_t)desc->m_bitOffset;
         wd.m_bitLength = 1u;
         wd.m_data = &bitByte;
         wd.m_len = 1u;
     } else {
-        uint8_t host[8];
-        uint8_t encoded[8];
         uint32_t encodedLen = 0;
         XIoBlock* block = (wd.m_blockId < (uint16_t)XIO_BLOCK_CAP)
                               ? self->m_blocks[wd.m_blockId] : NULL;
@@ -490,7 +500,6 @@ static uint32_t groupWriteVariant(XIoDataGroup* self, uint16_t role,
             const uint8_t* raw = NULL;
             uint32_t rawLen = 0;
             uint32_t i;
-            uint8_t mask[8];
             uint32_t maskLen = 0;
             XVariant allOnes;
             uint32_t maskValue;

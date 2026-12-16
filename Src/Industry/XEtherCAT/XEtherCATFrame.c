@@ -32,8 +32,13 @@ bool XEtherCATFrameBuilder_init(XEtherCATFrameBuilder* builder, uint8_t* buf, ui
         memcpy(buf, broadcast, 6u);
     if (srcMac)
         memcpy(buf + 6u, srcMac, 6u);
-    /* EtherType */
-    XEtherCAT_writeU16(buf + 12u, (uint16_t)XETHERCAT_ETHERTYPE);
+    /* EtherType（大端！）：以太网头的协议号在**线上是大端**（0x88A4 →
+     * 字节 88 A4），EtherCAT 数据报内部字段才是小端。原先按小端写出 ⇒
+     * 线上字节 a4 88 = 0xA488——进程内（虚拟网段/软件 ESC 同款小端读）
+     * 自洽、回归全绿，一到真内核/NIC（AF_PACKET 按 0x88A4 收帧）协议号
+     * 就对不上。XDeviceEth AF_PACKET 真内核 L2 复验 2026-12-16 实抓。 */
+    buf[12] = (uint8_t)(((uint32_t)XETHERCAT_ETHERTYPE >> 8) & 0xFFu);
+    buf[13] = (uint8_t)((uint32_t)XETHERCAT_ETHERTYPE & 0xFFu);
     /* 空 EtherCAT 帧头：长度 0，类型 1（bit12-15） */
     XEtherCAT_writeU16(buf + XETHERCAT_ETH_HEADER_LEN,
                    (uint16_t)(XETHERCAT_FRAME_TYPE_ETHERCAT & 0xF000u));
@@ -132,7 +137,8 @@ bool XEtherCATFrameParser_init(XEtherCATFrameParser* parser, const uint8_t* fram
     memset(parser, 0, sizeof(*parser));
     if (!frame || len < XETHERCAT_ETH_HEADER_LEN + XETHERCAT_FRAME_HEADER_LEN)
         return false;
-    if (XEtherCAT_readU16(frame + 12u) != (uint16_t)XETHERCAT_ETHERTYPE)
+    if (((uint16_t)((uint16_t)frame[12] << 8) | (uint16_t)frame[13]) !=
+        (uint16_t)XETHERCAT_ETHERTYPE) /* EtherType 大端（见 builder 注释） */
         return false;
     header = XEtherCAT_readU16(frame + XETHERCAT_ETH_HEADER_LEN);
     if ((header & 0xF000u) != (XETHERCAT_FRAME_TYPE_ETHERCAT & 0xF000u))
@@ -215,7 +221,8 @@ uint16_t XEtherCATFrame_payloadLength(const uint8_t* frame, uint32_t len)
 {
     if (!frame || len < XETHERCAT_ETH_HEADER_LEN + XETHERCAT_FRAME_HEADER_LEN)
         return 0u;
-    if (XEtherCAT_readU16(frame + 12u) != (uint16_t)XETHERCAT_ETHERTYPE)
+    if (((uint16_t)((uint16_t)frame[12] << 8) | (uint16_t)frame[13]) !=
+        (uint16_t)XETHERCAT_ETHERTYPE) /* EtherType 大端（见 builder 注释） */
         return 0u;
     return (uint16_t)(XEtherCAT_readU16(frame + XETHERCAT_ETH_HEADER_LEN) &
                       XETHERCAT_DATAGRAM_LEN_MASK);

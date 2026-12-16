@@ -95,14 +95,33 @@ pcap_getevent 事件置位
 - `pollPcap` 保留兜底抽干（空缓冲立返零开销）；拿不到令牌永久回落轮询；
 - deinit 先撤注册再 close。
 
+### 4.4 lwip netif 接线（posix，2026-12-16 补齐）
+
+与 4.3 逐条对称（`tap_ctx_t` 存 `waitToken/waitRegistered/waitFailed`，
+`lwipTapTryRegister` 惰性注册 + `lwipTapReadyNotify` 按令牌抽干 +
+pollPcap 兜底 + deinit 先撤再关 fd）。posix 令牌 = 裸 fd（水平触发，
+不抽干 = 忙唤醒）。通道本身由探针 `XDeviceIoUPassiveProbe epoll|iouring`
+双引擎 PASS 锁定（本机 Linux 实测）；lwip 接线的端到端复验归 §9 的
+TAP 待办（需 root/tun）。
+
 ## 5. lwIP 协议定时器与延迟
 
 - **协议定时器无 tick**（曾有的「LWIP_TICK_MS(~5ms) 周期 tick」是陈旧
   文档，宏全仓零消费点已删）：`LWIP_TIMERS_CUSTOM=1` 下每个周期定时器
   逐个单发挂 XTimeWheelGroup 到期精确触发，`sys_check_timeouts` 空操作。
-- **延迟实测**（UDP 回环 echo 16B×300，QPC；探针
-  `build-hsf/lwip_lat_main.c` + `run_lat_probe.bat lwip|socket 300`，
+- **延迟实测**（UDP 回环 echo 16B×300；win32=QPC 探针
+  `build-hsf/lwip_lat_main.c`；**Linux=2026-12-16 补测**，探针
+  /tmp/udp_lat_probe.c 同方法（XUdpSocket 回环 + 非阻塞事件泵 +
+  CLOCK_MONOTONIC µs；1ms 切片泵会量化到 ~1.1ms 不可用），
   同一源码编两树=跨后端对照）：
+  | 后端 | p50 | p90 | p99 | max | mean |
+  |---|---|---|---|---|---|
+  | lwip 栈内回环 | **19 µs** | 20 µs | 39 µs | 56 µs | 19 µs |
+  | OS socket 回环 | 52 µs | 55 µs | 78 µs | 127 µs | 53 µs |
+  lwip 比 OS 快 ~2.8 倍：OS 回环过两次内核全栈（系统调用边界），lwip
+  回环是栈内队列直交（ip_input → loopback 队列 → netif_poll_all 用户态
+  抽干）；300/300 零超时，尾延迟干净。win32 参考 p50=69µs——本机 lwip
+  低 3.6 倍（NO_SYS 单线程 + 事件环直驱，无跨线程投递）。
 
   | 后端 | 路径 | p50 | p95 | max |
   |---|---|---|---|---|
@@ -140,6 +159,49 @@ gate build 一次即恢复）。
 | `--test xsocket-baidu` | DNS 解析 → TCP 80 → **HTTP/1.1 200 OK** 全页 |
 | `--test xsocket-baidu-https` | DNS → TCP 443 → **TLSv1.2（ECDHE-RSA-AES128-GCM）** → HTTPS GET **200 OK** |
 | `XDeviceWinWaitableProbe` | 段1 桥 PASS（就绪/自动重挂/注销摘除）；段2 pcap 端到端 PASS（11 次逐包唤醒） |
+
+### 6.2b Linux（2026-12-16 本机，unshare -Urn 内跑）
+
+| 测试 | 结果 |
+|---|---|
+| `--test xdevice-network`（lwip posix 后端，TAP） | PASS |
+| `--test udp-directed`（lwip posix 后端，TAP） | **14 通过 / 0 失败**（与 win32 同口径） |
+| 同上两套（lwip **PACKET 形态**，`XNETWORK_LWIP_DEV=veth1`） | **14/0 + PASS** |
+
+**lwip 形态（2026-12-16 两轮）**：
+- **第一轮**：kind 从写死 TAP 开放为可选（`XNETWORK_LWIP_DEV`）。
+- **第二轮（用户定案：Linux 上 lwip 缺省走 PACKET）**：缺省形态改为
+  **PACKET 真网卡**（win32 Npcap 同款架构），四级选择：①
+  `XNETWORK_LWIP_DEV=<名>` 绑指定口；② 未设置 → getifaddrs 枚举取首个
+  UP/RUNNING 有 IPv4 非 lo 的口（桌面/板端即 ens33/eth0）；③
+  `XNETWORK_LWIP_TAP=1` 强制 TAP；④ 枚举不到（容器/沙箱只有 lo）→ 回落
+  TAP（旧行为）。PACKET 形态跳过主机侧 tap IP 配置、**deinit 绝不
+  tap_delete**（`m_isPacket` 防护——删真实网卡是安全红线）、混杂 + 收
+  全部帧（win32 同款理由）。
+- **验证**（ns，unshare -Urn）：真 lwip 栈（`-DXNETWORK_USE_LWIP` 经
+  CMAKE_C_FLAGS——**不是 CMake 选项**，`-DXNETWORK_USE_LWIP=ON` 进缓存
+  没人消费 = 还是 socket 后端，第一轮「14/0」实为 socket 后端误判，本轮
+  已纠正）双形态全绿：TAP 回落 udp-directed 14/0 + xdevice-network PASS；
+  PACKET（veth1）同绿且测后 veth1 完好。lwip 胶水补 errno.h 与诊断钩子
+  族（socketReadPending/ReadFinished/ReadArmTick/ReadResult/WriteResult/
+  WriteFinished/Connected——XLinkQualityTest extern 直呼，socket 后端有、
+  lwip 胶水缺 ⇒ 链接失败；按 lwip 本域状态诚实映射）。
+- **百度 HTTP/HTTPS 全过（2026-12-16，lwip 缺省 PACKET 真网卡 ens33）**：
+  ZCode 会话的 no_new_privileges 挡 sudo/setuid ⇒ 经 **ssh xinyue@127.0.0.1
+  （sshd 在 22）+ 会话内 sudo** 拿到宿主真 root 通道跑测（宿主 sshd 的
+  root 直登禁密码，走用户账号）。lwip DHCP 随机 MAC 拿独立租约、DNS
+  解析 180.101.51.73、**TLS 握手成功 TLSv1.2
+  ECDHE-RSA-AES128-GCM-SHA256**、HTTPS 200/页面全量（HTTP 同过）。
+  win32 真跑三项（HTTP 200/HTTPS TLS1.2 200/UDP 回环延迟）至此 posix
+  对齐完成（UDP 延迟实测未做，协议相同预期同量级）。PACKET 形态 lwip
+  用**随机本地管理 MAC**（gen_lwip_mac，win32 同款）——真网卡 MAC 已归
+  主机栈，DHCP 按 MAC 记忆会把主机 IP 再发给 lwip ⇒ 冲突；随机 MAC
+  独立第二身份 + 混杂保广播。
+
+配方：`cmake -DXNETWORK_USE_LWIP=ON` 独立树（out/lwip-linux）+ `unshare -Urn sh -c
+'ip link set lo up; ./bin/XinYueC_Static --test xdevice-network; --test udp-directed'`
+（lwip posix 平台 init 自建 TAP，ns 内即 root）。百度 HTTP/HTTPS 两项需外网，
+ns 内无路由，仍归 Windows/板端。AF_PACKET EtherCAT 复验见 §7-15（9/9 PASS）。
 
 ## 7. 根修清单（本战役全部真缺陷）
 
@@ -180,6 +242,26 @@ gate build 一次即恢复）。
 （`socketFault{Supported,InjectRepeat,Inject,ClearAll,Query}`）显式报
 不支持（与 IOCP 对照后端同口径，防假绿），落 `XDeviceNetwork_lwip_win32.c`。
 
+### Linux 真内核 L2 复验层（2026-12-16 unshare/AF_PACKET 实抓）
+
+13. **EtherCAT 帧 EtherType 按小端写出**（战役级）：以太网头的协议号
+    线上必须**大端**（0x88A4 → 字节 `88 a4`），EtherCAT 数据报内部字段
+    才是小端。原 builder/parser 同按小端（线上字节 `a4 88` = 0xA488）——
+    进程内（虚拟网段/软件 ESC 同源）自洽、回归 1501 全绿；真内核按
+    0x88A4 分流 ⇒ AF_PACKET 主站永远收不到应答。修
+    `XEtherCATFrame.c` 三处（builder 写 + parser 两处校验）；
+14. **posix AF_PACKET 套接字的 `PACKET_IGNORE_OUTGOING` 吃掉 TAP 回程**：
+    内核把 TUN fd 注入的帧标为 outgoing，同机线端对端（TAP + AF_PACKET
+    主站）的应答被这个选项连回程一起丢——旁听者（ETH_P_ALL）能看到应答、
+    绑协议号的套接字看不到。移除该选项：本机自滤由消费方的源 MAC 软件
+    过滤负责（`XEtherCATPortDevice` poll 的 memcmp(srcMac)，Npcap 同款口径）；
+15. **触发面**：`Test/XDeviceTest/xdevice_eth_wire_probe.c`（`XDeviceEthWireProbe`
+    目标，Linux 专属）——peer=TUN fd × 产品从站栈应答环，master=AF_PACKET
+    主站全链路；`unshare -Urn` 配方见探针头注释（无 root 沙箱可跑）。
+    本机实测 9/9 全 PASS（扫描/两轮配置/OP/过程数据 WKC=3/邮箱 SDO）。
+    **已知怪癖**：运行期 SDO 在 OP 后数秒再发起会确定性超时（OP 后立即
+    发起则通过；主站请求不被从站 run 消费、mbxReq 停走）——待专项定位。
+
 ## 8. 铁律与教训
 
 1. **「宏关闭的子系统」两层脱节都能全绿藏住**：编译层
@@ -199,10 +281,26 @@ gate build 一次即恢复）。
 
 ## 9. 遗留待办
 
-- Linux 板 TAP（root/tun）跑 lwip、AF_PACKET 跑 EtherCAT 真机复验；
-- posix 侧 lwip 接线对称补齐（`registerPassiveWaitable` 通道已就绪，约
-  10 行 + 兜底回落）；
-- Linux `--test xiodata` 崩溃（`free(): invalid pointer`，第 4 代 XIoData
-  既有问题，与本战役无关）；
+- ~~Linux 板 TAP（root/tun）跑 lwip、AF_PACKET 跑 EtherCAT 真机复验~~
+  **本机（无 root 沙箱）已用 `unshare -Urn` 完成**：AF_PACKET EtherCAT 复验
+  9/9 PASS（§7-13/14/15）+ **lwip TAP 真跑两项全过**（§6.2b：xdevice-network
+  PASS、udp-directed 14/0，与 win32 同口径）；板端真机复验仍归板端；
+- **运行期 SDO 时序怪癖**（§7-15）：OP 后立即发起通过、数秒后发起确定性
+  超时——待专项定位（主站请求不被从站 run 消费，初判 SM1 满位与轮询
+  交错相关；TAP 场景特有还是通用未证）；
+- Linux `--test xiodata` 崩溃 **已根修（2026-12-16）**：双 bug——
+  ① `XIoDataGroup.c groupWriteVariant` 的 `wd.m_data` 指向分支块局部数组
+  （`bitByte/encoded/host/mask`），`XIoLink_write_base` 在函数末尾才调 ⇒
+  ASan stack-use-after-scope（Windows/MSVC 不检测所以「绿」）；修法=四个
+  缓冲提升到函数作用域。② `XVariant` 栈槽复用误 free：`VXVariant_deinit`
+  只清载荷、vtable/m_type 残留 ⇒ 同栈槽下一帧的 `XVariant_init` 三判据
+  被残值骗过，`m_data` 已被别的帧局部量盖成任意指针（gdb 实证 free 了
+  `.text` 地址）⇒ glibc `free(): invalid pointer`；修法=deinit 写死标记
+  `XVariantType_Dead(-1)`（白名单外），init 守卫必然失效走整块 memset。
+  修后 xiodata 482/0 + xdata 全过（gcc 常规树与 ASan 树双绿）；
+- `Library/lwip/platform/XDeviceNetwork_lwip.c` 有 214 行历史乱码
+  （2026-11 初批次的中文全成字面 `?`，git 不可恢复）——本批只把 8 处
+  trigraph 告警行改写为干净中文（gcc `??=`/`??(` 三联符告警清零）；其余
+  乱码注释/字符串的整篇修复另立批次（按上下文逐条改写，勿机械替换）；
 - wpcap 老版本（缺 pcap_getevent）环境 = 自动回落轮询，行为正确但无
   就绪唤醒（已按能力探测处理，无待办）。

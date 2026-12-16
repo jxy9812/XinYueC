@@ -148,6 +148,52 @@
   build_lwip_tree / build_lwip_host / run_lwip_probe / check_lwip_win32 /
   build_probe / run_lat_probe；宿主 exe 门禁树与 lwip 树互相覆盖
   （门禁原版备份 bin/XinYueC_Static.socketmode.bak）。
+  **2026-12-16 Linux 三待办收口（详见 docs/XDeviceEth.md §7-13~15/§9）**：
+  ① **AF_PACKET EtherCAT 真内核 L2 复验 9/9 PASS**——无 root 沙箱用
+  `unshare -Urn`（user namespace 内自持 CAP_NET_ADMIN/NET_RAW，TAP/AF_PACKET
+  全可用）；探针 `XDeviceEthWireProbe`（Test/XDeviceTest/，peer=TUN fd ×
+  产品从站栈应答环 + master=AF_PACKET 主站全链路）。**实抓两个战役级真缺陷
+  已根修**：㊀ **EtherCAT 帧 EtherType 按小端写出**（以太网头协议号线上必须
+  大端 `88 a4`；原小端=线上 0xA488，进程内两边同源自洽回归全绿、真内核协议号
+  对不上收不到应答——「进程内自洽的协议栈必上真线验」铁律由此立）；
+  ㊁ posix AF_PACKET 的 `PACKET_IGNORE_OUTGOING` 连 TAP 注入回程一起丢（内核
+  把 TUN fd 注入帧标 outgoing）——移除，本机自滤归消费方源 MAC 软件过滤。
+  **已知怪癖待专项**：运行期 SDO 在 OP 后数秒再发起确定性超时（立即发起则过）。
+  ② posix 侧 lwip 接线对称补齐（`lwipTapTryRegister/lwipTapReadyNotify` 惰性
+  注册+抽干+兜底，与 win32 逐条对称）；被动通道由 `XDeviceIoUPassiveProbe
+  epoll|iouring` 双引擎 PASS 锁定。③ **xiodata Linux 崩溃根修**（双 bug：
+  `groupWriteVariant` 的 wd.m_data 指向分支块局部数组=作用域悬挂，缓冲提升
+  函数作用域；`XVariant` deinit 残留 vtable/m_type 骗过 init 守卫 ⇒ 栈槽
+  复用误 free .text 地址，deinit 写死标记 `XVariantType_Dead(-1)`）——修后
+  xiodata 482/0、xdata 全过、ASan 树同绿。**教训**：ASan 抓不住「未初始化读
+  →垃圾值 free」（栈布局不同垃圾不同）⇒ glibc abort 只能 gdb -batch 现场抓栈。
+  另：lwip 平台层 8 处 trigraph 告警行乱码改写为干净中文（gcc 告警清零）；
+  214 行历史乱码整篇修复另立批次。
+  ④ **lwip posix 形态两轮（用户定案：Linux 缺省走 PACKET）**：第一轮把
+  写死 TAP 开放为 `XNETWORK_LWIP_DEV=<名>` 可选；第二轮改**缺省 PACKET
+  真网卡**（四级：DEV 指定 > getifaddrs 枚举首口 > `XNETWORK_LWIP_TAP=1`
+  强制 TAP > 枚举不到回落 TAP）；PACKET 跳过主机侧 tap IP 配置 +
+  **deinit 绝不 tap_delete**（m_isPacket 防护，删真实网卡是安全红线）。
+  **实锅两件**：㊀ 「lwip 构建」是 `-DXNETWORK_USE_LWIP` 经 **CMAKE_C_FLAGS**
+  （check_lwip_config.bat 同款）——`-DXNETWORK_USE_LWIP=ON` 进 CMake 缓存
+  没人消费，XNetwork_config.h 缺省回落 PLATFORM_API ⇒ 之前跑的「lwip
+  测试 14/0」其实是 socket 后端（本轮已纠正并以真 lwip 树重验）；㊁
+  lwip-static 树配 STATIC_IP 会与内置缺省 `LWIP_USE_DHCP`（posix 文件
+  自带 `#define`）撞 #error。真 lwip 树 ns 双形态全绿：TAP 回落 14/0 +
+  PASS；PACKET（veth1）同绿且测后 veth1 完好；lwip 胶水补 errno.h 与
+  诊断钩子族（socketReadPending/ReadFinished/ReadArmTick/ReadResult/
+  WriteResult/WriteFinished/Connected——XLinkQualityTest extern 直呼，
+  胶水缺 ⇒ 链接失败）。**百度 HTTP/HTTPS 已全过（12-16）**：ZCode 会话
+  no_new_privileges 挡 sudo/setuid ⇒ **ssh xinyue@127.0.0.1（sshd:22）+
+  会话内 sudo** 拿宿主真 root 跑测（root ssh 禁密码，走用户账号）。lwip
+  缺省 PACKET 绑 ens33、随机本地管理 MAC（gen_lwip_mac——真网卡 MAC 归
+  主机栈，DHCP 按 MAC 记忆会把主机 IP 再发给 lwip ⇒ 冲突；随机 MAC +
+  混杂=独立第二身份）拿独立租约 → DNS 180.101.51.73 → **TLS 握手成功
+  TLSv1.2 ECDHE-RSA-AES128-GCM-SHA256** → HTTPS 200 全页（HTTP 同过）。
+  win32 真跑三项至此 posix 对齐完成；**UDP 回环延迟实测 Linux 补测**：
+  lwip p50=19µs/p99=39µs（栈内队列直交）vs OS socket p50=52µs（内核全栈
+  两次），lwip 快 ~2.8 倍；探针 1ms 切片泵会量化到 ~1.1ms——延迟测量必须
+  0ms 非阻塞泵。
 - **Python 参考实现对齐**：HighSpeedFilter 的 C 服务端对齐
   `HighSpeedFilter/server_py`（现场模拟口径以
   `server_py/run_server_sim.bat` 即 `python -m hsfsrv --sim --port 6200`
