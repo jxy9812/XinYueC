@@ -1326,7 +1326,7 @@ def test_set_instances_defaults_and_clamps():
         _inst("rinse", ["valve3"], timer=True)]})
     check("只写部分键的实例 ⇒ 放行", err == "", err)
     p = cfg.auto_cycle["instances"][0]
-    check("timerMinutes 越界钳到 1440", p["timer_minutes"] == 1440,
+    check("timerMinutes 越界钳到 44640", p["timer_minutes"] == 44640,
           "%s" % p["timer_minutes"])
     check("pressThreshold 越界钳到 10.0", p["press_threshold"] == 10.0,
           "%s" % p["press_threshold"])
@@ -1645,7 +1645,8 @@ def test_four_triggers_order_and_none():
     [顺序断言靠**切相理由文本** 2026-11-26 复核修复] 「同拍多命中取靠
     前者」只看 `_cycle_stage_idx` 分不出哪个触发先命中（谁先命中都切到
     idx1）⇒ 夹具收日志（`_mk(logs=...)`），断言换相行的理由文本：
-    「压差 0.8 …」/「压力1 0.9 …」/「定时（… 分钟到期）」——把实现里
+    「压差 0.8 …」/「压力1 0.9 …」/「定时（… 到期）」（2026-12-18 起时长
+    按值+单位显示，如「1.5 分钟 到期」）——把实现里
     press1/press2 两段对调本用例必红。
     """
     # ① 同拍 压差 + 压力1 + 定时 都命中 ⇒ 取**压差**（最靠前者）
@@ -2400,6 +2401,621 @@ def test_set_stat_mode_fail_closed():
           bool(view) and view[0].get(proto.CYCLE_INST_STAT_MODE) == "clean",
           "%r" % ((view[0] if view else {}).get(
               proto.CYCLE_INST_STAT_MODE),))
+
+
+def test_restart_restore_combo():
+    """S6 服务端重启（同 cfg 文件新 App 实例）恢复组合（2026-12-15 补洞）。
+
+    [用户口径] 重启后：`runtime` 的 run_mode（模式位）/ auto_mode（粘性
+    模式）/ auto_run_ms（累计时长）/ produce_total_m3 / clean_total_m3 /
+    dose_total_l 全部从 cfg 恢复；**控制器仍停**（重启不自动启动设备）。
+
+    [为什么补] 单项恢复（粘性 test_sticky_mode_persisted_across_restart、
+    累计 test_run_time_persisted_across_restart、统计恢复
+    test_stat_restore_then_accumulate）各自有锁，但「App 层 restore_run_mode
+    + 新控制器构造读完 cfg」这条**组合链路**（即 __main__ 的启动顺序：
+    build_devices → restore_run_mode → App.__init__ 建控制器读 load_mode /
+    load_run_ms）此前没有一条 e2e；错一个顺序就会「模式显示自动但粘性空 /
+    累计归零 / 统计回 0」。
+    """
+    import tempfile
+    import shutil as _shutil
+    from fake_devices import build_fake_app
+    tmp = tempfile.mkdtemp(prefix="hsf_restore_combo_")
+    try:
+        # ---- 第一次运行：写满 runtime 节 ----
+        cfg = cfgmod.Config()
+        cfg.resolve_paths(tmp)
+        cfg.config_path = os.path.join(tmp, "cfg", "x.json")
+        cfg.users_path = os.path.join(tmp, "cfg", "u.json")
+        os.makedirs(os.path.join(tmp, "cfg"), exist_ok=True)
+        # 配一个可跑的组合循环（两实例：产水 + 顺洗）与粘性模式 auto
+        cfg.auto_cycle["instances"] = proto.normalize_cycle_instances([
+            _inst("produce", ["valve1"], timer=True, timer_minutes=1),
+            _inst("rinse", ["valve3"], timer=True, timer_minutes=1)])
+        cfg.auto_cycle["instances_explicit"] = True
+        cfg._sync_auto_cycle_legacy()
+        cfg.save_run_mode(1)                       # 运行模式=自动
+        cfg.save_auto_mode("auto")                 # 粘性模式=组合循环
+        cfg.save_auto_run_ms(123000)               # 累计 123s
+        cfg.save_stat_totals(11.5, 2.25)           # 产水/清洗
+        cfg.save_dose_total_l(7.5)                 # 加药量
+        check("S6a 第一次 cfg 落盘成功",
+              os.path.isfile(cfg.config_path), cfg.config_path)
+
+        # ---- 「重启」：新 Config 读盘 → 新 App 装配 → restore_run_mode ----
+        cfg2 = cfgmod.Config()
+        cfg2.resolve_paths(tmp)
+        cfg2.config_path = cfg.config_path
+        cfg2.users_path = cfg.users_path
+        check("S6b 重启 load 成功", cfg2.load() is True, "")
+        app2 = build_fake_app(cfg2, log=lambda _m: None)
+        app2.restore_run_mode(cfg2.run_mode(default=app2.MODE_MANUAL))
+        # 模式位恢复=自动，但控制器**不启动**
+        check("S6c 重启恢复模式位=自动（is_auto True）",
+              app2.is_auto() is True, "run_mode=%r" % (app2.run_mode,))
+        check("S6d 重启后控制器仍停（is_auto_running False）",
+              app2.is_auto_running() is False,
+              "phase=%r" % (getattr(app2.auto_controller, "phase", None),))
+        # 粘性模式（新控制器构造时 load_mode 读回）
+        ctl2 = app2.auto_controller
+        check("S6e 粘性模式恢复=auto（现场启动按钮可用）",
+              ctl2.mode == proto.AUTO_MODE_AUTO
+              and ctl2.selected_mode == proto.AUTO_MODE_AUTO,
+              "mode=%r selected=%r" % (ctl2.mode, ctl2.selected_mode))
+        check("S6f 累计自动运行时长恢复=123000ms",
+              ctl2.run_ms() == 123000, "%r" % ctl2.run_ms())
+        # 统计恢复：App.start_storage 才灌 stat_totals/dose（它依赖 store）；
+        # 这里直接验证同一 cfg 值可被 load 出来（App 装配与 start_storage
+        # 的口径在 test_stat_totals_persist B1 已锁）。
+        check("S6g cfg 三项长期累计恢复（产水/清洗/加药）",
+              abs(float(cfg2.produce_total_m3()) - 11.5) < 1e-9
+              and abs(float(cfg2.clean_total_m3()) - 2.25) < 1e-9
+              and abs(float(cfg2.dose_total_l()) - 7.5) < 1e-9,
+              "%r/%r/%r" % (cfg2.produce_total_m3(),
+                            cfg2.clean_total_m3(),
+                            cfg2.dose_total_l()))
+        # 粘性恢复后：现场启动按钮（start 无参）直接能跑，且从组合循环走
+        ok = ctl2.start(ctl2.ctx.now_ms())
+        # [组合循环启动后 self.mode 切到首实例的子阶段] 判「在组合循环里」
+        # 看 _cycle_root（=auto）而不是 self.mode（=produce，首实例）。
+        check("S6h 恢复的粘性可直接启动（进入组合循环，_cycle_root=auto）",
+              ok and ctl2._running is True
+              and ctl2._cycle_root == proto.AUTO_MODE_AUTO
+              and ctl2.mode == "produce",
+              "ok=%s root=%r mode=%r" % (ok, ctl2._cycle_root, ctl2.mode))
+        ctl2.stop(ctl2.ctx.now_ms(), stop_devices=False)
+    finally:
+        _shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# §U 搅拌电机扩展（延迟启动/启动时长）+ 强制运行时间（2026-12-17 用户定案）
+# ---------------------------------------------------------------------------
+
+class _VfdU(object):
+    """假变频器：记录 apply_control（延迟启动/时长收口用例）。"""
+
+    def __init__(self):
+        self.calls = []
+
+    async def apply_control(self, op, reverse=False, hz=0.0, rpm=0.0,
+                            value=0.0, index=0):
+        self.calls.append((op, bool(reverse), float(rpm)))
+        return True, ""
+
+
+def _mk_u(instances):
+    """带**假变频器**的控制器（夹具放到组合模式、不启动）。
+
+    [instances 必须 normalize] 运行期 `_cycle_stages()` 按**快照原样**展开
+    （expand_cycle_plan 只浅拷贝）⇒ 跑 camelCase 原字典进去，运行时读
+    snake_case 全落缺省（延迟/时限恒 0）——必须先过
+    `normalize_cycle_instances`。
+    """
+    app = _FakeApp(cycle=_cycle_cfg())
+    app.vfd = _VfdU()
+    app.cfg = type("C", (), {"auto": {"produce": {"devices": ["stirPump"]}},
+                             "auto_cycle": _cycle_cfg()})()
+    ctx = autocontrol.AutoContext(app, log=lambda m: None)
+    ctl = autocontrol.AutoController(ctx, log=lambda m: None)
+    ctl._cycle_root = proto.AUTO_MODE_AUTO
+    ctl._cycle_cfg = {"enabled": True,
+                      "instances": proto.normalize_cycle_instances(
+                          list(instances))}
+    return ctl
+
+
+def _stir_keys(base="stir_delay", enabled=True, value=5.0, unit="s"):
+    """三组 (启用,值,单位) 的 camelCase 键（基名 stir_delay/stir_run/force）。
+
+    [value 不转换] 用例要喂**非法原始值**（True/"x"/负数）进 SET 验
+    fail-closed ⇒ 这里原样传递（转换了就测不到类型拒）。
+    """
+    return {"%sEnabled" % {"stir_delay": "stirDelay", "stir_run": "stirRun",
+                           "force": "forceRun"}[base]: enabled,
+            "%sValue" % {"stir_delay": "stirDelay", "stir_run": "stirRun",
+                         "force": "forceRun"}[base]: value,
+            "%sUnit" % {"stir_delay": "stirDelay", "stir_run": "stirRun",
+                        "force": "forceRun"}[base]: unit}
+
+
+def test_stir_cycle_fields_set_get_roundtrip():
+    """U1 三组字段 SET/GET 往返 + 逐键 fail-closed（单位 s/m、小数）。"""
+    cfg, app = _new_app(True)
+    set_auto = app._cfg_set_auto_cycle
+    key = proto.CFG_AUTO_CYCLE_INSTANCES
+    good = [_inst("produce", ["valve1"], timer=True, timer_minutes=10),
+            _inst("rinse", ["valve3"], timer=True)]
+    # ---- 合法 SET：延迟 90 秒 / 时长 1.5 分钟 / 强制 2.5 分钟 ----
+    inst0 = dict(good[0], **_stir_keys("stir_delay", True, 90, "s"))
+    inst0.update(_stir_keys("stir_run", True, 1.5, "m"))
+    err = set_auto({key: [inst0, good[1]]})
+    check("U1a 合法 SET（延迟 s / 时长 m）⇒ 放行", err == "", err)
+    p = cfg.auto_cycle["instances"][0]
+    check("U1b 延迟落值（enabled/value/unit snake_case）",
+          p["stir_delay_enabled"] is True and p["stir_delay_value"] == 90.0
+          and p["stir_delay_unit"] == "s",
+          "%r" % ((p["stir_delay_enabled"], p["stir_delay_value"],
+                   p["stir_delay_unit"]),))
+    check("U1c 时长落值（1.5 分钟）",
+          p["stir_run_enabled"] is True and p["stir_run_value"] == 1.5
+          and p["stir_run_unit"] == "m",
+          "%r" % ((p["stir_run_enabled"], p["stir_run_value"],
+                   p["stir_run_unit"]),))
+    check("U1d 未写的强制组回缺省（关/0/s）",
+          p["force_run_enabled"] is False and p["force_run_value"] == 0.0
+          and p["force_run_unit"] == proto.AUTO_TIME_UNIT_DEF,
+          "%r" % ((p["force_run_enabled"], p["force_run_value"],
+                  p["force_run_unit"]),))
+    check("U1e 内部毫秒换算（90s=90000 / 1.5m=90000）",
+          proto.cycle_inst_duration_ms(p, "stir_delay") == 90000
+          and proto.cycle_inst_duration_ms(p, "stir_run") == 90000, "")
+    # ---- GET 投影回显（camelCase 值+单位原样）----
+    view = proto.cycle_instances_to_protocol(cfg.auto_cycle["instances"])
+    v0 = view[0] if view else {}
+    check("U1f GET 回显延迟（值+单位）",
+          v0.get("stirDelayEnabled") is True and v0.get("stirDelayValue") == 90.0
+          and v0.get("stirDelayUnit") == "s",
+          "%r" % ((v0.get("stirDelayEnabled"), v0.get("stirDelayValue"),
+                   v0.get("stirDelayUnit")),))
+    check("U1g GET 回显时长（1.5 分钟）",
+          v0.get("stirRunValue") == 1.5 and v0.get("stirRunUnit") == "m",
+          "%r" % ((v0.get("stirRunValue"), v0.get("stirRunUnit")),))
+    # ---- fail-closed 逐键 ----
+    for bad, tag in ((True, "布尔"), ("x", "字符串"), (-1.0, "负数")):
+        err = set_auto({key: [dict(good[0],
+                                   **_stir_keys("stir_delay", True, bad, "s")),
+                              good[1]]})
+        check("U1h stirDelayValue=%r（%s）⇒ 拒" % (bad, tag),
+              err != "" and "stirDelayValue" in err, err)
+    err = set_auto({key: [dict(good[0], **_stir_keys("stir_delay", True, 5, "h")),
+                          good[1]]})
+    check("U1i stirDelayUnit=h ⇒ 拒（只认 s/m）",
+          err != "" and "stirDelayUnit" in err, err)
+    err = set_auto({key: [dict(good[0], **_stir_keys("stir_run", True, 5, "s")),
+                          good[1]]})
+    check("U1j forceRun 缺键不清旧值（本包没写强制组 ⇒ 回缺省）",
+          err == "" and cfg.auto_cycle["instances"][0]["force_run_enabled"]
+          is False, err)
+    # ---- 越界钳位（按单位）----
+    err = set_auto({key: [dict(good[0], **_stir_keys("stir_delay", True,
+                                                     99999999.0, "s")),
+                          good[1]]})
+    check("U1k 延迟 999999s 钳到 2678400（31天）",
+          err == "" and cfg.auto_cycle["instances"][0]["stir_delay_value"]
+          == proto.AUTO_CYCLE_DURATION_MS_MAX / 1000.0, err)
+    err = set_auto({key: [dict(good[0], **_stir_keys("stir_delay", True,
+                                                     999999.0, "m")),
+                          good[1]]})
+    check("U1l 延迟 9999 分钟按分钟钳到 44640",
+          err == "" and cfg.auto_cycle["instances"][0]["stir_delay_value"]
+          == proto.AUTO_CYCLE_DURATION_MS_MAX / 60000.0, err)
+    # ---- 未启用 ⇒ ms=0（不生效）----
+    err = set_auto({key: [dict(good[0], **_stir_keys("force", True, 30, "s")),
+                          good[1]]})
+    check("U1m 强制 30s SET 放行",
+          err == "" and proto.cycle_inst_duration_ms(
+              cfg.auto_cycle["instances"][0], "force_run") == 30000, err)
+
+
+def test_force_time_le_timer_fail_closed():
+    """U2 强制运行时间 ≤ 定时（fail-closed 整包拒；无定时豁免）。"""
+    cfg, app = _new_app(True)
+    set_auto = app._cfg_set_auto_cycle
+    key = proto.CFG_AUTO_CYCLE_INSTANCES
+    good = _inst("rinse", ["valve3"], timer=True)
+    # timer 5 分钟 + 强制 6 分钟 ⇒ 拒（整包）
+    err = set_auto({key: [dict(_inst("produce", ["valve1"], timer=True,
+                                     timer_minutes=5),
+                               **_stir_keys("force", True, 6, "m")),
+                           good]})
+    check("U2a 强制 6 分钟 > 定时 5 分钟 ⇒ 拒（点名「强制运行时间」）",
+          err != "" and "强制运行时间" in err, err)
+    # 强制 = 定时 ⇒ 放行
+    err = set_auto({key: [dict(_inst("produce", ["valve1"], timer=True,
+                                     timer_minutes=5),
+                               **_stir_keys("force", True, 5, "m")),
+                           good]})
+    check("U2b 强制=定时（5m=5m）⇒ 放行", err == "", err)
+    # 跨单位等值：强制 300 秒 = 定时 5 分钟 ⇒ 放行
+    err = set_auto({key: [dict(_inst("produce", ["valve1"], timer=True,
+                                     timer_minutes=5),
+                               **_stir_keys("force", True, 300, "s")),
+                           good]})
+    check("U2c 跨单位等值（300s=5min）⇒ 放行", err == "", err)
+    # 无定时豁免：timerEnabled=False + 强制 999 分钟 ⇒ 放行
+    err = set_auto({key: [dict(_inst("produce", ["valve1"],
+                                     press=True, timer=False),
+                               **_stir_keys("force", True, 999, "m")),
+                           good]})
+    check("U2d 无定时（timerEnabled=False）⇒ 豁免「≤定时」",
+          err == "", err)
+    # 嵌套组合的子实例同样受检（文案带层级名）
+    child = dict(_inst("produce", ["valve1"], timer=True, timer_minutes=2),
+                 **_stir_keys("force", True, 5, "m"))
+    group = {"mode": proto.CYCLE_INST_GROUP,
+             "children": [child],
+             "repeat": 1}
+    # [独立 cfg] 前面 U2b/c/d 的合法包已把 cfg 置显式 ⇒ 被拒不写坏要用
+    # 新 cfg 验（与 test_set_instances_fail_closed 的 cfg_reject 同套路）。
+    cfg_rej = app_mod.App.__new__(app_mod.App)
+    cfg_rej.cfg = cfgmod.Config()
+    err = cfg_rej._cfg_set_auto_cycle({key: [group, good]})
+    check("U2e 组合子实例强制 5m > 定时 2m ⇒ 拒（层级名带「组合/」）",
+          err != "" and "强制运行时间" in err and "组合" in err, err)
+    # 被拒后配置未写坏（fail-closed）
+    check("U2f 被拒整包后 instances 未置显式",
+          cfg_rej.cfg.auto_cycle.get("instances_explicit") is False,
+          "%r" % (cfg_rej.cfg.auto_cycle.get("instances_explicit"),))
+
+
+def test_timer_duration_unit_set_get():
+    """V1 定时切换 (值,单位) SET/GET 往返 + 老键兼容 + fail-closed（秒/分钟）。"""
+    cfg, app = _new_app(True)
+    set_auto = app._cfg_set_auto_cycle
+    key = proto.CFG_AUTO_CYCLE_INSTANCES
+    good = [_inst("produce", ["valve1"], timer=True, timer_minutes=10),
+            _inst("rinse", ["valve3"], timer=True)]
+    # ---- 合法 SET：定时 90 秒 ----
+    err = set_auto({key: [dict(good[0], timerValue=90.0, timerUnit="s"),
+                          good[1]]})
+    check("V1a 定时 90s SET 放行", err == "", err)
+    p = cfg.auto_cycle["instances"][0]
+    check("V1b 落值（timer_value=90.0 / timer_unit=s）",
+          p["timer_value"] == 90.0 and p["timer_unit"] == "s",
+          "%r" % ((p["timer_value"], p["timer_unit"]),))
+    check("V1c 老键派生 timer_minutes=2（90s=1.5m 四舍五入）",
+          p["timer_minutes"] == 2, "%s" % p["timer_minutes"])
+    check("V1d 内部毫秒（cycle_inst_timer_ms=90000）",
+          proto.cycle_inst_timer_ms(p) == 90000,
+          "%s" % proto.cycle_inst_timer_ms(p))
+    # ---- 同包 timerMinutes + timerValue ⇒ 以 timerValue 为准 ----
+    err = set_auto({key: [dict(good[0], timerMinutes=20, timerValue=1.5,
+                               timerUnit="m"), good[1]]})
+    p = cfg.auto_cycle["instances"][0]
+    check("V1e 同包 timerMinutes=20+timerValue=1.5m ⇒ timerValue 为准"
+          "（老键派生=2）",
+          err == "" and p["timer_value"] == 1.5 and p["timer_unit"] == "m"
+          and p["timer_minutes"] == 2,
+          "%r" % ((p["timer_value"], p["timer_unit"], p["timer_minutes"]),))
+    # ---- 只给老键 ⇒ 新键回填（单位 m，老客户端修改仍生效）----
+    err = set_auto({key: [dict(good[0], timerMinutes=25), good[1]]})
+    p = cfg.auto_cycle["instances"][0]
+    check("V1f 只给 timerMinutes=25 ⇒ timer_value=25.0/unit=m",
+          err == "" and p["timer_value"] == 25.0
+          and p["timer_unit"] == proto.AUTO_TIME_UNIT_M
+          and p["timer_minutes"] == 25,
+          "%r" % ((p["timer_value"], p["timer_unit"], p["timer_minutes"]),))
+    # ---- fail-closed：布尔/字符串值、非法单位 ----
+    for bad, tag in ((True, "布尔"), ("x", "字符串")):
+        err = set_auto({key: [dict(good[0], timerValue=bad, timerUnit="s"),
+                              good[1]]})
+        check("V1g timerValue=%r（%s）⇒ 拒" % (bad, tag),
+              err != "" and "timerValue" in err, err)
+    err = set_auto({key: [dict(good[0], timerValue=5, timerUnit="h"),
+                          good[1]]})
+    check("V1h timerUnit=h ⇒ 拒（只认 s/m）",
+          err != "" and "timerUnit" in err, err)
+    # ---- 越界钳位（按单位，24h）----
+    err = set_auto({key: [dict(good[0], timerValue=99999999.0, timerUnit="s"),
+                          good[1]]})
+    check("V1i 定时 999999s 钳到 2678400（31天）",
+          err == "" and cfg.auto_cycle["instances"][0]["timer_value"]
+          == proto.AUTO_CYCLE_DURATION_MS_MAX / 1000.0, err)
+    # ---- GET 投影：新键原样 + timerMinutes 兼容输出 ----
+    view = proto.cycle_instances_to_protocol(cfg.auto_cycle["instances"])
+    v0 = view[0] if view else {}
+    check("V1j GET 回显 timerValue/timerUnit（86400 s）",
+          v0.get("timerValue") == proto.AUTO_CYCLE_DURATION_MS_MAX / 1000.0
+          and v0.get("timerUnit") == "s",
+          "%r" % ((v0.get("timerValue"), v0.get("timerUnit")),))
+    check("V1k GET 兼容输出 timerMinutes=44640（31天 钳位）",
+          v0.get("timerMinutes") == 44640, "%s" % v0.get("timerMinutes"))
+    err = set_auto({key: [dict(good[0], timerValue=90.0, timerUnit="s"),
+                          good[1]]})
+    view = proto.cycle_instances_to_protocol(cfg.auto_cycle["instances"])
+    check("V1l GET 兼容输出 timerMinutes=2（90s 四舍五入，老客户端显示）",
+          view[0].get("timerMinutes") == 2
+          and view[0].get("timerValue") == 90.0,
+          "%r" % ((view[0].get("timerMinutes"), view[0].get("timerValue")),))
+    # ---- 老配置迁移：只有 timer_minutes 的 snake dict ⇒ 读取即回填 ----
+    insts = proto.normalize_cycle_instances(
+        [{"mode": "produce", "timer_enabled": True, "timer_minutes": 15,
+          "devices": ["valve1"]}])
+    check("V1m 老配置 normalize ⇒ timer_value=15.0/unit=m/minutes=15",
+          insts[0]["timer_value"] == 15.0
+          and insts[0]["timer_unit"] == proto.AUTO_TIME_UNIT_M
+          and insts[0]["timer_minutes"] == 15,
+          "%r" % ((insts[0]["timer_value"], insts[0]["timer_unit"],
+                   insts[0]["timer_minutes"]),))
+    # ---- 老配置运行期回落（裸 dict 无三键）----
+    check("V1n 裸 dict（无 timer_value）⇒ cycle_inst_timer_ms 回落"
+          " timer_minutes×60000",
+          proto.cycle_inst_timer_ms({"timer_enabled": True,
+                                     "timer_minutes": 15}) == 900000,
+          "%s" % proto.cycle_inst_timer_ms(
+              {"timer_enabled": True, "timer_minutes": 15}))
+
+
+def test_timer_stage_limit_ms_paths():
+    """V2 `_cycle_stage_limit_ms` 两条路：三键优先 / 老键（值 0）回落。"""
+    modes = {"produce": {"devices": ["valve1"]},
+             "rinse": {"devices": ["valve3"]}}
+    # ① 三键 90 秒：上限=90000（不是 timerMinutes×60000）
+    insts = [_inst("produce", ["valve1"], timer=True, timer_minutes=1),
+             _inst("rinse", ["valve3"], timer=True)]
+    insts[0]["timerValue"] = 90.0
+    insts[0]["timerUnit"] = "s"
+    ctl = _mk(cycle=_cycle_inst_cfg(insts), modes=modes)
+    _enter_cycle_inst(ctl, 0)
+    lim = ctl._cycle_stage_limit_ms(ctl._cycle_stages()[0])
+    check("V2a 三键 90s ⇒ 上限 90000ms（timerMinutes=1 不参与）",
+          lim == 90000, "%s" % lim)
+    # ② 值 0（未配时长）⇒ 回落 timer_minutes×60000（老配置零迁移继续跑）
+    insts2 = [_inst("produce", ["valve1"], timer=True, timer_minutes=2),
+              _inst("rinse", ["valve3"], timer=True)]
+    insts2[0]["timerValue"] = 0.0
+    insts2[0]["timerUnit"] = "s"
+    ctl2 = _mk(cycle=_cycle_inst_cfg(insts2), modes=modes)
+    _enter_cycle_inst(ctl2, 0)
+    lim2 = ctl2._cycle_stage_limit_ms(ctl2._cycle_stages()[0])
+    check("V2b timerValue=0 ⇒ 回落 timer_minutes×60000（2 分钟）",
+          lim2 == 120000, "%s" % lim2)
+    # ③ 定时切换运行期：89 秒不切 / 90 秒切（毫秒口径真生效）
+    logs = []
+    ctl3 = _mk(press=None, cycle=_cycle_inst_cfg(insts), modes=modes,
+               logs=logs)
+    _enter_cycle_inst(ctl3, 0)
+    now3 = ctl3.ctx.now_ms()
+    ctl3._cycle_tick(now3 + 89000)
+    check("V2c 89s 未到点 ⇒ 不切", ctl3.mode == "produce", ctl3.mode)
+    ctl3._cycle_tick(now3 + 90000)
+    check("V2d 90s 到点 ⇒ 切到 rinse", ctl3.mode == "rinse", ctl3.mode)
+    switch3 = [str(m) for m in logs if "切换到" in str(m)]
+    check("V2e 切相理由带秒口径（「1.5 分钟 到期」，不写死 N 分钟）",
+          switch3 and "1.5 分钟 到期" in switch3[-1],
+          "%s" % (switch3[-1:] or "无切相日志",))
+
+
+def test_force_le_timer_cross_unit():
+    """V3 强制 ≤ 定时**跨单位**（定时按三键换算，等值过/超出拒）。"""
+    cfg, app = _new_app(True)
+    set_auto = app._cfg_set_auto_cycle
+    key = proto.CFG_AUTO_CYCLE_INSTANCES
+    good = _inst("rinse", ["valve3"], timer=True)
+    base = dict(_inst("produce", ["valve1"], timer=True, timer_minutes=5),
+                timerValue=5.0, timerUnit="m")
+    err = set_auto({key: [dict(base,
+                               **_stir_keys("force", True, 300, "s")),
+                          good]})
+    check("V3a 定时 5m（新键）+ 强制 300s=等值 ⇒ 放行", err == "", err)
+    err = set_auto({key: [dict(base,
+                               **_stir_keys("force", True, 301, "s")),
+                          good]})
+    check("V3b 强制 301s > 定时 5m ⇒ 拒（点名「强制运行时间」）",
+          err != "" and "强制运行时间" in err, err)
+    # 老键形态同款：定时 timerMinutes=5（无新键）+ 强制 301s ⇒ 拒
+    err = set_auto({key: [dict(_inst("produce", ["valve1"], timer=True,
+                                     timer_minutes=5),
+                               **_stir_keys("force", True, 301, "s")),
+                          good]})
+    check("V3c 定时 5m（老键）+ 强制 301s ⇒ 拒（回落口径同判）",
+          err != "" and "强制运行时间" in err, err)
+
+
+def _enter_valves_u(ctl, idx):
+    """把 §U 夹具放到「实例 idx + 阀相」（真实序列：阀相 → _step_pumps）。"""
+    ctl._cycle_stage_idx = int(idx)
+    ctl.mode = str(ctl._cycle_stages()[idx].get("mode"))
+    now = ctl.ctx.now_ms()
+    ctl._cycle_stage_at = now
+    ctl._run_start_ms = now
+    ctl._running = True
+    ctl._begin_mode_phase()
+
+
+async def _run_pump_phase(ctl):
+    """真实泵相驱动：逐拍 _step_pumps 直到进运行相（或 30 拍超时）。"""
+    for _ in range(30):
+        ctl._step_pumps(ctl.ctx.now_ms())
+        await asyncio.sleep(0.01)
+        if ctl.phase == ctl.PHASE_RUNNING:
+            return True
+    return False
+
+
+async def _scenario_stir_delay(ctl):
+    """延迟启动：泵相不发 START → 进运行相延迟排程 → 到期才真正启动。"""
+    started = await _run_pump_phase(ctl)
+    vfd = ctl.ctx.vfd_snapshot()
+    check("U3a 勾延迟 ⇒ 泵相结束未下发 START、排程已挂",
+          started and not any(c[0] == proto.OP_START for c in vfd.calls)
+          and ctl._stir_delay_due_ms > 0,
+          "%r/%r" % (vfd.calls, ctl._stir_delay_due_ms))
+    # 到期前 2 秒：还没到点
+    ctl._step_stir_schedule(ctl.ctx.now_ms() + 2000)
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    check("U3b 延迟未到期 ⇒ 搅拌仍未启动",
+          not any(c[0] == proto.OP_START for c in vfd.calls),
+          "%r" % (vfd.calls,))
+    # 到期（5 秒）：启动下发 + 运行时长锚点起算
+    ctl._step_stir_schedule(ctl.ctx.now_ms() + 5100)
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+    check("U3c 延迟到期 ⇒ START 下发（op=START）",
+          any(c[0] == proto.OP_START for c in vfd.calls),
+          "%r" % (vfd.calls,))
+    check("U3d 延迟到期 ⇒ 运行时长锚点已起算",
+          ctl._stir_run_started_ms > 0, "%r" % (ctl._stir_run_started_ms,))
+
+
+def test_stir_delay_runtime():
+    """U3 延迟启动：运行相后延迟 N 才真正启动（前提 stirPump 在 devices）。"""
+    inst = dict(_inst("produce", ["stirPump"], timer=True,
+                      timer_minutes=10),
+                **_stir_keys("stir_delay", True, 5, "s"))
+    ctl = _mk_u([inst, _inst("rinse", ["valve3"], timer=True)])
+    _enter_valves_u(ctl, 0)
+    asyncio.run(_scenario_stir_delay(ctl))
+
+
+async def _scenario_stir_run(ctl, limit_s):
+    """启动时长：泵相立即启动 → 到期自动停止；到期后不重复停。"""
+    started = await _run_pump_phase(ctl)
+    vfd = ctl.ctx.vfd_snapshot()
+    check("U4a 未勾延迟 ⇒ 泵相即发 START、进运行相即记账",
+          started and any(c[0] == proto.OP_START for c in vfd.calls)
+          and ctl._stir_run_started_ms > 0
+          and ctl._stir_run_limit_ms == int(limit_s * 1000),
+          "%r/%r/%r" % (vfd.calls, ctl._stir_run_started_ms,
+                        ctl._stir_run_limit_ms))
+    # 到期前：不停止
+    ctl._step_stir_schedule(ctl.ctx.now_ms() + int(limit_s * 1000 * 0.5))
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    check("U4b 时长未到 ⇒ 无 STOP", not any(c[0] == proto.OP_STOP
+                                            for c in vfd.calls),
+          "%r" % (vfd.calls,))
+    # 到期：STOP 下发、锚点清零（不重复停）
+    ctl._step_stir_schedule(ctl.ctx.now_ms() + int(limit_s * 1000) + 100)
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+    check("U4c 时长到期 ⇒ STOP 下发",
+          any(c[0] == proto.OP_STOP for c in vfd.calls), "%r" % (vfd.calls,))
+    check("U4d 到期后锚点清零（不重复停）",
+          ctl._stir_run_started_ms == 0, "%r" % (ctl._stir_run_started_ms,))
+    stops_before = sum(1 for c in vfd.calls if c[0] == proto.OP_STOP)
+    ctl._step_stir_schedule(ctl.ctx.now_ms() + 5000)
+    for _ in range(20):
+        await asyncio.sleep(0.01)
+    stops_after = sum(1 for c in vfd.calls if c[0] == proto.OP_STOP)
+    check("U4e 再过 5s 不重复 STOP", stops_after == stops_before,
+          "%d -> %d" % (stops_before, stops_after))
+
+
+def test_stir_run_duration_runtime():
+    """U4 启动时长：从真正启动时刻起算，到点关闭（未启用=一直跑）。"""
+    # ① 启用 10 秒
+    inst = dict(_inst("produce", ["stirPump"], timer=True,
+                      timer_minutes=10),
+                **_stir_keys("stir_run", True, 10, "s"))
+    ctl = _mk_u([inst, _inst("rinse", ["valve3"], timer=True)])
+    _enter_valves_u(ctl, 0)
+    asyncio.run(_scenario_stir_run(ctl, 10.0))
+
+
+def test_stir_schedule_not_selected_noop():
+    """U5 没勾 stirPump ⇒ 延迟/时长全不生效（既有立即启动口径不变）。"""
+    inst = dict(_inst("produce", ["valve1"], timer=True, timer_minutes=10),
+                **_stir_keys("stir_delay", True, 5, "s"))
+    inst.update(_stir_keys("stir_run", True, 10, "s"))
+    ctl = _mk_u([inst, _inst("rinse", ["valve3"], timer=True)])
+    _enter_valves_u(ctl, 0)
+    check("U5a 没勾 stirPump ⇒ 延迟/时限归 0",
+          ctl._stir_delay_ms == 0 and ctl._stir_run_limit_ms == 0,
+          "%r/%r" % (ctl._stir_delay_ms, ctl._stir_run_limit_ms))
+    ctl._on_running_enter(ctl.ctx.now_ms())
+    check("U5b 没勾 stirPump ⇒ 无待启、无锚点",
+          ctl._stir_delay_due_ms == 0 and ctl._stir_run_started_ms == 0,
+          "%r/%r" % (ctl._stir_delay_due_ms, ctl._stir_run_started_ms))
+    ctl._step_stir_schedule(ctl.ctx.now_ms() + 60000)
+    check("U5c 没勾 stirPump ⇒ 排程拍不炸不动作",
+          ctl._stir_delay_due_ms == 0 and ctl._stir_run_started_ms == 0, "")
+
+
+def test_stir_schedule_single_mode_no_stale_instance():
+    """U7 单模式（停过组合循环后）不得取**旧循环快照**的延迟/时长。
+
+    [为什么有这条] `_current_instance()` 在单模式下按 mode id 兜底能拿到
+    旧快照实例（stop() 保留 `_cycle_cfg`、`_clear_phase_state` 只清
+    root/idx）——`_inst_duration_ms` 不看 root 就会把旧实例的延迟/时长
+    带进单模式（2026-11-27「单模式绝不能取循环实例」同款实锅）。
+    """
+    inst = dict(_inst("produce", ["stirPump"], timer=True, timer_minutes=10),
+                **_stir_keys("stir_delay", True, 5, "s"))
+    inst.update(_stir_keys("stir_run", True, 10, "s"))
+    ctl = _mk_u([inst, _inst("rinse", ["valve3"], timer=True)])
+    # 模拟「停过组合循环」：快照还在（_cycle_cfg 有实例），root/idx 已清。
+    ctl._cycle_root = ""
+    ctl._cycle_stage_idx = -1
+    ctl.mode = "produce"
+    ctl._running = True
+    ctl._begin_mode_phase()
+    check("U7a 单模式（root 已清）⇒ 延迟/时限归 0（不取旧实例）",
+          ctl._stir_delay_ms == 0 and ctl._stir_run_limit_ms == 0,
+          "%r/%r" % (ctl._stir_delay_ms, ctl._stir_run_limit_ms))
+    check("U7b 单模式下 _inst_duration_ms 恒 0",
+          ctl._inst_duration_ms("stir_delay") == 0
+          and ctl._inst_duration_ms("stir_run") == 0
+          and ctl._inst_duration_ms("force_run") == 0, "")
+
+
+def test_force_time_blocks_switch():
+    """U6 强制运行时间闸：时限内挡住**全部**触发（含定时/压差）。
+
+    [instances 要进配置对象] `_enter_cycle_inst` 会 `_cycle_config()` 重取
+    快照 ⇒ 实例列表必须挂在 app 配置上（手塞 `_cycle_cfg` 会被覆盖）。
+    """
+    modes_u = {"produce": {"devices": ["valve1"]},
+               "rinse": {"devices": ["valve2"]}}
+    # ① 定时 1 分钟 + 强制 30 秒：20s（闸内）/45s（闸开但定时未到）/61s（切）
+    inst = dict(_inst("produce", ["valve1"], timer=True, timer_minutes=1),
+                **_stir_keys("force", True, 30, "s"))
+    ctl = _mk(press=0.1,
+              cycle=_cycle_inst_cfg([inst, _inst("rinse", ["valve2"],
+                                                 timer=True,
+                                                 timer_minutes=1)]),
+              modes=modes_u)
+    _enter_cycle_inst(ctl, 0)
+    now = ctl.ctx.now_ms()
+    ctl._cycle_tick(now + 20000)
+    check("U6a 强制 30s 内（20s）⇒ 不切（挡住定时）",
+          ctl.mode == "produce", ctl.mode)
+    ctl._cycle_tick(now + 45000)
+    check("U6b 闸开（45s）但定时（60s）未到 ⇒ 不切",
+          ctl.mode == "produce", ctl.mode)
+    ctl._cycle_tick(now + 61000)
+    check("U6c 定时到期且闸已开（61s）⇒ 切到 rinse",
+          ctl.mode == "rinse", ctl.mode)
+    # ② 压差触发同样被挡：强制 60s 内压差达标也不切
+    inst2 = dict(_inst("produce", ["valve1"], press=True, timer=False,
+                       press_thr=0.2),
+                 **_stir_keys("force", True, 60, "s"))
+    ctl2 = _mk(press=0.9,
+               cycle=_cycle_inst_cfg([inst2, _inst("rinse", ["valve2"],
+                                                   timer=True,
+                                                   timer_minutes=1)]),
+               modes=modes_u)
+    _enter_cycle_inst(ctl2, 0)
+    now2 = ctl2.ctx.now_ms()
+    ctl2._cycle_tick(now2 + 30000)
+    check("U6d 压差达标但在强制 60s 内（30s）⇒ 不切",
+          ctl2.mode == "produce", ctl2.mode)
+    ctl2._cycle_tick(now2 + 61000)
+    check("U6e 闸开（61s）后压差命中 ⇒ 切",
+          ctl2.mode == "rinse", ctl2.mode)
 
 
 def main():

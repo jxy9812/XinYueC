@@ -2155,7 +2155,10 @@ class ZxqSmartValve(object):
     #: [2026-12-10 实锅 0.5→1.0] 现场 1%→100% 全行程下发，超时时刻
     #: pos=99.4% vs 目标 100%——差 0.6% 被 0.5% 死区判成"未到位"⇒ 动作
     #: 超时+故障锁存（1 秒后设备自己走到 100%，证明没坏、是端点爬行）。
-    #: 执行器端点机械精度就是 ±1% 量级，死区放宽到 1.0%。
+    #: 执行器端点机械精度就是 ±1% 量级，死区定在 1.0%。
+    #: [2026-12-15 用户拍板：容差在 1% 以内] 明确要求 1.0（曾试 3.0，
+    #: 用户纠正回 1.0）；配合超时 30s + 故障期冻结计时处理现场慢阀，
+    #: 不放宽验收口径（真卡在 97% 的阀仍会被判未到位）。
     ARRIVED_EPS = 1.0
     #: 连续失败多少拍才判离线（同 SmartValve；500ms 拍 → 约 1.5s）。
     FAILS_TO_OFFLINE = 3
@@ -2302,7 +2305,17 @@ class ZxqSmartValve(object):
                 self.text = "中间位 %.1f%%" % self.pos_pct
 
         # ---- 命令跟踪：超时写 1999（停到 0%）+ 判故障 ----
-        if (self._cmd_active and self._cmd_target is not None
+        # [2026-12-15 实锅] 错误码故障期间**冻结在途命令计时**：阀报故障
+        # （如过载/到位异常）时本来就动不了，故障挂着命令计时照走 ⇒ 20s
+        # 一到必触发超时 ⇒ stop() 写 1999 把阀关到 0（现场复述"阀自己
+        # 关到 0"）。口径改为：故障只置状态+文字（阀保持原位，等自愈），
+        # 命令计时暂停（_cmd_at 顺延）；错误码回 0 后阀继续走完剩余行程；
+        # 只有**无故障状态下**的真实超时才停到 0。faultStop=False 时 app
+        # 层不停泵/模式（已另路），设备层这一步是独立的。
+        if self.error_code != 0 and self._cmd_active:
+            # 故障拍：顺延下发时刻，让超时判定"看不见"故障期。
+            self._cmd_at = now_ms
+        elif (self._cmd_active and self._cmd_target is not None
                 and (now_ms - self._cmd_at) > self.move_timeout_ms):
             # [先取目标再 stop] stop() 自己会清 _cmd_target，日志要在
             # 清掉之前把"卡在哪个目标"取出来（SmartValve 同款顺序）。

@@ -4837,6 +4837,40 @@ def m_smartvalve_run():
           "%s" % (sorted(page.smart_cards),))
     card.deleteLater()
 
+    # ---- S15/S16 停用台隐藏（2026-12-15 用户「进水调节阀同理」）----
+    # 服务端停用某台发 s{i}_text="已停用"（无独立 disabled 键），客户端
+    # 按 text 过滤该台，卡片不再显示；重新启用后 text 变化 ⇒ 自然重建回来。
+    _sv_dis = _sv_snapshot(count=2, pos=10.0)
+    _sv_dis.update({"s0_text": "已停用", "s0_online": False,
+                    "s0_ready": False, "s1_text": "", "s1_name": "进水调节阀"})
+    b.model.smart_valve.apply(_sv_dis)
+    page.refresh()
+    app.processEvents()
+    check("S15 停用台 s0_text=已停用 ⇒ 隐藏（只剩 1 张卡且是 s1）",
+          len(page.smart_cards) == 1 and 0 not in page.smart_cards
+          and 1 in page.smart_cards,
+          "%s" % (sorted(page.smart_cards),))
+    check("S15b 剩余卡是启用台（进水调节阀，不误显停用台）",
+          page.smart_cards[1].name_text() == "进水调节阀",
+          page.smart_cards[1].name_text())
+    # 恢复：s0 text 不再"已停用" ⇒ 按 keys 变化重建 2 张卡。
+    _sv_dis["s0_text"] = ""
+    b.model.smart_valve.apply(_sv_dis)
+    page.refresh()
+    app.processEvents()
+    check("S16 重新启用（text 恢复）⇒ 卡片自动重建回来（2 张）",
+          len(page.smart_cards) == 2 and 0 in page.smart_cards,
+          "%s" % (sorted(page.smart_cards),))
+    # 全停用 ⇒ 整块 teardown（smart_section=None）。
+    _sv_all = _sv_snapshot(count=2, pos=10.0)
+    _sv_all.update({"s0_text": "已停用", "s1_text": "已停用"})
+    b.model.smart_valve.apply(_sv_all)
+    page.refresh()
+    app.processEvents()
+    check("S16b 全台停用 ⇒ 区块整块不出现（smart_section=None）",
+          page.smart_section is None and not page.smart_cards,
+          "%s %s" % (page.smart_section, len(page.smart_cards)))
+
 
 def merge_account_menu():
     """§21d 状态栏账户菜单（2026-11-11 用户「主界面登录与退出，看看加哪」）。"""
@@ -5479,6 +5513,234 @@ def merge_home_cards():
     _sb.deleteLater()
     _sbd.deleteLater()
     _home.deleteLater()
+
+    # ---- §23-过滤卡参数设置浮层（2026-12-17）静态 + 动态守卫 ----
+    # 规格「二、桌面客户端」：① fm_card 本体/子件装事件过滤 + eventFilter
+    # 识别 MouseButtonRelease → _open_filter_popup；② 浮层是 HomePage 子件
+    # （不建顶层 QWindow ⇒ 不唤醒任务栏）；③ 自动提交走 runtimeValveControl
+    # 热改载荷；④ 手动 fixed 走 0x011E。
+    import inspect as _inspect
+    from hsfsrv_client import proto
+    _po_src = _inspect.getsource(
+        __import__("hsfsrv_client.pages_other", fromlist=["HomePage"]))
+    check("§23-F1 过滤卡 fm_card 本体/子件装事件过滤（整卡可点）",
+          "self._fm_card = fm_card" in _po_src
+          and "fm_card.findChildren(QWidget)" in _po_src
+          and "_w.installEventFilter(self)" in _po_src, "")
+    check("§23-F2 eventFilter 的 MouseButtonRelease 分支识别过滤卡 → "
+          "_open_filter_popup",
+          "_fcard = getattr(self, \"_fm_card\", None)" in _po_src
+          and "self._open_filter_popup()" in _po_src, "")
+    check("§23-F3 浮层是 HomePage 内嵌子件（QFrame(self)/_HomeShade(self)），"
+          "不建顶层窗",
+          "self._filter_shade = _HomeShade(self._close_filter_popup, self)"
+          in _po_src
+          and "self._filter_float = QFrame(self)" in _po_src, "")
+    check("§23-F4 自动提交走 runtimeValveControl 热改载荷形状",
+          "\"runtimeValveControl\": {\"inletValve\": _vc}" in _po_src
+          and "proto.CMD_SMART_VALVE_CONTROL" in _po_src, "")
+    # 动态：构造 HomePage 后浮层控件齐全（HomePage 已在上面构造过 _home）
+    check("§23-F5 浮层控件齐全（方式下拉两项 + 开度/流量框 + 确定 + 状态行）",
+          all(hasattr(_home, _a) for _a in
+              ("_filter_mode", "_filter_open", "_filter_flow",
+               "_filter_ok", "_filter_status", "_filter_shade",
+               "_filter_float"))
+          and _home._filter_mode.count() == 2
+          and _home._filter_mode.itemData(0) == proto.AUTO_VC_MODE_FIXED
+          and _home._filter_mode.itemData(1) == proto.AUTO_VC_MODE_FLOW,
+          "count=%s" % _home._filter_mode.count())
+    check("§23-F6 浮层开/关不改顶层窗（shade/float 均为 HomePage 子件）",
+          _home._filter_shade.parent() is _home
+          and _home._filter_float.parent() is _home, "")
+
+    # ---- §23-加药弹层支持自动模式（2026-12-17）静态 + 动态守卫 ----
+    # ① 自动提交走 config_set("auto", {runtimeValveControl:{dosingValve:...}})
+    #   （[2026-12-18] 服务端热改通路键是 runtimeValveControl，与 D4b 一致）；
+    # ② 自动回显取当前子模式 dosingValve；③ 手动仍走 0x0126；
+    # ④ flowSet=L/h（flow）/ openPct=频率 raw（fixed）两档载荷；
+    # ⑤ 三态终态 + 权限提示；⑥ 提示文案注明「改当前子模式/立即生效不停机」。
+    check("§23-D1 自动提交走 runtimeValveControl.dosingValve 热改载荷",
+          '{"runtimeValveControl": {"dosingValve": vc}}' in _po_src
+          and "proto.CFG_SECTION_AUTO" in _po_src, "")
+    check("§23-D2 自动回显取当前子模式 dosingValve（config_get 读 auto.modes）",
+          "\"dosingValve\") or {})" in _po_src
+          and "self.ctx.bridge.config_get(on_done=_done" in _po_src, "")
+    check("§23-D3 手动仍走 CMD_DOSING_PUMP_CONTROL（0x0126）",
+          "proto.CMD_DOSING_PUMP_CONTROL" in _po_src
+          and "\"dutyPct\": duty" in _po_src, "")
+    check("§23-D4 提交按 is_auto 分流（_dpp_send_pending → _dpp_submit_auto）",
+          "if self.ctx.model.is_auto():" in _po_src
+          and "self._dpp_submit_auto(" in _po_src, "")
+    check("§23-D5 自动热改需管理员 + 三态超时兜底",
+          "权限不足：自动运行参数热改需管理员账户" in _po_src
+          and "超时：未收到服务端应答" in _po_src, "")
+    # [2026-12-17 联调实锅] _dpp_submit_auto 发错键（valveControl）服务端
+    # 不认 ⇒ 自动提交静默无效；静态守卫锁死热改键名。
+    check("§23-D4b 自动热改载荷键=runtimeValveControl（非 valveControl）",
+          '{"runtimeValveControl": {"dosingValve": vc}}' in _po_src
+          and '{proto.AUTO_VC_KEY: {"dosingValve": vc}}' not in _po_src, "")
+    check("§23-D6 提示文案注明自动改当前子模式、立即生效不停机",
+          "立即生效不停机" in _po_src, "")
+    check("§23-D7 fixed 档 openPct=频率 raw(1~180)、flow 档 flowSet=L/h",
+          "proto.AUTO_VC_FREQ_MAX" in _po_src
+          and "proto.AUTO_VC_FLOW_SET_MAX" in _po_src
+          and "proto.AUTO_VC_MODE_FLOW if self._dpp_unit.currentIndex() == 2"
+          in _po_src, "")
+
+    # 动态：构造独立 HomePage，桩掉 bridge 的 config_set/config_get/request，
+    # 分别验证自动（flow / fixed）与手动（0x0126）分路载荷。
+    try:
+        # [2026-12-17 补齐] 动态段引用 _proto/_bson/app（上个代理中断留下
+        # 的引用）——本段上面只 import 了 proto（无下划线别名），bson/app
+        # 没进 ⇒ NameError 让整段动态守卫红。就地补齐。
+        from hsfsrv_client import proto as _proto
+        from hsfsrv_client import bson as _bson
+        from PyQt5.QtWidgets import QApplication as _QAppDpp
+        app = _QAppDpp.instance() or _QAppDpp([])
+        _ctx_dpp = PageContext(LinkBridge(), lambda i: None,
+                               lambda s: None)
+        _home_dpp = HomePage(_ctx_dpp)
+        _br_dpp = _ctx_dpp.bridge
+        _sent_dpp = []
+        _orig_cs = _br_dpp.config_set
+        _orig_cg = _br_dpp.config_get
+        _orig_rq = _br_dpp.request
+        _orig_admin = PageContext.is_admin
+        _orig_root = PageContext.is_root
+
+        def _spy_cfgs(section, values, on_done=None, on_error=None, **_kw):
+            _sent_dpp.append((section, dict(values or {})))
+            if on_done:
+                on_done({"ok": True})
+
+        def _spy_cfg_get(on_done=None, on_error=None, **_kw):
+            if on_done:
+                _vc = {"mode": "flow", "flowSet": 5.0}
+                _cfg = {"ok": True, "auto": {
+                    "modes": {"produce": {"valveControl": {
+                        "dosingValve": _vc}}}}}
+                on_done(_cfg)
+
+        def _spy_req(code, payload=None, on_done=None, on_error=None,
+                     timeout=None):
+            _sent_dpp.append((code, dict(payload or {})))
+            if on_done:
+                on_done(code, _proto.DATATYPE_BSON, _bson.encode({"ok": True}))
+
+        _br_dpp.config_set = _spy_cfgs
+        _br_dpp.config_get = _spy_cfg_get
+        _br_dpp.request = _spy_req
+        _br_dpp.is_connected = lambda: True
+        PageContext.is_admin = lambda self: True
+        _md = _ctx_dpp.model
+        _md.run_mode_known = True
+        _md.dosing_pump.apply({
+            _proto.DP_KEY_ONLINE: True, _proto.DP_KEY_READY: True,
+            _proto.DP_KEY_DUTY_PCT: 50.0, _proto.DP_KEY_RUNNING: True,
+            _proto.DP_KEY_MAX_FLOW_LPM: 10.0, _proto.DP_KEY_BUS: "a",
+            _proto.DP_KEY_UNIT_ID: 9, _proto.DP_KEY_TEXT: "",
+        })
+        try:
+            # 自动 + 流量档（缺省单位 index=2）→ flowSet=5 L/h（50%×10）。
+            _md.run_mode = 1
+            _home_dpp._dpp_unit.setCurrentIndex(2)
+            _home_dpp._open_dpp_popup()
+            app.processEvents()
+            _sent_dpp.clear()
+            _home_dpp._dpp_pending = 50.0
+            _home_dpp._dpp_send_pending()
+            app.processEvents()
+            check("§23-D8 自动+流量档 ⇒ config_set auto dosingValve "
+                  "mode=flow/flowSet=5",
+                  len(_sent_dpp) == 1
+                  and _sent_dpp[0][0] == _proto.CFG_SECTION_AUTO
+                  and _sent_dpp[0][1].get("runtimeValveControl", {}).get(
+                      "dosingValve", {}).get("mode") == "flow"
+                  and abs(_sent_dpp[0][1]["runtimeValveControl"][
+                      "dosingValve"]["flowSet"] - 5.0) < 0.01,
+                  "sent=%s" % (_sent_dpp,))
+            # 自动回显：config_get 桩带 flowSet=5 ⇒ 滑块 50% / 流量框 5。
+            check("§23-D9 自动回显取当前子模式 dosingValve.flowSet → "
+                  "滑块 50%/流量 5",
+                  _home_dpp._dpp_slider.value() == 50
+                  and abs(_home_dpp._dpp_spin.value() - 5.0) < 0.11,
+                  "slider=%s spin=%s" % (_home_dpp._dpp_slider.value(),
+                                         _home_dpp._dpp_spin.value()))
+            # 自动 + 频率档（单位 index=1）→ fixed/openPct=频率 raw。
+            _home_dpp._dpp_unit.setCurrentIndex(1)
+            _sent_dpp.clear()
+            _home_dpp._dpp_pending = 50.0
+            _home_dpp._dpp_send_pending()
+            app.processEvents()
+            check("§23-D10 自动+频率档 ⇒ mode=fixed/openPct≈90(raw)",
+                  len(_sent_dpp) == 1
+                  and _sent_dpp[0][1]["runtimeValveControl"]["dosingValve"][
+                      "mode"] == "fixed"
+                  and abs(_sent_dpp[0][1]["runtimeValveControl"][
+                      "dosingValve"]["openPct"] - 90.0) < 0.5,
+                  "sent=%s" % (_sent_dpp,))
+            # 手动 → 0x0126 dutyPct（不碰 config_set）。is_root 补 True：
+            # _dpp_send 原闸要求操作者/管理员（stub role=0 过不了权限闸）
+            # ——本段锁的是**分路载荷**，权限闸另有 §23-D13 与控制页段落锁。
+            _md.run_mode = 0
+            PageContext.is_root = lambda self: True
+            _sent_dpp.clear()
+            _home_dpp._dpp_pending = 30.0
+            _home_dpp._dpp_send_pending()
+            app.processEvents()
+            check("§23-D11 手动模式仍走 0x0126 dutyPct=30",
+                  len(_sent_dpp) == 1
+                  and _sent_dpp[0][0] == _proto.CMD_DOSING_PUMP_CONTROL
+                  and _sent_dpp[0][1].get("dutyPct") == 30,
+                  "sent=%s" % (_sent_dpp,))
+            # [2026-12-17 自动热改闸] 自动模式滑块/微调框**不能**拿
+            # control_blocked_reason 灰——它对自动模式恒有原因 ⇒ 热改入口
+            # 会被永远灰死（回显/分路/三态全在却点不动的实锅）。自动按
+            # 「已连接 + 管理员」开闸；手动照旧走遥测闸。
+            _md.run_mode = 1
+            _home_dpp._refresh_dpp_popup()
+            check("§23-D12 自动+管理员 ⇒ 滑块/微调框可用 + 热改提示",
+                  _home_dpp._dpp_slider.isEnabled()
+                  and _home_dpp._dpp_spin.isEnabled()
+                  and "立即生效不停机" in _home_dpp._dpp_hint.text(),
+                  "slider=%s spin=%s hint=%s" % (
+                      _home_dpp._dpp_slider.isEnabled(),
+                      _home_dpp._dpp_spin.isEnabled(),
+                      _home_dpp._dpp_hint.text()))
+            PageContext.is_admin = lambda self: False
+            _home_dpp._refresh_dpp_popup()
+            check("§23-D13 自动+非管理员 ⇒ 灰 + 权限提示",
+                  not _home_dpp._dpp_slider.isEnabled()
+                  and not _home_dpp._dpp_spin.isEnabled()
+                  and "权限不足" in _home_dpp._dpp_hint.text(),
+                  "slider=%s spin=%s hint=%s" % (
+                      _home_dpp._dpp_slider.isEnabled(),
+                      _home_dpp._dpp_spin.isEnabled(),
+                      _home_dpp._dpp_hint.text()))
+            PageContext.is_admin = lambda self: True
+            # 手动：设备在线桩（is_root 已在 D11 前补 True）⇒ 遥测闸照旧开。
+            _md.run_mode = 0
+            _home_dpp._refresh_dpp_popup()
+            check("§23-D14 手动+设备在线 ⇒ 滑块/微调框可用（遥测闸不变）",
+                  _home_dpp._dpp_slider.isEnabled()
+                  and _home_dpp._dpp_spin.isEnabled()
+                  and "手动模式" in _home_dpp._dpp_hint.text(),
+                  "slider=%s spin=%s hint=%s" % (
+                      _home_dpp._dpp_slider.isEnabled(),
+                      _home_dpp._dpp_spin.isEnabled(),
+                      _home_dpp._dpp_hint.text()))
+            PageContext.is_root = _orig_root
+            _home_dpp._close_dpp_popup()
+        finally:
+            _br_dpp.config_set = _orig_cs
+            _br_dpp.config_get = _orig_cg
+            _br_dpp.request = _orig_rq
+            PageContext.is_admin = _orig_admin
+            PageContext.is_root = _orig_root
+        _home_dpp.deleteLater()
+    except Exception as _exc:                           # noqa: BLE001
+        check("§23-D8~D14 加药弹层自动分路动态守卫", False,
+              "%s: %s" % (type(_exc).__name__, _exc))
 
     m_homecrd_run_home_cards()      # 段落：test_home_cards
 
@@ -13412,6 +13674,114 @@ def m_homecrd_part_d_auto_mode(app, home, model, bridge):
     app.processEvents()
     check("D10f 泵快照停推 ⇒ 用数字量 DO 回显兜底叶轮转（run）",
           home._pump_spin.state() == "run", home._pump_spin.state())
+
+    # ---- D15 运行中禁切模式 + 回显不抢用户选择（2026-12-17 用户口径
+    #      「自动运行中模式下拉禁止操作」；网页端 applyEnabled 同口径）----
+    # 静态守卫：_refresh_auto_card 必须 setEnabled 下拉（口径仿按钮）且回显
+    # 分支带 _auto_mode_user_picked 保护；改选置位、停止/复位清零；挂的必须
+    # 还是 activated（程序化 setCurrentIndex 回显不得发 op=5，GUI 探针
+    # [A4] 同款口径——绝不能改成 currentIndexChanged）。
+    import inspect as _insp15
+    import hsfsrv_client.pages_other as _po15
+    _rf15 = _insp15.getsource(_po15.HomePage._refresh_auto_card)
+    _sel15 = _insp15.getsource(_po15.HomePage._auto_mode_selected)
+    _stop15 = _insp15.getsource(_po15.HomePage._auto_stop_clicked)
+    _reset15 = _insp15.getsource(_po15.HomePage._auto_reset_clicked)
+    _po15_src = _insp15.getsource(_po15)
+    check("D15a _refresh_auto_card 有 auto_mode_combo.setEnabled（口径仿按钮）",
+          "auto_mode_combo.setEnabled" in _rf15
+          and "running is not True" in _rf15, "")
+    check("D15b 回显分支带用户选择保护（not _auto_mode_user_picked）",
+          "not self._auto_mode_user_picked" in _rf15, "")
+    check("D15c 改选置位保护位 + 停止/复位清零（恢复回显）",
+          "_auto_mode_user_picked = True" in _sel15
+          and "_auto_mode_user_picked = False" in _stop15
+          and "_auto_mode_user_picked = False" in _reset15, "")
+    check("D15d 下拉仍挂 activated（用户改选才发 op=5；程序化回显不触发）",
+          "auto_mode_combo.activated.connect(self._auto_mode_selected)"
+          in _po15_src
+          and "auto_mode_combo.currentIndexChanged" not in _po15_src, "")
+    # 动态：连接 + 管理员 ⇒ 运行中置灰/停止可用；保护位挡回显；停止清零
+    # 恢复回显；无权限置灰（口径与启动/停止按钮同源 can_ctrl）。
+    bridge.connected_flag = True
+    bridge.role = proto.ROLE_ADMIN
+    model.run_mode_known = True
+    model.run_mode = 1
+    model.auto_fault = False
+    model.auto_phase = ""
+    model.auto_running = False
+    model.auto_mode = ""
+    model.auto_stage_title = ""
+    home.refresh(force=True)
+    app.processEvents()
+    check("D15e 未运行（连接+管理员）⇒ 下拉可用",
+          home.auto_mode_combo.isEnabled())
+    model.auto_running = True
+    model.auto_mode = "produce"
+    home.refresh(force=True)
+    app.processEvents()
+    check("D15f 自动运行中 ⇒ 下拉置灰",
+          not home.auto_mode_combo.isEnabled())
+    captured15 = []
+
+    def _fake_request15(code, payload, **_kw):
+        captured15.append((code, payload if isinstance(payload, dict) else {}))
+        return None
+
+    real_request15 = bridge.request
+    bridge.request = _fake_request15
+    try:
+        # 先程序化把下拉摆到反洗（不触发 activated），再模拟用户改选。
+        _idx_bw15 = home.auto_mode_combo.findData("backwash")
+        if _idx_bw15 >= 0:
+            home.auto_mode_combo.setCurrentIndex(_idx_bw15)
+        home._auto_mode_selected(_idx_bw15)
+        check("D15g 用户改选发 op=5 且置保护位",
+              len(captured15) == 1
+              and captured15[0][1].get(proto.KEY_OP) == proto.AUTO_OP_SELECT
+              and captured15[0][1].get(proto.KEY_AUTO_MODE) == "backwash"
+              and home._auto_mode_user_picked is True,
+              "%s" % (captured15,))
+        model.auto_stage_title = "产水模式1"
+        model.auto_mode = "auto"
+        home.refresh(force=True)                # 循环上升沿
+        app.processEvents()
+        check("D15h 保护位在 ⇒ 循环上升沿不抢下拉（保持用户选择）",
+              home.auto_mode_combo.currentData() == "backwash"
+              and not home.auto_mode_combo.isEnabled(),
+              "%r" % home.auto_mode_combo.currentData())
+        home._auto_stop_clicked()               # 停止 ⇒ 清保护位
+        check("D15i 停止清保护位", home._auto_mode_user_picked is False)
+    finally:
+        bridge.request = real_request15
+    # 停止后回显恢复：先回落未运行（上升沿状态位清零），再来一轮循环
+    # 上升沿 ⇒ 下拉重新对齐「自动（流量循环）」。
+    model.auto_running = False
+    model.auto_phase = ""
+    model.auto_stage_title = ""
+    model.auto_mode = ""
+    home.refresh(force=True)
+    app.processEvents()
+    model.auto_running = True
+    model.auto_stage_title = "反洗模式1"
+    model.auto_mode = "auto"
+    home.refresh(force=True)
+    app.processEvents()
+    check("D15j 停止后回显恢复 ⇒ 循环上升沿对齐「自动（流量循环）」",
+          home.auto_mode_combo.currentData() == proto.AUTO_MODE_AUTO,
+          "%r" % home.auto_mode_combo.currentData())
+    # 无权限 ⇒ 置灰（can_ctrl 同源）；手动模式未运行 ⇒ 恢复可用。
+    bridge.role = proto.ROLE_ANONYMOUS
+    model.auto_running = False
+    home.refresh(force=True)
+    app.processEvents()
+    check("D15k 无权限 ⇒ 下拉置灰", not home.auto_mode_combo.isEnabled())
+    bridge.role = proto.ROLE_ADMIN
+    model.run_mode = 0
+    home.refresh(force=True)
+    app.processEvents()
+    check("D15l 手动模式未运行 ⇒ 下拉可用", home.auto_mode_combo.isEnabled())
+
     # 收尾：还原为未连接态（不污染后续段落）
     bridge.connected_flag = False
     bridge.role = proto.ROLE_ANONYMOUS
@@ -14074,16 +14444,96 @@ def m_homecrd_part_g_board_order(app):
         })
         pg.refresh(force=True)
         app.processEvents()
-        check("G2g 加药卡显示瞬时/平均/总累计（单位随服务端）",
-              pg.dose_instant.plain_text() == "1.23"
-              and pg.dose_instant.unit_text() == "L/min"
-              and pg.dose_avg.plain_text() == "1.20"
-              and pg.dose_avg.unit_text() == "L/min"
+        # [2026-12-14 删平均流量行] 加药卡两行（瞬时流量/加药量）；加药量
+        # 缺 doseAmount 键（老服务端口径）回落旧 total。
+        # [2026-12-15 主卡瞬时流量改 L/h] timeUnit=0（分钟）⇒ instant×60：
+        # 1.23 L/min → 73.80 L/h；单位后缀固定 L/h。
+        check("G2g 加药卡显示瞬时/加药量两行（瞬时 L/h×60；平均流量已删）",
+              pg.dose_instant.plain_text() == "73.80"
+              and pg.dose_instant.unit_text() == " L/h"
               and pg.dose_total.plain_text() == "12.345"
+              and pg.dose_total.unit_text() == "L"
+              and not hasattr(pg, "dose_avg"),
+              "%r/%r avg=%r" % (pg.dose_instant.plain_text(),
+                                pg.dose_total.plain_text(),
+                                getattr(pg, "dose_avg", None)))
+        # [2026-12-15 time_unit 两档适配] 分钟档 ×60、小时档原值。
+        _m.dosing_flow.apply({
+            "online": True, "ready": True, "instant": 0.1,
+            "unitText": "L", "timeUnit": 0,
+        })
+        pg.refresh(force=True)
+        app.processEvents()
+        check("G2g2a instant=0.1+timeUnit=0 ⇒ 显示 6.00 后缀 L/h",
+              pg.dose_instant.plain_text() == "6.00"
+              and pg.dose_instant.unit_text() == " L/h",
+              "%r/%r" % (pg.dose_instant.plain_text(),
+                         pg.dose_instant.unit_text()))
+        _m.dosing_flow.apply({
+            "online": True, "ready": True, "instant": 6.0,
+            "unitText": "L", "timeUnit": 1,
+        })
+        pg.refresh(force=True)
+        app.processEvents()
+        check("G2g2b instant=6.0+timeUnit=1 ⇒ 显示 6.00 后缀 L/h（不乘 60）",
+              pg.dose_instant.plain_text() == "6.00"
+              and pg.dose_instant.unit_text() == " L/h",
+              "%r/%r" % (pg.dose_instant.plain_text(),
+                         pg.dose_instant.unit_text()))
+        # [2026-12-14 加药量历史锚定] doseAmount/doseAmountUnit 优先，
+        # 缺键回落 total 旧口径（上面 G2g 已锁回落，这条锁新键优先）。
+        _m.dosing_flow.apply({
+            "online": True, "ready": True, "instant": 1.23,
+            _proto.DF_KEY_DOSE_AMOUNT: 123.5,
+            _proto.DF_KEY_DOSE_AMOUNT_UNIT: "L",
+        })
+        pg.refresh(force=True)
+        app.processEvents()
+        check("G2g3 加药量绑历史锚定 doseAmount（优先于 total；单位随键）",
+              pg.dose_total.plain_text() == "123.500"
               and pg.dose_total.unit_text() == "L",
+              "%r/%r" % (pg.dose_total.plain_text(),
+                         pg.dose_total.unit_text()))
+        # [停用不再整卡 -- 2026-12-14] 服务端停用分支带 instant（计量泵
+        # 换算流量）与 doseAmount → 两行照常显示，note 显示服务端文案。
+        _m.dosing_flow.apply({
+            "online": False, "ready": False, "text": "已停用",
+            "instant": 0.0, "unitText": "L", "timeUnit": 0,
+            _proto.DF_KEY_DOSE_AMOUNT: 123.5,
+            _proto.DF_KEY_DOSE_AMOUNT_UNIT: "L",
+        })
+        pg.refresh(force=True)
+        app.processEvents()
+        check("G2g4 停用加药卡照常显示（instant=0.00 L/h 泵换算/doseAmount/note=已停用）",
+              pg.dose_instant.plain_text() == "0.00"
+              and pg.dose_instant.unit_text() == " L/h"
+              and pg.dose_total.plain_text() == "123.500"
+              and "已停用" in pg.dose_note.text(),
               "%r/%r/%r" % (pg.dose_instant.plain_text(),
-                            pg.dose_avg.plain_text(),
-                            pg.dose_total.plain_text()))
+                            pg.dose_total.plain_text(),
+                            pg.dose_note.text()))
+        # 离线且启用（键缺失）→ 两行 "--"（语义与拆分支前一致）。
+        _m.dosing_flow.apply({"online": False, "ready": True, "text": ""})
+        pg.refresh(force=True)
+        app.processEvents()
+        check("G2g5 离线且启用 → 瞬时/加药量 -- + 失联文案",
+              pg.dose_instant.plain_text() == "--"
+              and pg.dose_total.plain_text() == "--"
+              and "离线" in pg.dose_note.text(),
+              "%r/%r/%r" % (pg.dose_instant.plain_text(),
+                            pg.dose_total.plain_text(),
+                            pg.dose_note.text()))
+        # [源码级 2026-12-14] dose_avg 删干净 + _refresh_dosing 换源绑定
+        # （dose_amount 优先 / 回落 st.total）都在同一份实现里锁住。
+        import inspect as _insp
+        import hsfsrv_client.pages_other as _po_home
+        _psrc = _insp.getsource(_po_home)
+        _rsrc = _insp.getsource(_po_home.HomePage._refresh_dosing)
+        check("G2g6 pages_other 无 dose_avg（删干净）+ 绑定 dose_amount/回落 total",
+              "dose_avg" not in _psrc
+              and "dose_amount" in _rsrc
+              and "st.total" in _rsrc,
+              "dose_avg 残留=%s" % ("dose_avg" in _psrc,))
         # [加药计量泵状态/频率 2026-12-13] 同一张「加药」卡底部一行。
         _m.dosing_pump.apply({
             _proto.DP_KEY_ONLINE: True, _proto.DP_KEY_READY: True,
@@ -14285,13 +14735,26 @@ def m_homecrd_part_g_board_order(app):
                   _sp_g.y() > _sl_g.y() + _sl_g.height() - 4,
                   "slider=%s spin=%s" % ((_sl_g.y(), _sl_g.height()),
                                          (_sp_g.y(), _sp_g.height())))
+            # [2026-12-14 用户「默认显示流量」] 缺省单位改为流量 L/h：
+            # 先锁缺省档（index=2、后缀 L/h、回显 = 45%×10 = 4.5 L/h），
+            # 再切回百分比跑既有回显断言（顺序与旧版相反）。
+            check("G2n8a2 缺省单位 = 流量 L/h（2026-12-15 计量泵口径）",
+                  pg._dpp_unit.currentIndex() == 2
+                  and "L/h" in pg._dpp_spin.suffix(),
+                  "unit=%r suffix=%r" % (pg._dpp_unit.currentIndex(),
+                                         pg._dpp_spin.suffix()))
             check("G2n8b 微调框宽度不被裁（≥最小提示宽，数字可见）",
                   _sp_g.width() >= pg._dpp_spin.minimumSizeHint().width() - 2
-                  and "45" in pg._dpp_spin.text(),
+                  and pg._dpp_spin.text() not in ("", "--"),
                   "w=%d hint=%d text=%r" % (
                       _sp_g.width(),
                       pg._dpp_spin.minimumSizeHint().width(),
                       pg._dpp_spin.text()))
+            check("G2n8c-0 流量缺省回显 = 45%×10（4.5 L/h 原值口径，1 位小数）",
+                  abs(pg._dpp_spin.value() - 4.5) < 0.01,
+                  "v=%r" % (pg._dpp_spin.value(),))
+            pg._dpp_unit.setCurrentIndex(0)     # 切百分比跑既有断言
+            app.processEvents()
             check("G2n8c 百分比单位回显 = duty（45）",
                   pg._dpp_spin.value() == 45
                   and pg._dpp_unit.currentIndex() == 0,
@@ -14302,10 +14765,10 @@ def m_homecrd_part_g_board_order(app):
             check("G2n8d 切频率单位回显 = raw（45%→81）",
                   pg._dpp_spin.value() == 81,
                   "v=%r" % (pg._dpp_spin.value(),))
-            pg._dpp_unit.setCurrentIndex(2)     # 流量（L/min，max=10）
+            pg._dpp_unit.setCurrentIndex(2)     # 流量（maxFlow 10 L/h 同量纲）
             app.processEvents()
-            check("G2n8e 切流量单位回显 = 45%×10=4.5",
-                  abs(pg._dpp_spin.value() - 4.5) < 0.05,
+            check("G2n8e 切流量单位回显 = 45%×10=4.5 L/h",
+                  abs(pg._dpp_spin.value() - 4.5) < 0.01,
                   "v=%r" % (pg._dpp_spin.value(),))
             pg._dpp_unit.setCurrentIndex(0)
             pg._close_dpp_popup()
@@ -16689,8 +17152,9 @@ def m_remcfg_part_a_controls(app):
           and abs(float(_pid_pl["dosingValve"]["ki"]) - 0.88) < 1e-9
           and abs(float(_pid_pl["dosingValve"]["kd"]) - 0.2) < 1e-9,
           "%s" % _pid_pl)
-    # [流量闭环自学习 2026-12-10] 跃迁阈值（**逐阀**——两阀量纲不同：
-    # 进水 m³/h / 加药 L/min）/ 回显 / 载荷只发 jumpFlow 不带 tables /
+    # [流量闭环自学习 2026-12-10；量纲 2026-12-15] 跃迁阈值（逐阀——
+    # 进水 m³/h / 加药 L/h，缺省 1.0/0.3 原值口径）/ 回显 / 载荷只发
+    # jumpFlow 不带 tables /
     # 缺键不误改。
     _lj = page._auto_learn_jump
     check("A6vc3e 自学习区：两台阀各一个跃迁阈值框（缺省逐阀 + 量程）",
@@ -16704,9 +17168,9 @@ def m_remcfg_part_a_controls(app):
           and abs(_lj["inletValve"].maximum()
                   - proto.AUTO_LEARN_JUMP_MAX) < 1e-9,
           "%s" % ({k: w.value() for k, w in (_lj or {}).items()},))
-    check("A6vc3e2 两框单位各自带对（进水 m³/h / 加药 L/min）",
+    check("A6vc3e2 两框单位各自带对（进水 m³/h / 加药 L/h）",
           "m³/h" in _lj["inletValve"].suffix()
-          and "L/min" in _lj["dosingValve"].suffix(),
+          and "L/h" in _lj["dosingValve"].suffix(),
           "%s / %s" % (_lj["inletValve"].suffix(),
                        _lj["dosingValve"].suffix()))
     page._populate_auto({proto.AUTO_LEARN_KEY: {
@@ -16848,13 +17312,14 @@ def m_remcfg_part_a_controls(app):
     # 全页穷举已覆盖，这里再按控件名单两态锁一遍：oper 全灰、admin 全亮，
     # 避免以后有人把新卡移出 cfgControls 而全页断言恰好被其它改动掩盖。
     _dpp_ctls = (page._dpp_max_flow, page._dpp_pct_factor,
-                 page._dpp_max_freq, page._dpp_apply, page._dpp_refresh)
-    check("A6vc6z-dp oper 角色 ⇒ 计量泵参数卡五控件全灰",
+                 page._dpp_max_freq, page._dpp_apply, page._dpp_refresh,
+                 page._dpp_reset)
+    check("A6vc6z-dp oper 角色 ⇒ 计量泵参数卡六控件全灰（含清零危险钮）",
           not any(w.isEnabled() for w in _dpp_ctls),
           "%s" % [w.isEnabled() for w in _dpp_ctls])
     bridge.role = proto.ROLE_ADMIN
     page.refresh()
-    check("A6vc6z-dp2 admin 角色 ⇒ 计量泵参数卡五控件全亮",
+    check("A6vc6z-dp2 admin 角色 ⇒ 计量泵参数卡六控件全亮（含清零危险钮）",
           all(w.isEnabled() for w in _dpp_ctls),
           "%s" % [w.isEnabled() for w in _dpp_ctls])
     # ---- [2026-12-14 最大频率] 新控件范围/回显/应用载荷三锁 ----
@@ -16912,6 +17377,203 @@ def m_remcfg_part_a_controls(app):
              _dpp_sent.get(proto.DP_KEY_MAX_FREQ),
              sorted(k for k in _dpp_sent if k != "cmd")))
     page._dpp_max_freq.setValue(180)   # 控件也回缺省，不污染后续段落
+    # ---- A6vc6z-dp12 加药量清零（2026-12-15 用户「板端之前累计的加药量
+    # 能清零吗」）：危险确认 + 载荷 op=2 + 权限闸（危险操作收敛在参数卡，
+    # 主界面弹层不放；服务端锚定态复位 + cfg 写 0（不写历史 0 基准行），不动 K24 仪表）。
+    from PyQt5.QtWidgets import QMessageBox
+    check("A6vc6z-dp12 清零钮存在（文本「加药量清零（危险）」）",
+          hasattr(page, "_dpp_reset")
+          and page._dpp_reset.text() == "加药量清零（危险）",
+          "%r" % (getattr(page, "_dpp_reset", None),))
+    _reset_sent = {}
+
+    def _spy_reset_req(cmd, doc=None, on_done=None, on_error=None,
+                       timeout=3.0):
+        _reset_sent["cmd"] = cmd
+        _reset_sent.update(doc or {})
+        return None
+
+    _orig_can = page.ctx.bridge.can
+    _saved_reset_req = page.ctx.bridge.request
+    _saved_reset_conn = page.ctx.bridge.connected_flag
+    _saved_exec = QMessageBox.exec_
+    page.ctx.bridge.connected_flag = True
+    page.ctx.bridge.request = _spy_reset_req
+    try:
+        # 二次确认点「否」⇒ 不发请求
+        QMessageBox.exec_ = lambda self: QMessageBox.No
+        page._reset_dose_amount()
+        _no_sent = not _reset_sent
+        # 点「是」⇒ 发 0x0125 op=2
+        QMessageBox.exec_ = lambda self: QMessageBox.Yes
+        page._reset_dose_amount()
+        _yes_sent = (_reset_sent.get("cmd") == proto.CMD_DOSING_PUMP_PARAMS
+                     and _reset_sent.get("op")
+                     == proto.DOSING_PUMP_OP_RESET_DOSE)
+        # 权限闸：非管理员 ⇒ 拒（不发请求）
+        page.ctx.bridge.can = lambda _p: False
+        _reset_sent.clear()
+        page._reset_dose_amount()
+        _gate_ok = not _reset_sent
+    finally:
+        QMessageBox.exec_ = _saved_exec
+        page.ctx.bridge.can = _orig_can
+        page.ctx.bridge.request = _saved_reset_req
+        page.ctx.bridge.connected_flag = _saved_reset_conn
+        page._dpp_inflight = False
+    check("A6vc6z-dp13 清零：确认否不发 / 确认是发 op=2 / 非管理员拒",
+          _no_sent and _yes_sent and _gate_ok,
+          "no=%r yes=%r gate=%r sent=%s"
+          % (_no_sent, _yes_sent, _gate_ok, _reset_sent))
+    # ---- A6vc6z-st 长期累计清零（2026-12-15 用户口径「产水量和清洗量
+    # 也是，并且可以分别做下清零功能」）：数据存储卡「运行统计」小节里
+    # 产水量/清洗量两个危险钮（两段式确认，无系统对话框）+ 0x0127 op=1/2
+    # + 权限闸 + 标签回显。----
+    check("A6vc6z-st1 产水/清洗清零钮存在（数据存储卡运行统计）",
+          hasattr(page, "_stat_reset_prod")
+          and page._stat_reset_prod.text() == "产水量清零（危险）"
+          and hasattr(page, "_stat_reset_clean")
+          and page._stat_reset_clean.text() == "清洗量清零（危险）",
+          "%r / %r" % (
+              getattr(page, "_stat_reset_prod", None) and
+              page._stat_reset_prod.text(),
+              getattr(page, "_stat_reset_clean", None) and
+              page._stat_reset_clean.text()))
+    _stat_sent = {}
+
+    def _spy_stat_req(cmd, doc=None, on_done=None, on_error=None, timeout=3.0):
+        _stat_sent["cmd"] = cmd
+        _stat_sent.update(doc or {})
+        return None
+
+    _saved_stat_req = page.ctx.bridge.request
+    _saved_stat_conn = page.ctx.bridge.connected_flag
+    _saved_stat_can = page.ctx.bridge.can
+    page.ctx.bridge.connected_flag = True
+    page.ctx.bridge.request = _spy_stat_req
+    try:
+        # 第一段：进待确认态，不发请求
+        page._reset_stat_total("produce")
+        _st_armed = (page._stat_reset_prod_armed is True
+                     and page._stat_reset_prod.text() == "确认清零？再点一次"
+                     and not _stat_sent)
+        # 第二段：再点一次 → 发 0x0127 op=1
+        page._reset_stat_total("produce")
+        _st_prod_sent = (_stat_sent.get("cmd") == proto.CMD_STAT_TOTALS
+                         and _stat_sent.get("op")
+                         == proto.STAT_TOTALS_OP_CLEAR_PRODUCE)
+        page._stat_inflight = False      # 假桥未回调：手动收口在途闸
+        # 清洗清零：两段 → op=2
+        _stat_sent.clear()
+        page._reset_stat_total("clean")
+        page._reset_stat_total("clean")
+        _st_clean_sent = (_stat_sent.get("cmd") == proto.CMD_STAT_TOTALS
+                          and _stat_sent.get("op")
+                          == proto.STAT_TOTALS_OP_CLEAR_CLEAN)
+        # 权限闸：非管理员首段就拒（不进待确认、不发请求）
+        _stat_sent.clear()
+        page.ctx.bridge.can = lambda _p: False
+        page._reset_stat_total("produce")
+        _st_gate = (not page._stat_reset_prod_armed and not _stat_sent)
+    finally:
+        page.ctx.bridge.request = _saved_stat_req
+        page.ctx.bridge.connected_flag = _saved_stat_conn
+        page.ctx.bridge.can = _saved_stat_can
+        page._stat_inflight = False
+        page._stat_disarm("produce")
+        page._stat_disarm("clean")
+    check("A6vc6z-st2 两段式确认：首点进待确认 / 再点发 0x0127 op=1/2 / "
+          "非管理员拒",
+          _st_armed and _st_prod_sent and _st_clean_sent and _st_gate,
+          "armed=%r prod=%r clean=%r gate=%r"
+          % (_st_armed, _st_prod_sent, _st_clean_sent, _st_gate))
+    # 标签回显：应答带三值 → 三个标签都铺（缺键 → "--"）
+    page._stat_refresh_labels({
+        proto.STAT_KEY_PRODUCE_TOTAL: 12.345,
+        proto.STAT_KEY_CLEAN_TOTAL: 1.5,
+        proto.STAT_KEY_DOSE_AMOUNT: 9.25,
+        proto.STAT_KEY_DOSE_AMOUNT_UNIT: "L"})
+    check("A6vc6z-st3 标签回显三值（产水量/清洗量/加药量）",
+          "12.345" in page._stat_prod_label.text()
+          and "1.500" in page._stat_clean_label.text()
+          and "9.250" in page._stat_dose_label.text()
+          and "m³" in page._stat_prod_label.text()
+          and "L" in page._stat_dose_label.text(),
+          "%r | %r | %r" % (page._stat_prod_label.text(),
+                            page._stat_clean_label.text(),
+                            page._stat_dose_label.text()))
+    # 权限闸：oper 角色 → 两个清零钮灰（A6vc6z 全页只读审计会穷举这里也显式锁）
+    bridge.role = proto.ROLE_OPERATOR
+    page.refresh()
+    check("A6vc6z-st4 oper 角色 ⇒ 产水/清洗清零钮置灰",
+          not page._stat_reset_prod.isEnabled()
+          and not page._stat_reset_clean.isEnabled(), "")
+    bridge.role = proto.ROLE_ADMIN
+    page.refresh()
+    check("A6vc6z-st5 admin 角色 ⇒ 两个清零钮可点",
+          page._stat_reset_prod.isEnabled()
+          and page._stat_reset_clean.isEnabled(), "")
+    # ---- A6vc6z-dp14~16 铺设重入门闸三锁（2026-12-15 板端 CPU 100%
+    # 循环根修）：populate 呼吸 processEvents 会把预取 GET/预热建造送进
+    # 铺设途中 ⇒ 铺设嵌铺设/建造嵌铺设级联（板端铺设秒级 ⇒ 级联爆炸）。
+    # 门闸：同拍重入一律延后（singleShot）/跳过。
+    _pop_count = {"n": 0}
+    _orig_pop = page._populate
+    _orig_sig = getattr(page, "_populate_doc_sig", None)
+    page._populate = lambda doc: _pop_count.__setitem__(
+        "n", _pop_count["n"] + 1)
+    page._populate_doc_sig = None        # 保证指纹不命中
+    page._populate_pumping = True        # 模拟「正在铺设」
+    page.ctx.populate_pumping = True
+    try:
+        page._populate_if_changed({"collect": {}})
+        _dp14_sync_no = _pop_count["n"] == 0   # 同拍不铺设（延后）
+    finally:
+        page._populate_pumping = False
+        page.ctx.populate_pumping = False
+    app.processEvents()                      # singleShot 到期：延后那次铺了
+    _dp14_deferred = _pop_count["n"] >= 1
+    page._populate = _orig_pop
+    page._populate_doc_sig = _orig_sig
+    check("A6vc6z-dp14 铺设中重入 populate ⇒ 同拍延后、事件循环再铺",
+          _dp14_sync_no and _dp14_deferred,
+          "sync_no=%r deferred=%r" % (_dp14_sync_no, _dp14_deferred))
+    _f_sent = {"n": 0}
+    _orig_cfgget = page.ctx.bridge.config_get
+    _orig_conn = page.ctx.bridge.connected_flag
+
+    def _spy_cfg_get(on_done=None):
+        _f_sent["n"] += 1
+
+    page.ctx.bridge.config_get = _spy_cfg_get
+    page.ctx.bridge.connected_flag = True
+    page.ctx.populate_pumping = True
+    try:
+        page._fetch_config(silent=True)
+        _dp15_sync_no = _f_sent["n"] == 0    # 铺设中不发 GET（延后）
+    finally:
+        page.ctx.populate_pumping = False
+    app.processEvents()                      # 延后那次现在发
+    _dp15_deferred = _f_sent["n"] >= 1
+    page.ctx.bridge.config_get = _orig_cfgget
+    page.ctx.bridge.connected_flag = _orig_conn
+    check("A6vc6z-dp15 铺设中预取 GET ⇒ 同拍延后、事件循环再发",
+          _dp15_sync_no and _dp15_deferred,
+          "sync_no=%r deferred=%r" % (_dp15_sync_no, _dp15_deferred))
+    _mw_src = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "hsfsrv_client", "main_window.py"),
+        encoding="utf-8").read()
+    check("A6vc6z-dp16 预热建造重入门闸（populate_pumping/_prewarm_building "
+          "双门闸在 main_window）",
+          'getattr(self.ctx, "populate_pumping", False)' in _mw_src
+          and 'getattr(self, "_prewarm_building", False)' in _mw_src
+          and "self._prewarm_building = True" in _mw_src
+          and "self._prewarm_building = False" in _mw_src
+          and "_populate_pumping" in open(
+              os.path.join(os.path.dirname(os.path.dirname(
+                  os.path.abspath(__file__))), "hsfsrv_client",
+                  "pages_other.py"), encoding="utf-8").read(),
+          "")
     # ---- [2026-12-14 用户实测裁字] 最大频率框 180 显示成 18 ⇒ 定宽锁 ----
     # 主题 QSS 的 QSpinBox padding 40×2 顶开按钮区、minimumSizeHint 不估
     # QSS padding ⇒ 三位数装不下。宽窗 fit 后必须 ≥ 墨迹+120 的下限；
@@ -18043,10 +18705,12 @@ def m_remcfg_part_a_controls(app):
           and _sum_put == "未设切换条件、统计：产水量",
           "%r / %r / %r" % (_sum_none, _sum_cln, _sum_put))
     check("A8g1 压力1/压力2 标签用 proto 常量 + protect 共存提示在位",
+          # [2026-12-18 用户定案] 勾选文案去「启用」前缀（与网页端/
+          # 「强制保持」行统一：单标签顶格）。
           _dlg.press1["enable"].text()
-          == "启用%s切换" % proto.PRESS1_LABEL
+          == "%s切换" % proto.PRESS1_LABEL
           and _dlg.press2["enable"].text()
-          == "启用%s切换" % proto.PRESS2_LABEL
+          == "%s切换" % proto.PRESS2_LABEL
           and "压力过高保护" in _dlg.press1["hint"].text()
           and "压力过高保护" in _dlg.press2["hint"].text()
           and proto.PRESS1_LABEL == "进水压力"
@@ -18129,6 +18793,202 @@ def m_remcfg_part_a_controls(app):
           "max=%s hint=%s accel=%s" % (_dlg2.rpm.maximum(),
                                        _dlg2.hz_hint.text(),
                                        _dlg2.accel.specialValueText()))
+    # ---- A8g6 搅拌延迟启动/启动时长/强制运行时间（2026-12-17 任务C）----
+    # 三组同款「勾选启用 + 单位下拉（秒/分钟，缺省秒）+ 数值框（两位小数、
+    # 0 可设）」；延迟/时长的前提 = 启动设备勾了搅拌泵（未勾整行置灰）；
+    # 强制运行时间是实例级换相闸，与搅拌无关。协议 (值, 单位)：值=当前
+    # 单位下的量（分钟框发分钟值，服务端换算毫秒），界面切单位时换算。
+    _dlg_stir = _CID({proto.AUTO_INST_MODE: "produce",
+                      proto.AUTO_INST_DEVICES: ["stirPump"],
+                      proto.AUTO_INST_STIR_DELAY_ENABLED: True,
+                      proto.AUTO_INST_STIR_DELAY_VALUE: 90.0,
+                      proto.AUTO_INST_STIR_DELAY_UNIT:
+                          proto.AUTO_TIME_UNIT_S,
+                      proto.AUTO_INST_STIR_RUN_ENABLED: True,
+                      proto.AUTO_INST_STIR_RUN_VALUE: 1.5,
+                      proto.AUTO_INST_STIR_RUN_UNIT:
+                          proto.AUTO_TIME_UNIT_M,
+                      proto.AUTO_INST_FORCE_ENABLED: True,
+                      proto.AUTO_INST_FORCE_VALUE: 300.0,
+                      proto.AUTO_INST_FORCE_UNIT: proto.AUTO_TIME_UNIT_S})
+    check("A8g6a 三组控件齐全（勾选 + 单位 s/m 两项 + 两位小数框），回显原样",
+          isinstance(_dlg_stir.stir_delay["value"], QDoubleSpinBox)
+          and _dlg_stir.stir_delay["value"].decimals() == 2
+          and [str(_dlg_stir.stir_delay["unit"].itemData(i))
+               for i in range(_dlg_stir.stir_delay["unit"].count())]
+          == list(proto.AUTO_TIME_UNIT_IDS)
+          and str(_dlg_stir.stir_delay["unit"].currentData())
+          == proto.AUTO_TIME_UNIT_DEF
+          and _dlg_stir.stir_delay["value"].value() == 90.0
+          and abs(_dlg_stir.stir_run["value"].value() - 1.5) < 1e-9
+          and str(_dlg_stir.stir_run["unit"].currentData())
+          == proto.AUTO_TIME_UNIT_M
+          and _dlg_stir.force_run["value"].value() == 300.0
+          and str(_dlg_stir.force_run["unit"].currentData())
+          == proto.AUTO_TIME_UNIT_S,
+          "delay=%s run=%s force=%s" % (
+              _dlg_stir.stir_delay["value"].value(),
+              _dlg_stir.stir_run["value"].value(),
+              _dlg_stir.force_run["value"].value()))
+    check("A8g6b 前提联动：勾了搅拌泵 ⇒ 三组勾选与控件都在位可改",
+          _dlg_stir.stir_delay["enable"].isEnabled()
+          and _dlg_stir.stir_delay["unit"].isEnabled()
+          and _dlg_stir.stir_run["value"].isEnabled()
+          and _dlg_stir.force_run["enable"].isEnabled(), "")
+    _vp = _dlg_stir.values()
+    check("A8g6c values() 带 (值,单位) 九键；值=当前单位原量"
+          "（分钟 1.5 不换算成 90）",
+          _vp.get(proto.AUTO_INST_STIR_DELAY_ENABLED) is True
+          and abs(_vp.get(proto.AUTO_INST_STIR_DELAY_VALUE, -1) - 90.0)
+          < 1e-9
+          and _vp.get(proto.AUTO_INST_STIR_DELAY_UNIT)
+          == proto.AUTO_TIME_UNIT_S
+          and abs(_vp.get(proto.AUTO_INST_STIR_RUN_VALUE, -1) - 1.5) < 1e-9
+          and _vp.get(proto.AUTO_INST_STIR_RUN_UNIT)
+          == proto.AUTO_TIME_UNIT_M
+          and abs(_vp.get(proto.AUTO_INST_FORCE_VALUE, -1) - 300.0) < 1e-9
+          and _vp.get(proto.AUTO_INST_FORCE_UNIT) == proto.AUTO_TIME_UNIT_S,
+          "delay=%r/%r run=%r/%r force=%r/%r" % (
+              _vp.get(proto.AUTO_INST_STIR_DELAY_VALUE),
+              _vp.get(proto.AUTO_INST_STIR_DELAY_UNIT),
+              _vp.get(proto.AUTO_INST_STIR_RUN_VALUE),
+              _vp.get(proto.AUTO_INST_STIR_RUN_UNIT),
+              _vp.get(proto.AUTO_INST_FORCE_VALUE),
+              _vp.get(proto.AUTO_INST_FORCE_UNIT)))
+    # 秒切分钟：90s ⇒ 1.5 分钟（同一时长换算，上限随单位 86400→1440）；
+    # 再切回秒回 90（往返不漂）。
+    _dlg_stir.stir_delay["unit"].setCurrentIndex(
+        _dlg_stir.stir_delay["unit"].findData(proto.AUTO_TIME_UNIT_M))
+    check("A8g6d 秒切分钟：90s ⇒ 1.5 分钟、上限随单位收 1440、载荷带 m",
+          abs(_dlg_stir.stir_delay["value"].value() - 1.5) < 1e-9
+          and abs(_dlg_stir.stir_delay["value"].maximum()
+                  - proto.AUTO_CYCLE_DURATION_MS_MAX / 60000.0) < 1e-9
+          and _dlg_stir.values()[
+              proto.AUTO_INST_STIR_DELAY_UNIT] == proto.AUTO_TIME_UNIT_M
+          and abs(_dlg_stir.values()[
+              proto.AUTO_INST_STIR_DELAY_VALUE] - 1.5) < 1e-9,
+          "val=%s max=%s" % (_dlg_stir.stir_delay["value"].value(),
+                             _dlg_stir.stir_delay["value"].maximum()))
+    _dlg_stir.stir_delay["unit"].setCurrentIndex(
+        _dlg_stir.stir_delay["unit"].findData(proto.AUTO_TIME_UNIT_S))
+    check("A8g6d2 分钟切回秒：1.5 分钟 ⇒ 90s（往返不漂）",
+          abs(_dlg_stir.stir_delay["value"].value() - 90.0) < 1e-9
+          and abs(_dlg_stir.stir_delay["value"].maximum()
+                  - proto.AUTO_CYCLE_DURATION_MS_MAX / 1000.0) < 1e-9,
+          "val=%s" % _dlg_stir.stir_delay["value"].value())
+    # 越界钳位（分钟框 99999 ⇒ 44640=31天；上限在量程层就挡住，提交面永不越界）
+    _dlg_stir.stir_delay["unit"].setCurrentIndex(
+        _dlg_stir.stir_delay["unit"].findData(proto.AUTO_TIME_UNIT_M))
+    _dlg_stir.stir_delay["value"].setValue(99999.0)
+    check("A8g6e 分钟框越界钳到 44640（=31天 口径随单位）",
+          abs(_dlg_stir.stir_delay["value"].value()
+              - proto.AUTO_CYCLE_DURATION_MS_MAX / 60000.0) < 1e-9,
+          "val=%s" % _dlg_stir.stir_delay["value"].value())
+    _dlg_stir.stir_delay["value"].setValue(1.5)      # 还原成 1.5 分钟
+    # 勾选联动置灰（对齐桌面既有口径：取消启用 ⇒ 单位/数值不可改）。
+    _dlg_stir.force_run["enable"].setChecked(False)
+    check("A8g6f 取消勾选 ⇒ 该组单位/数值置灰（勾选联动）",
+          _dlg_stir.force_run["unit"].isEnabled() is False
+          and _dlg_stir.force_run["value"].isEnabled() is False, "")
+    _dlg_stir.force_run["enable"].setChecked(True)
+    # 前提联动（负向）：取消搅拌泵 ⇒ 延迟/时长整行置灰；强制组不受影响。
+    _stir_idx = next(i for i, (dev, _t) in enumerate(proto.AUTO_DEVICES)
+                     if dev == "stirPump")
+    _dlg_stir.devices.set_checked_indexes([])
+    check("A8g6g 未勾搅拌泵 ⇒ 延迟/时长整行置灰（勾选态保留）；强制组不受影响",
+          _dlg_stir.stir_delay["enable"].isEnabled() is False
+          and _dlg_stir.stir_delay["unit"].isEnabled() is False
+          and _dlg_stir.stir_run["value"].isEnabled() is False
+          and _dlg_stir.stir_delay["enable"].isChecked() is True
+          and _dlg_stir.force_run["value"].isEnabled() is True, "")
+    _dlg_stir.devices.set_checked_indexes([_stir_idx])
+    check("A8g6h 重新勾上搅拌泵 ⇒ 延迟/时长恢复可用（原勾选态回来）",
+          _dlg_stir.stir_delay["enable"].isEnabled()
+          and _dlg_stir.stir_delay["value"].isEnabled()
+          and _dlg_stir.stir_delay["unit"].isEnabled()
+          and _dlg_stir.stir_run["value"].isEnabled(), "")
+    # 存量实例未勾搅拌泵（_dlg 设备=阀）⇒ 延迟/时长置灰、强制组可用。
+    check("A8g6i 未勾搅拌泵的存量实例 ⇒ 延迟/时长置灰、强制组可用",
+          _dlg.stir_delay["enable"].isEnabled() is False
+          and _dlg.stir_delay["value"].isEnabled() is False
+          and _dlg.stir_run["enable"].isEnabled() is False
+          and _dlg.force_run["enable"].isEnabled() is True
+          and _dlg.force_run["value"].isEnabled() is False,
+          "delay_en=%s run_en=%s force_en=%s" % (
+              _dlg.stir_delay["enable"].isEnabled(),
+              _dlg.stir_run["enable"].isEnabled(),
+              _dlg.force_run["enable"].isEnabled()))
+    # ---- A8g6j~o 定时切换支持秒/分钟（2026-12-18 用户定案）----
+    # 与延迟/时长/强制三组同款交互：勾选「启用定时切换」+ 单位下拉
+    # （秒/分钟）+ 两位小数框；单位**缺省 m**（与 timerMinutes 老语义
+    # 一致）。老配置只有 timerMinutes ⇒ 回显 X 分钟（单位 m）；values()
+    # 输出 (值,单位) 新键 + timerMinutes 兼容（换算分钟四舍五入钳位）。
+    _dlg_timer = _CID({proto.AUTO_INST_MODE: "produce",
+                       proto.CFG_AUTO_STAGE_TIMER_ENABLED: True,
+                       proto.CFG_AUTO_STAGE_TIMER_MINUTES: 5},
+                      stir_max=1200)
+    check("A8g6j 定时行三控件齐全（勾选 + 单位 s/m 两项 + 两位小数框）；"
+          "老键回显 = 5 分钟（单位 m）",
+          isinstance(_dlg_timer.timer_min, QDoubleSpinBox)
+          and _dlg_timer.timer_min.decimals() == 2
+          and [str(_dlg_timer.timer_unit.itemData(i))
+               for i in range(_dlg_timer.timer_unit.count())]
+          == list(proto.AUTO_TIME_UNIT_IDS)
+          and str(_dlg_timer.timer_unit.currentData())
+          == proto.AUTO_TIME_UNIT_M
+          and abs(_dlg_timer.timer_min.value() - 5.0) < 1e-9,
+          "unit=%s val=%s" % (_dlg_timer.timer_unit.currentData(),
+                              _dlg_timer.timer_min.value()))
+    _tvp = _dlg_timer.values()
+    check("A8g6k values() 输出新三键 + timerMinutes 兼容（5 分钟）",
+          _tvp.get(proto.AUTO_INST_TIMER_VALUE) == 5.0
+          and _tvp.get(proto.AUTO_INST_TIMER_UNIT)
+          == proto.AUTO_TIME_UNIT_M
+          and _tvp.get(proto.CFG_AUTO_STAGE_TIMER_MINUTES) == 5,
+          "%r" % ((_tvp.get(proto.AUTO_INST_TIMER_VALUE),
+                   _tvp.get(proto.AUTO_INST_TIMER_UNIT),
+                   _tvp.get(proto.CFG_AUTO_STAGE_TIMER_MINUTES)),))
+    # 90 秒：载荷新键原量 90.0/s、老键 timerMinutes 四舍五入 = 2
+    # （90s = 1.5 分钟；半分钟以上进一，服务端运行期以新键毫秒为准）。
+    _dlg_timer.timer_unit.setCurrentIndex(
+        _dlg_timer.timer_unit.findData(proto.AUTO_TIME_UNIT_S))
+    _dlg_timer.timer_min.setValue(90.0)
+    check("A8g6l 秒单位 90 秒：timerValue=90/timerUnit=s、"
+          "timerMinutes 四舍五入 = 2（90s=1.5m）",
+          abs(_dlg_timer.timer_min.value() - 90.0) < 1e-9
+          and _dlg_timer.values()[proto.AUTO_INST_TIMER_VALUE] == 90.0
+          and _dlg_timer.values()[proto.AUTO_INST_TIMER_UNIT]
+          == proto.AUTO_TIME_UNIT_S
+          and _dlg_timer.values()[proto.CFG_AUTO_STAGE_TIMER_MINUTES] == 2,
+          "mins=%s" % _dlg_timer.values()[
+              proto.CFG_AUTO_STAGE_TIMER_MINUTES])
+    _dlg_timer.timer_unit.setCurrentIndex(
+        _dlg_timer.timer_unit.findData(proto.AUTO_TIME_UNIT_M))
+    check("A8g6m 秒切回分钟：90s ⇒ 1.5 分钟（同一时长换算、上限随单位收）",
+          abs(_dlg_timer.timer_min.value() - 1.5) < 1e-9
+          and abs(_dlg_timer.timer_min.maximum()
+                  - proto.AUTO_CYCLE_DURATION_MS_MAX / 60000.0) < 1e-9,
+          "val=%s" % _dlg_timer.timer_min.value())
+    _dlg_timer.timer_enable.setChecked(False)
+    check("A8g6n 取消启用定时 ⇒ 单位/数值置灰（勾选联动，与三组同款）",
+          _dlg_timer.timer_unit.isEnabled() is False
+          and _dlg_timer.timer_min.isEnabled() is False, "")
+    _dlg_timer.timer_enable.setChecked(True)
+    check("A8g6n2 重新勾上 ⇒ 单位/数值恢复可用",
+          _dlg_timer.timer_unit.isEnabled()
+          and _dlg_timer.timer_min.isEnabled(), "")
+    # 摘要：新键形态按值+单位（90 秒 →「定时90 秒」）；老键形态（无
+    # timerUnit）仍「定时10 分钟」（A8g0h 既有断言继续成立）。
+    check("A8g6o 摘要按值+单位显示（新键 90 秒 →「定时90 秒」）",
+          _its({proto.AUTO_INST_MODE: "produce",
+                proto.CFG_AUTO_STAGE_TIMER_ENABLED: True,
+                proto.AUTO_INST_TIMER_VALUE: 90.0,
+                proto.AUTO_INST_TIMER_UNIT: proto.AUTO_TIME_UNIT_S})
+          == "定时90 秒、统计：产水量",
+          "%r" % _its({proto.AUTO_INST_MODE: "produce",
+                       proto.CFG_AUTO_STAGE_TIMER_ENABLED: True,
+                       proto.AUTO_INST_TIMER_VALUE: 90.0,
+                       proto.AUTO_INST_TIMER_UNIT: proto.AUTO_TIME_UNIT_S}))
     # [2026-11-26 Windows 物理键盘打不进根修] ① 弹卡按钮全部关 autoDefault
     # （QDialog 默认按钮会在焦点变化抢焦点 ⇒ 输入框永远拿不到焦点）；
     # ② 带 specialValueText 的框装「按下即全选」过滤器（点击不清特殊值
@@ -18410,14 +19270,17 @@ def m_remcfg_part_a_controls(app):
     # + 统计归属 statMode（2026-12-01）= 33
     # + 逐实例调节阀 valveControl（2026-12-05）= 34
     # + 加药泵/加药阀换相策略两键（2026-12-13）= 36
-    # + 加药搅拌泵换相策略（2026-12-13）= 37。
+    # + 加药搅拌泵换相策略（2026-12-13）= 37
+    # + 搅拌延迟启动/启动时长/强制运行时间三组九键（2026-12-17）= 46
+    # + 定时切换 (值,单位) 两键 timerValue/timerUnit（2026-12-18）= 48。
     _dlg_v = _CID({}, stir_max=1200)
     _dlg_v.press1["hold"].setValue(30)
     _dlg_v.turb2["hold"].setValue(proto.AUTO_CYCLE_HOLD_S_MAX)
     _vh = _dlg_v.values()
-    check("A8g7d 弹卡载荷 37 键（27+5+statMode+valveControl+加药三策略）"
+    check("A8g7d 弹卡载荷 48 键（46+定时切换 timerValue/timerUnit 两键"
+          " 2026-12-18）"
           "且五个 holdMs=秒×1000（600 秒→600000ms 封顶）",
-          len(_vh) == 37
+          len(_vh) == 48
           and _vh[proto.CFG_AUTO_INST_PRESS_HOLD_MS] == 0
           and _vh[proto.CFG_AUTO_INST_PRESS1_HOLD_MS] == 30000
           and _vh[proto.CFG_AUTO_INST_PRESS2_HOLD_MS] == 0
@@ -18456,6 +19319,84 @@ def m_remcfg_part_a_controls(app):
           == proto.AUTO_CYCLE_HOLD_S_MAX,
           "press=%s turb2=%s" % (_dlg_rt.press["hold"].value(),
                                  _dlg_rt.turb2["hold"].value()))
+    # ---- A8g8 禁用设备不出现在「启动设备」可选列表（2026-12-18 用户口径）----
+    # 判定源 = collect 逐台开关 + smart_valves 逐台启用（页面快照
+    # _auto_disabled_src，无快照 = 全可选旧口径）。可选列表**隐藏**禁用
+    # 设备；配置里已勾选的禁用存量以**置灰锁定条目**保留在列表尾部
+    # （勾选态保留 → values() 载荷不静默丢；用户看得见、改不了）。
+    _dis_set = {"dosingValve", "dosingPump", "inletValve"}
+    _dlg_d = _CID({proto.AUTO_INST_MODE: "produce",
+                   proto.AUTO_INST_DEVICES: ["valve1", "dosingValve"]},
+                  stir_max=1200, disabled_devices=_dis_set)
+    _dv = _dlg_d.devices
+    _dv_vals = list(_dv._values)
+    _lk = _dv_vals.index("dosingValve")
+    check("A8g8a 弹卡可选列表隐藏禁用设备（未勾的 dosingPump/inletValve "
+          "不出现；存量 dosingValve 以锁定条目保留）",
+          "dosingPump" not in _dv_vals and "inletValve" not in _dv_vals
+          and "加药计量泵" not in _dv._labels
+          and "进水调节阀" not in _dv._labels
+          and "dosingValve" in _dv_vals
+          and _dv._locked[_lk] is True
+          and all(not _dv._locked[i] for i, x in enumerate(_dv_vals)
+                  if x != "dosingValve"),
+          "values=%s locked=%s" % (_dv_vals, _dv._locked))
+    check("A8g8b 锁定存量条目恒勾选 + 未禁用条目照常勾选",
+          set(_dv.checked_indexes()) == {
+              _dv_vals.index("valve1"), _lk},
+          "checked=%s" % _dv.checked_indexes())
+    _dv._toggle_item(_lk)
+    check("A8g8c 锁定存量条目点不掉（勾选保留）且 values() 载荷仍带该 id",
+          _lk in _dv.checked_indexes()
+          and _dlg_d.values()[proto.AUTO_INST_DEVICES]
+          == ["valve1", "dosingValve"],
+          "%s" % _dlg_d.values()[proto.AUTO_INST_DEVICES])
+    _v1 = _dv_vals.index("valve1")
+    _dv._toggle_item(_v1)
+    check("A8g8d 未禁用条目照常可改：取消 valve1 ⇒ 载荷只剩存量 dosingValve",
+          _dlg_d.values()[proto.AUTO_INST_DEVICES] == ["dosingValve"],
+          "%s" % _dlg_d.values()[proto.AUTO_INST_DEVICES])
+    # 前提联动不受影响：stirPump 无启用开关恒可选；勾着 ⇒ 搅拌延迟/时长亮。
+    _dlg_e = _CID({proto.AUTO_INST_MODE: "produce",
+                   proto.AUTO_INST_DEVICES: ["stirPump", "inletValve"]},
+                  stir_max=1200, disabled_devices=_dis_set)
+    check("A8g8e stirPump 前提联动不受禁用过滤影响（恒可选、勾着 ⇒ 亮）",
+          "stirPump" in set(_dlg_e.devices.checked_values())
+          and "inletValve" in set(_dlg_e.devices.checked_values())
+          and _dlg_e.stir_delay["enable"].isEnabled(),
+          "values=%s enabled=%s" % (_dlg_e.devices.checked_values(),
+                                    _dlg_e.stir_delay["enable"].isEnabled()))
+    # 单模式块 populate 后按页面快照刷新（禁用集合非空才重建条目）。
+    page._auto_disabled_src = {
+        "collect": {"dosingValveEnabled": False, "dosingPumpEnabled": False},
+        "sv_items": [{"enabled": False}]}
+    check("A8g8f 禁用集合判定：collect 显式 false + smart_valves 全停用 "
+          "⇒ 三台禁用（stirPump 等无开关恒可选）",
+          page._auto_disabled_devices() == _dis_set,
+          "%s" % page._auto_disabled_devices())
+    page._populate_auto({"modes": {"produce": {
+        "devices": ["valve1", "dosingValve"]}}})
+    _pb = blocks[0]["devices"]
+    _pb_vals = list(_pb._values)
+    check("A8g8g 模式块可选列表过滤禁用设备 + 存量 dosingValve 锁定占位",
+          "dosingPump" not in _pb_vals and "inletValve" not in _pb_vals
+          and _pb_vals[-1] == "dosingValve"
+          and _pb._locked[len(_pb_vals) - 1] is True
+          and set(_pb.checked_values()) == {"valve1", "dosingValve"},
+          "values=%s locked=%s" % (_pb_vals, _pb._locked))
+    check("A8g8h 模式块载荷保留存量禁用设备（不静默丢）",
+          page._auto_config_values()["modes"]["produce"]["devices"]
+          == ["valve1", "dosingValve"],
+          "%s" % page._auto_config_values()["modes"]["produce"]["devices"])
+    # 快照清空（重新启用设备）⇒ populate 回全列表、无锁定（回显=事实）。
+    page._auto_disabled_src = {}
+    page._populate_auto({"modes": {"produce": {"devices": []}}})
+    check("A8g8i 快照清空 ⇒ 重建回全列表（台数=proto 全表、无锁定、全不勾）",
+          len(_pb._values) == len(proto.AUTO_DEVICES)
+          and not any(_pb._locked)
+          and _pb.checked_values() == [],
+          "n=%d locked=%s" % (len(_pb._values), _pb._locked))
+    page._auto_known_modes = None
     # ---- A8h 老服务端（GET 从未回显 instances）⇒ 只读 + 绝不发 ----
     page_h = RemoteSettingsPage(_cycle_ctx)
     page_h._populate_auto({"modes": {"produce": {}, "backwash": {},
@@ -22021,6 +22962,70 @@ def m_remcfg_part_dosing_flow_apply():
     page.deleteLater()
 
 
+def m_remcfg_part_a_toc_orphan_show(app):
+    """页内目录/翻页「孤儿顶层窗」门（2026-12-18 运行期闪窗根修回归锁）。
+
+    [锁什么] 首建各页期间，**除 MainWindow 外**不允许任何顶层窗
+    （isWindow()）收到 QEvent.Show——无 parent 的控件被 setVisible(True)/
+    show() 就是把顶层原生窗闪一下（Windows 带标题栏，即用户看到的
+    「运行期弹一下就关、只有标题栏没内容的小窗」）。同族两发实锤：
+    2026-12-09 ValveControlEditor 的 wrap（启动期 11 条）、2026-12-18
+    settings_toc.build 的 `btn.setVisible(flat)` 在 addWidget 之前
+    （拆页后单组页 flat=True 成批暴露：网络设置/Web 设置/远端拆页各页/
+    运行控制，首次进页各冒 3~4 条 80x25 顶层 Show；修前本门红 20 条）。
+
+    [怎么锁] app 级 eventFilter 计 isWindow() 的 Show（排除 MainWindow），
+    MainWindow(bridge) 构造 + goto_page 扫 0..PAGE_COUNT-1（页懒建，首建
+    才触发）。**对照组**：同时断言全部页都真的建出来了（页建失败会静默
+    跳过 ⇒ 门对空跑集假绿）。
+    """
+    print("== A-TOC-OS. 翻页孤儿顶层窗门 ==")
+    from PyQt5.QtCore import QEvent, QObject
+    from PyQt5.QtWidgets import QApplication, QWidget
+    from hsfsrv_client.bridge import LinkBridge
+    from hsfsrv_client.main_window import MainWindow
+    from hsfsrv_client import pages_registry as reg
+
+    app = QApplication.instance() or app
+    offenders = []
+
+    class _OrphanShowGate(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() == QEvent.Show:
+                try:
+                    # app 级过滤器的 obj 也可能是 QWindow（原生窗包装，
+                    # 没有 isWindow()）⇒ 非 QWidget 一律不计数。
+                    if isinstance(obj, QWidget) and obj.isWindow() \
+                            and type(obj).__name__ != "MainWindow":
+                        offenders.append(type(obj).__name__)
+                except RuntimeError:
+                    pass                     # 生命周期尾部的 C++ 对象已亡
+            return False
+
+    gate = _OrphanShowGate()
+    app.installEventFilter(gate)
+    try:
+        bridge = LinkBridge()
+        win = MainWindow(bridge)
+        win.show()
+        app.processEvents()
+        built = 0
+        for i in range(reg.PAGE_COUNT):
+            win.goto_page(i)
+            app.processEvents()
+            if i in win.pages:
+                built += 1
+    finally:
+        app.removeEventFilter(gate)
+    check("T-OSa 翻遍所有页零孤儿顶层窗（修前 20 条）", not offenders,
+          "offenders=%r" % (offenders[:8],))
+    check("T-OSb 对照组：全部 %d 页都真的建出来（防空跑集假绿）"
+          % reg.PAGE_COUNT, built == reg.PAGE_COUNT,
+          "built=%d/%d" % (built, reg.PAGE_COUNT))
+    win.deleteLater()
+    app.processEvents()
+
+
 def m_remcfg_run_remote_settings():
     """远程设置段落入口（总回归调用它）。
 
@@ -22034,6 +23039,8 @@ def m_remcfg_run_remote_settings():
     # A-TOC 页内卡片目录二级折叠（T0~T5；2026-11-30，离屏，含本地/网络/
     # Web 三页的挂载与组数检查——它们在各自段没有合适的离屏挂点）。
     m_remcfg_part_a_toc(app)
+    # A-TOC-OS 翻页孤儿顶层窗门（2026-12-18 运行期闪窗根修回归锁）。
+    m_remcfg_part_a_toc_orphan_show(app)
     # A2 变频器参数卡（0x011B；假桥喂应答，不依赖真服务端——服务端由
     # 并行实现，B 段的 sim 服务端对 0x011B 回"未知命令"也能照常跑）。
     m_remcfg_part_a2_vfd_params(app)
@@ -29081,15 +30088,45 @@ def m_dosing_run():
         "hardware": "00002C01", "software": "00000102"})
     fpage.refresh()
     app.processEvents()
-    check("D3d 主读数行渲染（瞬时 2.27 单位 L/min；计量 0.217 单位 L）",
-          fpage._dosing_blocks["instant"].plain_text() == "2.27"
-          and fpage._dosing_blocks["instant"].unit_text() == "L/min"
+    # [2026-12-15 水量页瞬时/平均统一 L/h] timeUnit=0（分钟档）⇒ ×60：
+    # 2.27 L/min → 136.20 L/h、2.20 → 132.00 L/h，后缀固定 " L/h"；
+    # 累计量仍 L（体积）不动。
+    check("D3d 主读数行渲染（瞬时 2.27 L/min×60=136.20 L/h；计量 0.217 L）",
+          fpage._dosing_blocks["instant"].plain_text() == "136.20"
+          and fpage._dosing_blocks["instant"].unit_text().strip() == "L/h"
+          and fpage._dosing_blocks["avg"].plain_text() == "132.00"
+          and fpage._dosing_blocks["avg"].unit_text().strip() == "L/h"
           and fpage._dosing_blocks["dose"].plain_text() == "0.217"
-          and fpage._dosing_blocks["dose"].unit_text() == "L",
+          and fpage._dosing_blocks["dose"].unit_text().strip() == "L",
           "%s %s / %s %s" % (fpage._dosing_blocks["instant"].plain_text(),
                              fpage._dosing_blocks["instant"].unit_text(),
                              fpage._dosing_blocks["dose"].plain_text(),
                              fpage._dosing_blocks["dose"].unit_text()))
+    # [2026-12-15 K24 time_unit 两档] 小时档（timeUnit=1）已是 L/h ⇒ 原值
+    # 不再 ×60（与首页加药卡 G2g2b 同口径；本页此前只有分钟档用例）。
+    b2.model.dosing_flow.apply({
+        "online": True, "ready": True, "instant": 6.0, "avg": 5.0,
+        "dose": 0.217, "unit": 3, "unitText": "L", "timeUnit": 1})
+    fpage.refresh()
+    app.processEvents()
+    check("D3d2 timeUnit=1（小时档）⇒ 瞬时 6.00/平均 5.00 后缀 L/h（不×60）",
+          fpage._dosing_blocks["instant"].plain_text() == "6.00"
+          and fpage._dosing_blocks["instant"].unit_text().strip() == "L/h"
+          and fpage._dosing_blocks["avg"].plain_text() == "5.00"
+          and fpage._dosing_blocks["avg"].unit_text().strip() == "L/h",
+          "%s %s / %s %s" % (fpage._dosing_blocks["instant"].plain_text(),
+                             fpage._dosing_blocks["instant"].unit_text(),
+                             fpage._dosing_blocks["avg"].plain_text(),
+                             fpage._dosing_blocks["avg"].unit_text()))
+    # 还原分钟档在线帧（后续 D3e~D3g 依赖这份快照的 timeUnit/unitText）。
+    b2.model.dosing_flow.apply({
+        "online": True, "ready": True, "instant": 2.27, "avg": 2.2,
+        "dose": 0.217, "shift": 0.520, "total": 0.701, "unit": 3,
+        "unitText": "L", "timeUnit": 0, "price": 5.0, "coefficient": 1.0,
+        "pulse": 5000, "timestamp": 1733200000, "product": "K24-0114-2C01",
+        "hardware": "00002C01", "software": "00000102"})
+    fpage.refresh()
+    app.processEvents()
     check("D3e 参数行渲染（单价 5.00/单位 L/系数 1.000/脉冲 5000/"
           "时间单位 分钟）",
           fpage._dosing_blocks["price"].plain_text() == "5.00"
@@ -29269,6 +30306,29 @@ def m_dosing_run():
           proto.CMD_DOSING_VALVE_SNAPSHOT in sent2
           and abs((vpage.ctx.model.dosing_valve.pos or -1) - 66.0) < 0.01,
           "%s pos=%s" % ([hex(c) for c in sent2], vpage.ctx.model.dosing_valve.pos))
+
+    # ---- D4p/D4q 停用隐藏（2026-12-15 用户「加药调节阀禁用时隐藏卡片」）----
+    # 服务端停用该阀时发 text="已停用"（无独立 disabled 键，DV 走顶层键）；
+    # 客户端整块 teardown。恢复后 text 返回 "" ⇒ 下一帧自然建回。
+    vpage.ctx.model.dosing_valve.apply({
+        "online": False, "ready": False, "pos": 0.0, "deg": 0.0,
+        "target": -1, "targetDeg": -1, "state": 0, "text": "已停用",
+        "bus": "b", "unitId": 8, "raw": 0})
+    vpage.refresh()
+    app.processEvents()
+    check("D4p text=已停用 ⇒ 加药调节阀区块隐藏（dosing_section=None）",
+          vpage.dosing_section is None and vpage.dosing_card is None,
+          "%s" % (vpage.dosing_section,))
+    vpage.ctx.model.dosing_valve.apply({
+        "online": True, "ready": True, "pos": 25.0, "deg": 22.5,
+        "target": -1, "targetDeg": -1, "state": 2, "text": "",
+        "bus": "b", "unitId": 8, "raw": 2250})
+    vpage.refresh()
+    app.processEvents()
+    check("D4q 重新启用（text 恢复）⇒ 卡片自动建回",
+          vpage.dosing_section is not None
+          and isinstance(vpage.dosing_card, DosingValveCard),
+          "%s" % (type(vpage.dosing_card).__name__,))
 
     # ---------- D5 采集卡两行 ----------
     from hsfsrv_client.pages_other import RemoteSettingsPage

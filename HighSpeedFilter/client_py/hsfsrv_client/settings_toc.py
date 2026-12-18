@@ -374,8 +374,18 @@ class SettingsToc(object):
                 # [单组平铺 ⇒ 卡片常显 2026-12-10] 本页只有一组时没有
                 # 组按钮可开合 ⇒ 卡片必须常显，否则整列空白（旧口径默认
                 # 全收起是配折叠组用的）。
-                btn.setVisible(flat)           # [默认全收起 / 单组常显]
+                # [先收编再可见 2026-12-18 运行期闪窗根修] setVisible(True)
+                # 若发生在 addWidget（reparent）之前，对**无 parent** 的按钮
+                # 就是 show 一个顶层窗——Windows 带标题栏闪一下就消失（
+                # wintrace 实锤：首次建网络设置/Web 设置/远端拆页/运行控制
+                # 等单组页，各冒 3~4 个 80x25 的 QPushButton/_TocCardButton
+                # 顶层 Show，即用户看到的「弹一下就关、只有标题栏没内容的
+                # 小窗」；与 2026-12-09 ValveControlEditor 同族，拆页后单组
+                # 页变多才成批暴露——多组页 flat=False 走 setVisible(False)
+                # 不建窗）。→ 先 addWidget 收编，再 setVisible——从此只是
+                # 可见性。
                 tlay.addWidget(btn)
+                btn.setVisible(flat)           # [默认全收起 / 单组常显]
                 self._buttons.append((card, btn))
                 self._group_items.setdefault(gname, []).append(btn)
                 self._group_cards.setdefault(gname, []).append(short)

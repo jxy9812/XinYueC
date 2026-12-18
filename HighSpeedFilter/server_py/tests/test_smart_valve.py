@@ -13,12 +13,13 @@
      root/root → 0x011D 快照（count>=1）→ 0x011E 控制 pos=60 → 轮询直到
      pos 接近 60（10s 行程给 15s 超时）→ online/pos/target/state/健康条目
      （kind=9）都在 → 关服务。不依赖外部正在跑的服务。
-  D. 故障边沿（2026-12-03 故障报警补齐；假设备业务层 + 真 SmartValve
+  D. 故障边沿（2026-12-17 改为 30s 自愈门；假设备业务层 + 真 SmartValve
      对象，直接驱动 _watch_smart_valve_faults 控 now_ms）：健康首拍只记
-     基线；Fault 边沿 ⇒ TOPIC_AUTO_ALARM 帧（kind=设备故障、dev=9、文字
-     含 E 码）+ alarms 表一行（source=进水调节阀）+ 报警锁存；
-     faultStop=true ⇒ 全停（变频器/进水泵 DO/阀 DO）；同故障再拍不重报；
-     故障消失不解锁；clear_fault 解锁；faultStop=false ⇒ 只锁存不停设备。
+     基线；Fault 边沿 ⇒ 一条 TOPIC_AUTO_ALARM 帧（kind=设备故障、dev=9、
+     文字含 E 码）+ alarms 表一行（source=进水调节阀），但**不立即锁存**
+     （30s 自愈窗口内锁存不置位、设备照转）；持续 >30s（注入回拨 since
+     模拟）才 raise_fault 锁存，faultStop=true ⇒ 全停、false ⇒ 不停；
+     同故障再拍不重报；30s 内自愈清计时不锁存；30s 已锁存仍需人工复位。
   E. 0x0116 配置面（真 server + 真协议，端口 6311）：GET 含
      smart_valves{faultStop, items（只读回显，**每台带 pollMs**）}；SET
      faultStop=false 成功 + 落盘 + GET 回 false；未知键（items）明确拒
@@ -122,13 +123,18 @@ def section_a_config():
               and it.get("enabled") is True,
               "bus=%s unit=%s enabled=%s"
               % (it.get("bus"), it.get("unit"), it.get("enabled")))
-        check("A3 缺省周期/超时/陈旧 = 500/20000/5000",
+        # [2026-12-15 用户拍板 20s→30s] 缺省超时 30000（ZXQ 端点爬行慢）。
+        # 此前只改了 property 兜底 30000、字典缺省/load/save 三处仍是
+        # 20000 ⇒ 实际生效 20s；本条按「实际生效值」钉死 30000。
+        check("A3 缺省周期/超时/陈旧 = 500/30000/5000",
               cfg.smart_valve_poll_ms == 500
-              and cfg.smart_valve_move_timeout_ms == 20000
-              and cfg.smart_valve_stale_ms == 5000,
-              "%s/%s/%s" % (cfg.smart_valve_poll_ms,
-                            cfg.smart_valve_move_timeout_ms,
-                            cfg.smart_valve_stale_ms))
+              and cfg.smart_valve_move_timeout_ms == 30000
+              and cfg.smart_valve_stale_ms == 5000
+              and cfg.smart_valves.get("move_timeout_ms") == 30000,
+              "%s/%s/%s dict=%r" % (cfg.smart_valve_poll_ms,
+                                    cfg.smart_valve_move_timeout_ms,
+                                    cfg.smart_valve_stale_ms,
+                                    cfg.smart_valves.get("move_timeout_ms")))
         check("A3b 缺省条目带逐台 poll_ms=500",
               items and items[0].get("poll_ms") == 500,
               "%s" % (items[0].get("poll_ms") if items else None,))
@@ -187,7 +193,7 @@ def section_a_config():
         cfg3.load()
         sv = cfg3.smart_valves
         check("A9 非法 move/stale 回缺省（全组 poll_ms 照读不拒）",
-              sv["poll_ms"] == 5000 and sv["move_timeout_ms"] == 20000
+              sv["poll_ms"] == 5000 and sv["move_timeout_ms"] == 30000
               and sv["stale_ms"] == 5000,
               "%s" % ({k: sv[k] for k in ("poll_ms", "move_timeout_ms",
                                           "stale_ms")},))
@@ -846,8 +852,8 @@ def _port_open(port):
 
 
 # ===========================================================================
-#   D 段：故障边沿 ⇒ 报警（E 码 + dev=9）+ 锁存 + faultStop 停设备
-#           （2026-12-03 故障报警补齐；不走 485，直接驱动 watcher）
+#   D 段：故障边沿 ⇒ 报警（E 码 + dev=9）；30s 未恢复才锁存
+#           （2026-12-17 自愈口径；不走 485，直接驱动 watcher）
 # ===========================================================================
 
 class _FakeServer(object):
@@ -909,7 +915,7 @@ async def _sv_devices_up(business):
 
 
 def section_d_fault_edge():
-    print("D. 故障边沿：报警（E 码 + dev=9）+ 锁存 + faultStop 停设备")
+    print("D. 故障边沿：报警（E 码 + dev=9）+ 30s 未恢复才锁存")
     base = tempfile.mkdtemp(prefix="hsf_sv_fault_")
     try:
         _run(_d_fault_edge(base))
@@ -932,12 +938,13 @@ async def _d_fault_edge(base):
               == proto.KIND_SMART_VALVE
               and "E16 电压过低" in str(frames[0].get("text")),
               "%r" % (frames,))
+        check("D0a 边沿只报警不锁存（自愈口径，未到 30s）",
+              ctl.fault_latched is False,
+              "latched=%r" % (ctl.fault_latched,))
         await business._watch_smart_valve_faults(860)
         check("D0b 首拍报后基线=True（同一故障再拍不重报）",
               len(business.server.alarm_frames()) == 1,
               "frames=%d" % len(business.server.alarm_frames()))
-        ctl.clear_fault("D0 收尾解锁")
-        await asyncio.sleep(0.05)     # 让 D0 触发的全停任务落完，别污染 D2
         business.server.frames = []
         store_calls.clear()
 
@@ -950,7 +957,7 @@ async def _d_fault_edge(base):
               "frames=%r latched=%r"
               % (business.server.alarm_frames(), ctl.fault_latched))
 
-        # ---- D2 Fault 边沿（faultStop 缺省 true）⇒ 报警+锁存+全停 ----
+        # ---- D2 Fault 边沿（faultStop 缺省 true）⇒ 报警但不立即锁存 ----
         await _sv_devices_up(business)
         business.server.frames = []
         store_calls.clear()
@@ -964,32 +971,25 @@ async def _d_fault_edge(base):
               and frames[0].get(proto.KEY_AUTOALARM_DEV)
               == proto.KIND_SMART_VALVE,
               "%r" % (frames,))
-        check("D2b 文案含设备名 + E 码（E01 堵转）+「已停止设备」",
+        check("D2b 文案含设备名 + E 码（E01 堵转）+「已报警」",
               len(frames) == 1
               and "智能执行器1" in str(frames[0].get("text"))
               and "E01 堵转" in str(frames[0].get("text"))
-              and "已停止设备" in str(frames[0].get("text")),
+              and "已报警" in str(frames[0].get("text")),
               "%r" % (frames[0].get("text") if frames else None,))
         check("D2c alarms 表一行：source=进水调节阀 + text 含 E 码",
               len(store_calls) == 1 and store_calls[0][1] == "进水调节阀"
               and "E01 堵转" in str(store_calls[0][2]),
               "%r" % (store_calls,))
-        check("D2d 报警锁存已置位", ctl.fault_latched is True,
-              "latched=%r" % (ctl.fault_latched,))
-        # [全停是异步投递] raise_fault→stop→loop.create_task ⇒ 让事件
-        # 循环跑一圈动作才落地（同 test_protect D1d 口径）。
-        await asyncio.sleep(0.05)
-        check("D2e faultStop=true：变频器已停",
-              business.vfd._running is False,
-              "running=%r" % (business.vfd._running,))
-        check("D2f faultStop=true：进水泵 DO6 已清",
-              business.digital[0].do[6] == 0,
-              "do6=%r" % (business.digital[0].do[6],))
-        check("D2g faultStop=true：阀 1 DO0 已复位",
-              business.digital[0].do[0] == 0,
-              "do0=%r" % (business.digital[0].do[0],))
+        check("D2d 边沿不锁存（<30s 自愈窗口，设备照转）",
+              ctl.fault_latched is False
+              and business.vfd._running is True
+              and business.digital[0].do[6] == 1,
+              "latched=%r running=%r do6=%r"
+              % (ctl.fault_latched, business.vfd._running,
+                 business.digital[0].do[6]))
 
-        # ---- D3 边沿去重：同一故障挂着再拍 ⇒ 不重报 ----
+        # ---- D3 边沿去重：同一故障挂着再拍 ⇒ 不重报、不提前锁存 ----
         n_before = len(business.server.alarm_frames())
         await business._watch_smart_valve_faults(1010)
         check("D3 同一故障再拍不重报（不刷爆报警表）",
@@ -999,64 +999,115 @@ async def _d_fault_edge(base):
               % (n_before, len(business.server.alarm_frames()),
                  len(store_calls)))
 
-        # ---- D4 故障消失 ⇒ 不解锁（必须人工复位）----
+        # ---- D4 故障在 30s 内自愈 ⇒ 清计时、不锁存、不推恢复帧 ----
         n_before = len(business.server.alarm_frames())
         sv.state = proto.HsfValveState.Open
         sv.fault_text = ""
         await business._watch_smart_valve_faults(1020)
-        check("D4 故障消失：锁存仍在、不推恢复帧",
-              ctl.fault_latched is True
-              and len(business.server.alarm_frames()) == n_before,
-              "latched=%r before=%d after=%d"
+        check("D4 故障自愈：不锁存、不推恢复帧、计时清零",
+              ctl.fault_latched is False
+              and len(business.server.alarm_frames()) == n_before
+              and business._sv_fault_since.get(0, -1) == -1
+              and business._sv_fault_latched.get(0) is False,
+              "latched=%r before=%d after=%d since=%r"
               % (ctl.fault_latched, n_before,
-                 len(business.server.alarm_frames())))
+                 len(business.server.alarm_frames()),
+                 business._sv_fault_since.get(0)))
 
-        # ---- D5 人工复位（op=4 / 设备故障复位口径）⇒ 解锁 ----
-        ctl.clear_fault("设备故障复位")
+        # ---- D4b 故障持续 >30s（注入假时钟回拨 since）⇒ 才锁存+全停 ----
+        # 用真设备边沿造故障，再把 `_sv_fault_since` 回拨 31s（不动墙钟）
+        # 模拟"已挂 31s"，避免真睡 30s。
+        await _sv_devices_up(business)
+        business.server.frames = []
+        store_calls.clear()
+        sv.state = proto.HsfValveState.Fault
+        sv.fault_text = "E09 过力矩"
+        await business._watch_smart_valve_faults(1100)
+        # 边沿帧只有一条；把 since 回拨到 31s 前，再拍触发锁存。
+        business._sv_fault_since[0] = business._now_ms() - 31000
+        await business._watch_smart_valve_faults(1110)
+        check("D4b 故障持续 >30s ⇒ 才锁存（不重复报警）",
+              ctl.fault_latched is True
+              and business._sv_fault_latched.get(0) is True
+              and len(business.server.alarm_frames()) == 1,
+              "latched=%r frames=%d"
+              % (ctl.fault_latched, len(business.server.alarm_frames())))
+        await asyncio.sleep(0.05)
+        check("D4c faultStop=true：变频器已停 / 进水泵 DO6 清 / 阀 1 DO0 清",
+              business.vfd._running is False
+              and business.digital[0].do[6] == 0
+              and business.digital[0].do[0] == 0,
+              "running=%r do6=%r do0=%r"
+              % (business.vfd._running, business.digital[0].do[6],
+                 business.digital[0].do[0]))
+        # 30s 已锁存后恢复：控制器锁存仍在（需人工复位），计时标志清。
+        sv.state = proto.HsfValveState.Open
+        sv.fault_text = ""
+        await business._watch_smart_valve_faults(1120)
+        check("D4d 30s 已锁存后恢复：仍锁存需人工复位、计时标志清",
+              ctl.fault_latched is True
+              and business._sv_fault_latched.get(0) is False
+              and business._sv_fault_since.get(0, -1) == -1,
+              "latched=%r sv_latched=%r since=%r"
+              % (ctl.fault_latched, business._sv_fault_latched.get(0),
+                 business._sv_fault_since.get(0)))
+        ctl.clear_fault("D4 收尾人工复位")
         check("D5 clear_fault 后锁存解除", ctl.fault_latched is False)
 
-        # ---- D6 faultStop=false ⇒ 只锁存 + 报警，不停设备 ----
+        # ---- D6 faultStop=false ⇒ 30s 到点只锁存 + 报警（边沿已报）----
         cfg.smart_valves["fault_stop"] = False       # watcher 每拍读 cfg
         await _sv_devices_up(business)               # 设备重新"在动"
         business.server.frames = []
+        store_calls.clear()
         sv.state = proto.HsfValveState.Fault         # Open→Fault 新边沿
         sv.fault_text = "E03 缺相"
-        await business._watch_smart_valve_faults(1100)
+        await business._watch_smart_valve_faults(1200)
         frames = business.server.alarm_frames()
-        check("D6 只报警：帧仍有 + 文案「仅报警锁存」+ E 码",
+        check("D6 只报警：帧仍有 + 文案「已报警」+ E 码",
               len(frames) == 1
               and frames[0].get(proto.KEY_AUTOALARM_DEV)
               == proto.KIND_SMART_VALVE
               and "E03 缺相" in str(frames[0].get("text"))
-              and "仅报警锁存" in str(frames[0].get("text")),
+              and "已报警" in str(frames[0].get("text")),
               "%r" % (frames,))
-        check("D6b 只报警路径锁存仍置位", ctl.fault_latched is True)
+        check("D6b 边沿不锁存（<30s 窗口）", ctl.fault_latched is False)
         await asyncio.sleep(0.05)
-        check("D6c faultStop=false：变频器未被动",
-              business.vfd._running is True,
-              "running=%r" % (business.vfd._running,))
-        check("D6d faultStop=false：进水泵 DO6 未被清",
-              business.digital[0].do[6] == 1,
-              "do6=%r" % (business.digital[0].do[6],))
-        check("D6e faultStop=false：阀 1 DO0 未被复位",
-              business.digital[0].do[0] == 1,
-              "do0=%r" % (business.digital[0].do[0],))
-        check("D6f alarms 表仍新增一行（source=进水调节阀）",
+        check("D6c faultStop=false：设备未被停（边沿阶段）",
+              business.vfd._running is True
+              and business.digital[0].do[6] == 1
+              and business.digital[0].do[0] == 1,
+              "running=%r do6=%r do0=%r"
+              % (business.vfd._running, business.digital[0].do[6],
+                 business.digital[0].do[0]))
+        # 回拨 since 到 31s 前触发 30s 锁存（faultStop=false ⇒ 不停设备）
+        business._sv_fault_since[0] = business._now_ms() - 31000
+        await business._watch_smart_valve_faults(1210)
+        check("D6d 30s 到点：锁存置位、按 faultStop=false 不停设备",
+              ctl.fault_latched is True
+              and business.vfd._running is True
+              and business.digital[0].do[6] == 1
+              and len(business.server.alarm_frames()) == 1,
+              "latched=%r running=%r do6=%r frames=%d"
+              % (ctl.fault_latched, business.vfd._running,
+                 business.digital[0].do[6], len(business.server.alarm_frames())))
+        check("D6e alarms 表仍只有边沿那一行（source=进水调节阀）",
               any(s == "进水调节阀" and "E03 缺相" in str(t)
-                  for (_k, s, t, _d) in store_calls),
+                  for (_k, s, t, _d) in store_calls)
+              and len(store_calls) == 1,
               "%r" % (store_calls,))
+        ctl.clear_fault("D6 收尾人工复位")
 
         # ---- D7 停用项占位（None）跳过，不带死调用方 ----
         business.smart_valves = [None]
-        await business._watch_smart_valve_faults(1200)
+        await business._watch_smart_valve_faults(1300)
         check("D7 停用项（None 占位）跳过不炸、锁存不受影响",
-              ctl.fault_latched is True,
+              ctl.fault_latched is False,
               "latched=%r" % (ctl.fault_latched,))
 
         # ---- D8 watcher 内部异常被兜住（不外抛，别把 tick 带死）----
-        sv.state = proto.HsfValveState.Open          # 先回健康再造新边沿
-        await business._watch_smart_valve_faults(1250)
         business.smart_valves = [sv]
+        sv.state = proto.HsfValveState.Open          # 先回健康再造新边沿
+        await business._watch_smart_valve_faults(1350)
 
         async def _boom(*_a, **_k):
             raise RuntimeError("注入：发布链路炸了")
@@ -1066,7 +1117,7 @@ async def _d_fault_edge(base):
         sv.fault_text = "E06 丢信"
         ok = True
         try:
-            await business._watch_smart_valve_faults(1300)
+            await business._watch_smart_valve_faults(1400)
         except Exception as exc:                     # noqa: BLE001
             ok = False
             check("D8 发布链路异常外抛", False, "%r" % (exc,))
@@ -1436,6 +1487,214 @@ def section_f_per_device_poll():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def section_g_auto_running_zxq_fault():
+    """G 段：**自动模式运行中** ZXQ 故障 + faultStop=false（2026-12-15 补洞）。
+
+    [用户口径（2026-12-15）]
+      · faultStop=false：错误码故障**只报警 + 锁存**，不停泵/不停模式；
+        阀**保持原位**（设备层故障期冻结计时，不写 1999 关到 0）；
+        自动模式**继续运行**；
+      · 撤码（错误码回 0）：报警锁存**仍在**（必须人工复位），阀恢复正常；
+      · 容差 1.0 + 超时 30s（缺省 30000）：10s 行程到位不会被误判超时。
+
+    [为什么补在 e2e] 之前 C 段只测了 faultStop 缺省 true（全停 → 阀关 0），
+    D 段只直接调 watcher（无自动序列）；**运行中只报警不停、模式继续、
+    撤码恢复**这条组合是本次实锅（"阀自己关到 0 / 自动模式停摆"）的正面
+    锁，且走真 sim + 真协议（0x011E 控制 / 0x011D 快照 / CMD_RUN_MODE）。
+    """
+    print("G. 自动运行中 ZXQ 故障 + faultStop=false（真 sim 端到端）")
+    base = tempfile.mkdtemp(prefix="hsf_sv_auto_zxq_")
+    log = []
+    errors = []
+    port_holder = [0]
+    holder = {"model": None, "sv": None, "business": None}
+
+    def scenario():
+        try:
+            port = port_holder[0]
+            deadline = time.time() + 15.0
+            while time.time() < deadline and not _port_open(port):
+                time.sleep(0.1)
+            c = Client("127.0.0.1", port)
+            c.hello()
+            ok, info = c.login("root", "root")
+            if not ok:
+                raise RuntimeError("root 登录失败：%s" % (info,))
+
+            def q():
+                r = c.request(proto.CMD_RUN_MODE, b"", wait=5.0)
+                return r[1] if r else {}
+
+            # 订阅报警事件流（事件流非周期遥测——不订收不到帧）
+            c._send(proto.MSGCLASS_SUBSCRIBE,
+                    proto.TOPIC_AUTO_ALARM & 0xFFFF, proto.DATATYPE_RAW,
+                    proto.pack_topic(proto.TOPIC_AUTO_ALARM))
+
+            # ---- 配置：产水模式开进水调节阀（ZXQ）+ 进水泵 + 搅拌泵 ----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": proto.CFG_SECTION_AUTO,
+                "modes": {"produce": {
+                    "devices": ["valve1", "stirPump", "inletPump",
+                                "inletValve"],
+                    "stirRpm": 720, "stirReverse": False,
+                    "valveControl": {"inletValve": {
+                        "mode": "fixed", "openPct": 50.0}}}}}), wait=8.0)
+            check("G1 auto 配置（产水含进水调节阀 fixed 50%）ok",
+                  r is not None and r[1].get(proto.KEY_OK) is True,
+                  "%s" % (r[1] if r else None,))
+            r = c.request(proto.CMD_RUN_MODE, bson.encode({"mode": 1}),
+                          wait=5.0)
+            check("G2 切自动模式 ok", r is not None and r[1].get("ok") is True,
+                  "%s" % (r[1] if r else None,))
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": True, proto.KEY_AUTO_MODE: "produce"}), wait=8.0)
+            check("G3 启动产水 ok", r is not None and r[1].get("ok") is True,
+                  "%s" % (r[1] if r else None,))
+            # 等进入运行相
+            phase = ""
+            deadline = time.time() + 20.0
+            while time.time() < deadline:
+                st = q()
+                phase = str(st.get(proto.KEY_AUTO_PHASE) or "")
+                if phase == "running":
+                    break
+                time.sleep(0.3)
+            check("G4 进入运行相（阀相/泵相已过）", phase == "running",
+                  "phase=%s" % phase)
+            # 等进水调节阀收到目标（fixed 50%）且走过一段
+            sv = holder.get("sv")
+            tgt = getattr(sv, "_cmd_target", None) if sv else None
+            check("G5 自动模式已驱动调节阀（目标 50%）",
+                  tgt is not None and abs(float(tgt) - 50.0) < 1.0,
+                  "target=%r" % tgt)
+            model = holder.get("model")
+            # 等阀到位（10s 行程给 20s；用 q() 兼保活）
+            pos = None
+            deadline = time.time() + 20.0
+            while time.time() < deadline:
+                if model is not None:
+                    pos = model.pos
+                    if pos is not None and abs(float(pos) - 50.0) <= 1.0:
+                        break
+                q()
+                time.sleep(0.3)
+            check("G6 调节阀到位 50%（容差 1.0；缺省 30s 超时未误判）",
+                  pos is not None and abs(float(pos) - 50.0) <= 1.0,
+                  "pos=%r" % pos)
+
+            # ---- 注入错误码 16（现场同款）----
+            model.error_code = 16
+            alarm = None
+            deadline = time.time() + 10.0
+            while time.time() < deadline and alarm is None:
+                c.pump(0.1)
+                for (topic, adoc, _t) in c.publishes:
+                    if topic == proto.TOPIC_AUTO_ALARM \
+                            and "ZXQ错误码 16" in str(adoc.get("text") or ""):
+                        alarm = adoc
+                q()
+                time.sleep(0.1)
+            check("G7 故障边沿 → 报警帧带原码「ZXQ错误码 16」（dev=9）",
+                  alarm is not None
+                  and alarm.get(proto.KEY_AUTOALARM_DEV)
+                  == proto.KIND_SMART_VALVE,
+                  "%r" % (alarm,))
+            # [30s 自愈门 2026-12-17] faultStop=false：边沿只报警，
+            # 3s 远未到 30s ⇒ 不锁存（autoFault=false），模式继续、设备未停。
+            st = q()
+            check("G8 faultStop=false：30s 内不锁存（autoFault=false）",
+                  st.get(proto.KEY_AUTO_FAULT) is False, "%r" % st)
+            # 故障持续 3s（> 1s 采样）→ 阀未被写 1999、位仍 ~50
+            time.sleep(3.0)
+            regs = model.read(3, 0, 4) if model is not None else []
+            check("G9 故障期间阀保持原位（设定寄存器 != 1999，不关到 0）",
+                  bool(regs) and regs[2] != 1999
+                  and abs(float(model.pos) - 50.0) <= 1.5,
+                  "regs=%r pos=%r" % (regs, getattr(model, "pos", None)))
+            # 自动模式继续运行：相位仍 running、变频器仍在转
+            st = q()
+            biz = holder.get("business")
+            check("G10 自动模式继续运行（autoPhase=running + 变频器仍转）",
+                  st.get(proto.KEY_AUTO_PHASE) == "running"
+                  and biz is not None
+                  and bool(getattr(biz.vfd, "is_running", lambda: False)()),
+                  "st=%r" % ({k: st.get(k) for k in (
+                      proto.KEY_AUTO_PHASE, proto.KEY_AUTO_RUNNING,
+                      proto.KEY_AUTO_FAULT)},))
+
+            # ---- 撤码（error_code=0）：锁存仍在（必须人工复位），阀恢复 ----
+            model.error_code = 0
+            time.sleep(1.2)
+            rr = c.request(proto.CMD_SMART_VALVE_SNAPSHOT, b"", wait=5.0)
+            s0 = (rr[1] if rr else {}) or {}
+            check("G11 撤码：errorCode=0 且出 Fault（阀恢复工作能力）",
+                  s0.get("s0_errorCode") == 0
+                  and s0.get("s0_state") != int(proto.HsfValveState.Fault),
+                  "s0_err=%r state=%r" % (s0.get("s0_errorCode"),
+                                          s0.get("s0_state")))
+            st = q()
+            check("G12 30s 内自愈：不锁存（autoFault=false），自动继续运行",
+                  st.get(proto.KEY_AUTO_FAULT) is False
+                  and st.get(proto.KEY_AUTO_PHASE) == "running",
+                  "st=%r" % ({k: st.get(k) for k in (
+                      proto.KEY_AUTO_PHASE, proto.KEY_AUTO_FAULT)},))
+            # 人工复位（op=4）→ 清锁存；停止 → 干净收尾
+            c.request(proto.CMD_AUTO_CONTROL, bson.encode({"op": 2}),
+                      wait=5.0)
+            c.request(proto.CMD_AUTO_CONTROL, bson.encode({"op": 4}),
+                      wait=5.0)
+            st = q()
+            check("G13 停止 + 复位：报警锁存解除",
+                  st.get(proto.KEY_AUTO_FAULT) is False,
+                  "st=%r" % ({k: st.get(k) for k in (
+                      proto.KEY_AUTO_FAULT, proto.KEY_AUTO_PHASE)},))
+            c.close()
+        except Exception as exc:                    # noqa: BLE001
+            errors.append("%s\n%s" % (exc, traceback.format_exc()))
+
+    async def main():
+        cfg, business, server = await _spin(
+            base, log.append,
+            sv_items=[{"name": "进水调节阀", "bus": "b", "unit": 6,
+                       "enabled": True, "poll_ms": 500,
+                       "protocol": "zxq"}])
+        cfg.smart_valves["fault_stop"] = False     # 用户口径：只报警不停
+        errors_holder = errors
+        port_holder[0] = server.port
+        holder["sv"] = (business.smart_valves[0]
+                        if business.smart_valves else None)
+        holder["business"] = business
+        # 等首拍把虚拟模型挂上（master 懒建）
+        deadline = time.time() + 6.0
+        while time.time() < deadline and holder["model"] is None:
+            mst = getattr(holder["sv"], "_master", None) if holder["sv"] else None
+            mdl = mst.models.get(6) if mst is not None else None
+            if isinstance(mdl, virtualdev.VirtualZxqSmartValve):
+                holder["model"] = mdl
+                break
+            await asyncio.sleep(0.05)
+        check("G0 装配：protocol=zxq → ZxqSmartValve + 虚拟模型在位",
+              isinstance(holder["sv"], devices.ZxqSmartValve)
+              and isinstance(holder["model"],
+                             virtualdev.VirtualZxqSmartValve),
+              "%s / %s" % (type(holder["sv"]).__name__,
+                           type(holder["model"]).__name__))
+        th = threading.Thread(target=scenario, name="sv-auto-zxq")
+        th.start()
+        while th.is_alive():
+            await asyncio.sleep(0.02)
+        th.join()
+        await business.stop_polling()
+        await server.stop()
+        if errors_holder:
+            raise RuntimeError(errors_holder[0])
+
+    try:
+        asyncio.run(main())
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def main():
     print("=" * 70)
     print("  智能执行器（485）服务端回归")
@@ -1446,6 +1705,7 @@ def main():
     section_d_fault_edge()
     section_e_config_protocol()
     section_f_per_device_poll()
+    section_g_auto_running_zxq_fault()
     print("\n汇总：PASS %d / FAIL %d" % (PASS, FAIL))
     return 0 if FAIL == 0 else 1
 

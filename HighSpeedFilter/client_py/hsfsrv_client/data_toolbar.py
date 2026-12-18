@@ -198,6 +198,11 @@ class CheckRow(QWidget):
         · 对外 API 与 QCheckBox 同名（``isChecked`` / ``setChecked`` /
           ``toggled`` 信号 / ``text``）⇒ 既有调用方与回归锁不用改。
 
+    [禁用态 2026-12-18] ``enabled=False`` 的行 = **置灰占位**：方框/对勾/
+        文字全用边框灰绘制、鼠标事件忽略（点不动）、光标回箭头——
+        自动模式「启动设备」里"配置已勾选但设备已被禁用"的存量条目用
+        它占位（勾选态保留 → 载荷不丢，用户看得见为什么这一项改不了）。
+
     [尺寸]
         行高 34px（与 MultiCheckCombo.ITEM_H 同口径，触摸屏够点）；
         方框 17×17（与主题 QSS 的 ``::indicator`` 尺寸一致），
@@ -218,15 +223,17 @@ class CheckRow(QWidget):
     #: 文字字号（px；沿用原浮层 QSS 的 font-size: 22px）。
     FONT_PX = 22
 
-    def __init__(self, label, checked=False, parent=None):
+    def __init__(self, label, checked=False, parent=None, enabled=True):
         QWidget.__init__(self, parent)
         self._label = str(label)
         self._checked = bool(checked)
+        self._enabled = bool(enabled)
         self._hover = False
         self.setMouseTracking(True)
-        self.setAttribute(Qt.WA_Hover, True)
+        self.setAttribute(Qt.WA_Hover, self._enabled)
         self.setMinimumHeight(self.ROW_H)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setCursor(Qt.ArrowCursor if not self._enabled
+                       else Qt.PointingHandCursor)
         f = QFont(self.font())
         f.setPixelSize(self.FONT_PX)
         self.setFont(f)
@@ -256,6 +263,11 @@ class CheckRow(QWidget):
 
     # ---- 交互 ----
     def mousePressEvent(self, event):
+        # [禁用行点不动] 置灰占位行不吃点击（连勾选翻转都不发生）；
+        # event 仍 accept 掉，不让穿透到浮层。
+        if not self._enabled:
+            event.accept()
+            return
         if event.button() == Qt.LeftButton:
             self.setChecked(not self._checked)
         event.accept()
@@ -272,8 +284,17 @@ class CheckRow(QWidget):
 
     # ---- 绘制 ----
     def _colors(self):
-        """(框底, 框线, 对勾, 文字) —— 取当前主题的令牌。"""
+        """(框底, 框线, 对勾, 文字) —— 取当前主题的令牌。
+
+        [禁用行置灰] enabled=False 时框线/对勾/文字一律用边框灰（不碰
+        强调色，也不吃 hover 高亮——见 paintEvent 的 border_clr 分支），
+        看上去就是"这一项灰着、点不动"。
+        """
         tok = (theme.current_theme() or {}).get("tokens") or {}
+        if not self._enabled:
+            gray = tok.get("border", theme.CLR_BORDER)
+            return (tok.get("white", theme.CLR_WHITE),
+                    gray, gray, gray)
         return (tok.get("white", theme.CLR_WHITE),
                 tok.get("accent_line", theme.CLR_ACCENT_LINE),
                 tok.get("accent_fill", theme.CLR_ACCENT_FILL),
@@ -284,7 +305,7 @@ class CheckRow(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         bg, accent_line, accent_fill, text_clr = self._colors()
         tok = (theme.current_theme() or {}).get("tokens") or {}
-        border_clr = accent_fill if self._hover else \
+        border_clr = accent_fill if (self._hover and self._enabled) else \
             tok.get("border", theme.CLR_BORDER)
         # 背景铺一层（浮层底色）——否则重绘时旧像素会残留。
         p.fillRect(self.rect(), QColor(bg))
@@ -363,7 +384,8 @@ class MultiCheckCombo(QPushButton):
     POPUP_MAX_H = 420
 
     def __init__(self, items, all_text="全部列", parent=None,
-                 initial="none", min_checked=0, empty_text=None):
+                 initial="none", min_checked=0, empty_text=None,
+                 checked_flags=None, locked_flags=None, values=None):
         """:param initial: "none"=全不勾 / "all"=全勾（列显示用后者）
         :param min_checked: 至少保留几个勾选（0 = 允许全不勾）
         :param empty_text: 全不勾时的按钮文字（None = 沿用 all_text）。
@@ -372,21 +394,46 @@ class MultiCheckCombo(QPushButton):
         是 all_text（旧逻辑共用一个兜底），两种状态在按钮上无法区分——
         自动模式配置的「启动设备」需要"未选择 / 全部设备 / 具名列表"三种
         可辨状态，故给空选一个独立文案；不传时行为与旧版逐字一致。
+
+        [逐条勾选/锁定 2026-12-18] ``checked_flags`` / ``locked_flags`` /
+        ``values`` 与 items **等长**平行列表（长度不符整体忽略，退回旧
+        口径——旧调用方一个都不用改）：
+          · checked_flags: 逐条初始勾选态（None = 沿用 initial 的全勾/
+            全不勾）；
+          · locked_flags: 逐条**锁定**——条目恒勾选且用户改不了（浮层里
+            置灰、点不动；"配置里已勾选但设备已被禁用"的存量占位）；
+          · values: 每条的业务 id（``checked_values()`` 返回勾选项的
+            id 而不是显示名；None = 用显示名兜底，旧用法不受影响）。
         """
         QPushButton.__init__(self, parent)
         self._all_text = all_text
         self._empty_text = empty_text
         self._min_checked = max(0, int(min_checked))
         self._labels = [str(t) for t in items]
+        self._locked = [False] * len(self._labels)
+        if (locked_flags is not None
+                and len(locked_flags) == len(self._labels)):
+            self._locked = [bool(x) for x in locked_flags]
+        self._values = None
+        if values is not None and len(values) == len(self._labels):
+            self._values = [v for v in values]
         self._checked = [initial == "all"] * len(self._labels)
+        if (checked_flags is not None
+                and len(checked_flags) == len(self._labels)):
+            self._checked = [bool(x) for x in checked_flags]
+        # [锁定条目恒勾选] 占位条目的存在意义就是"这个禁用设备还在配置
+        # 里勾着" ⇒ 锁定必然勾选（checked_flags 里写 False 也被抬成 True）。
+        self._checked = [on or lk
+                         for on, lk in zip(self._checked, self._locked)]
         self._text_view = MultiCheckCombo._ReadOnlyText(self)
         self._syncing = False
         #: 保留 `_model` 兼容旧调用方/测试（QStandardItemModel，勾选态同步）。
         self._model = QStandardItemModel(self)
-        for text in self._labels:
+        for i, text in enumerate(self._labels):
             item = QStandardItem(text)
             item.setCheckable(True)
-            item.setCheckState(Qt.Checked if initial == "all" else Qt.Unchecked)
+            item.setCheckState(Qt.Checked if self._checked[i]
+                               else Qt.Unchecked)
             self._model.appendRow(item)
         self._model.itemChanged.connect(self._on_model_item_changed)
         self._popup = None
@@ -433,6 +480,64 @@ class MultiCheckCombo(QPushButton):
         self._sync_text()
         return True
 
+    def set_items(self, items, values=None, checked_flags=None,
+                  locked_flags=None):
+        """整体替换条目（**项数可变**）：重建文字/勾选/锁定/值并刷汇总。
+
+        [与 set_labels 的分工] set_labels 只改名不改条目（趋势图例）；
+        这里是"选项集合本身变了"——自动模式「启动设备」按服务端配置的
+        设备启停重建可选清单（禁用设备从列表里去掉、配置里已勾选的禁用
+        设备以锁定占位条目追加在尾部）。旧调用方不用它，行为不变。
+
+        :param values: 与 items 平行的业务 id（None = 用显示名兜底）；
+        :param checked_flags: 逐条初始勾选（None = 全不勾）；
+        :param locked_flags: 逐条锁定（None = 无锁定；锁定恒勾选）。
+        """
+        labels = [str(t) for t in items]
+        locked = [False] * len(labels)
+        if (locked_flags is not None and len(locked_flags) == len(labels)):
+            locked = [bool(x) for x in locked_flags]
+        vals = None
+        if values is not None and len(values) == len(labels):
+            vals = [v for v in values]
+        checked = [False] * len(labels)
+        if (checked_flags is not None and len(checked_flags) == len(labels)):
+            checked = [bool(x) for x in checked_flags]
+        checked = [on or lk for on, lk in zip(checked, locked)]
+        # 浮层若开着，旧条目的勾选框已过期 → 直接收起（下次点开重建）。
+        self._close_popup()
+        self._syncing = True
+        try:
+            self._model.itemChanged.disconnect(self._on_model_item_changed)
+        except (TypeError, RuntimeError):
+            pass
+        try:
+            self._labels = labels
+            self._locked = locked
+            self._values = vals
+            self._checked = checked
+            self._model.clear()
+            for i, text in enumerate(labels):
+                item = QStandardItem(text)
+                item.setCheckable(True)
+                item.setCheckState(Qt.Checked if checked[i]
+                                   else Qt.Unchecked)
+                self._model.appendRow(item)
+        finally:
+            self._model.itemChanged.connect(self._on_model_item_changed)
+            self._syncing = False
+        self._sync_text()
+
+    def checked_values(self):
+        """勾中条目的业务 id 列表（按条目顺序；未传 values = 显示名兜底）。
+
+        [为什么有它] 条目集合是**过滤过的**（禁用设备不在列表里）⇒ 调用
+        方不能再用"勾选下标 ↔ proto 全表下标"的老映射——由控件自己报
+        每条的身份，调用方不再各自维护平行数组（会漂）。
+        """
+        vals = self._values if self._values is not None else self._labels
+        return [vals[i] for i, on in enumerate(self._checked) if on]
+
     # ---- 勾选状态 ----
 
     def _on_model_item_changed(self, _item):
@@ -441,12 +546,25 @@ class MultiCheckCombo(QPushButton):
             return
         self._checked = [self._model.item(i).checkState() == Qt.Checked
                          for i in range(self._model.rowCount())]
+        changed = False
+        # [锁定条目恒勾选] 绕过 _set_checked 的改动（外部直改 model）也
+        # 不能把锁定项解勾——回弹 model 再同步一次。
+        for i, lk in enumerate(self._locked):
+            if lk and not self._checked[i]:
+                self._checked[i] = True
+                changed = True
+        if changed:
+            self._push_model()
         self._sync_text()
         self._refresh_popup_checks()
 
     def _set_checked(self, index, checked):
-        """改单项勾选（受 min_checked 约束）。返回是否真的改了。"""
+        """改单项勾选（受 min_checked 与锁定约束）。返回是否真的改了。"""
         if 0 <= index < len(self._checked):
+            # [锁定项不可改] 占位条目只用来保住"配置里还勾着"的事实，
+            # 用户点它（浮层置灰行）也到不了这里，保险再拦一道。
+            if self._locked[index]:
+                return False
             if not checked and self._min_checked:
                 # [至少留一列] 不允许把最后一列也取消：表格会变成空表头，
                 # 用户看着像界面坏了。直接忽略这次点击（勾选态不变）。
@@ -482,16 +600,24 @@ class MultiCheckCombo(QPushButton):
         [与 _set_checked 的分工] 后者是单项翻转（受 min_checked 约束）；
         这里是"整体回显"语义——服务端下发的配置就是事实，不再叠加
         min_checked 的保护性拦截。
+        [锁定条目恒勾选] 回显下标集不含锁定项也不解勾（占位条目的勾选
+        态来自"配置里确实勾着"，不受本次回显影响）。
         """
         want = set(int(i) for i in indexes)
-        self._checked = [i in want for i in range(len(self._labels))]
+        self._checked = [(i in want) or self._locked[i]
+                         for i in range(len(self._labels))]
         self._push_model()
         self._sync_text()
 
     def clear_all(self):
-        """全部取消。**受 min_checked 约束**：留不下就保留开头几项。"""
+        """全部取消。**受 min_checked 约束**：留不下就保留开头几项。
+
+        [锁定条目恒勾选] clear_all 也清不掉锁定占位（它们不在可选集合
+        里，"全清"语义只作用于用户能改的条目）。
+        """
         keep = self._min_checked
-        self._checked = [i < keep for i in range(len(self._labels))]
+        self._checked = [(i < keep) or self._locked[i]
+                         for i in range(len(self._labels))]
         self._push_model()
         self._sync_text()
 
@@ -569,7 +695,10 @@ class MultiCheckCombo(QPushButton):
             # [指示器自绘 2026-11-17] 用 CheckRow 而不是 QCheckBox：QSS 给
             # ::indicator 设了边框/底色后 Qt 不再画原生指示器 ⇒ 勾选态只剩
             # 空方框，用户看着像"没选上"（用户实报）。CheckRow 自绘方框+对勾。
-            cb = CheckRow(label, self._checked[i])
+            # [锁定条目置灰 2026-12-18] enabled=False = 点不动的灰行
+            # （"配置里已勾选但设备已禁用"的存量占位）。
+            cb = CheckRow(label, self._checked[i],
+                          enabled=not self._locked[i])
             # 点击只改勾选，**不收 popup、不动任何"当前项"**
             cb.toggled.connect(
                 lambda on, idx=i: self._on_check_toggled(idx, on))

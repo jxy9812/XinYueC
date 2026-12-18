@@ -1366,16 +1366,24 @@ class DosingFlowState(object):
     [缺键 ≠ 0] info 类键（product/hardware/software）服务端首拍没读到时会
     缺发 ⇒ None（界面显示 "--"），不是空串——"没读到"与"读到为空"分开。
     数值键解析走 _f_or_none（bool 不算数值），坏值按"无数据"。
+    [doseAmount 2026-12-14] 历史锚定加药量显示值（服务端三分支都发；
+    老服务端缺键 → None，显示回落旧口径 total）。
     """
 
     def __init__(self):
         self.online = False
         self.ready = False
+        #: 是否被停用（采集开关关；服务端 disabled 键恒发，老服务端缺键=False）。
+        self.disabled = False
         self.instant = None          #: 瞬时流速（L/min）
         self.avg = None              #: 平均流速
         self.dose = None             #: 计量值
         self.shift = None            #: 班累
         self.total = None            #: 总累
+        #: 主界面加药量显示值（历史锚定；None = 未知/老服务端）。
+        self.dose_amount = None
+        #: 加药量单位文本（取自服务端最新历史 dosing_total_unit）。
+        self.dose_amount_unit = ""
         self.unit = 0                #: 单位码（proto §0：1..7）
         self.unit_text = ""          #: 单位文案（服务端转好）
         self.time_unit = 0           #: 0=分钟 1=小时
@@ -1407,21 +1415,26 @@ class DosingFlowState(object):
     def apply(self, doc):
         self.online = bool(doc.get(proto.KEY_DF_ONLINE, False))
         self.ready = bool(doc.get(proto.KEY_DF_READY, False))
+        # [2026-12-14] 停用位（服务端恒发；老服务端缺键=False）。加药卡
+        # 靠它区分「停用」（不提示）与「真离线」（提示失联）。
+        self.disabled = bool(doc.get(proto.KEY_DF_DISABLED, False))
         # [2026-12-07 离线帧不冒充真值] 服务端未在线/停用时只回状态键
-        # （online/ready/bus/unitId/text，见 server app.py _dosing_flow_doc），
-        # 不带 price/unit/coefficient/... 等值键。判据 = 快照确实带参数值键：
-        # 只有全量帧才置 known=True 并更新值；光有 online/status 的离线帧
-        # 必须保留旧值/known（不清零、也不把缺省 0/1.000/0 铺进控件冒充真值）。
-        _value_keys = (
-            proto.KEY_DF_INSTANT, proto.KEY_DF_AVG, proto.KEY_DF_DOSE,
-            proto.KEY_DF_SHIFT, proto.KEY_DF_TOTAL, proto.KEY_DF_UNIT,
-            proto.KEY_DF_TIME_UNIT, proto.KEY_DF_PRICE,
-            proto.KEY_DF_COEFFICIENT, proto.KEY_DF_PULSE,
-            proto.KEY_DF_TIMESTAMP,
-        )
-        _has_values = any(_k in doc for _k in _value_keys)
-        if _has_values:
-            # 全量帧（周期推送/快照应答/写后回读）→ 行为与旧版一致：整体重解析。
+        # （online/ready/bus/unitId/text，见 server app.py _dosing_flow_doc）。
+        # 光有 online/status 的离线帧必须保留旧值/known（不清零、也不把
+        # 缺省 0/1.000/0 铺进控件冒充真值）。
+        # [2026-12-14 两类值帧分开] 服务端停用分支现在也带 instant（主界面
+        # 显示口径：计量泵换算流量）——它是**部分帧**（只有显示值、没有
+        # K24 参数）：只重解析带的键（参数保留，known 不动）；带**参数键**
+        # 的才是真全量帧（在线读数与 0x0122 写后回读）：整体重解析 +
+        # known=True（缺键=None 的旧口径不变）。
+        _flow_keys = ("instant", "avg", "dose", "shift", "total")
+        _param_keys = (proto.KEY_DF_UNIT, proto.KEY_DF_TIME_UNIT,
+                       proto.KEY_DF_PRICE, proto.KEY_DF_COEFFICIENT,
+                       proto.KEY_DF_PULSE, proto.KEY_DF_TIMESTAMP)
+        _has_params = any(_k in doc for _k in _param_keys)
+        _has_values = _has_params or any(_k in doc for _k in _flow_keys)
+        if _has_params:
+            # 全量帧（周期推送/快照应答/写后回读）→ 整体重解析（缺键=None）。
             self.known = True
             for _key, _attr in (("instant", "instant"), ("avg", "avg"),
                                 ("dose", "dose"), ("shift", "shift"),
@@ -1440,6 +1453,20 @@ class DosingFlowState(object):
                                 ("software", "software")):
                 _val = doc.get(_key)
                 setattr(self, _attr, str(_val) if _val is not None else None)
+        elif _has_values:
+            # [部分帧 2026-12-14] 只有显示值键（停用分支的 instant、离线帧
+            # 的 doseAmount 不走这里——它在与 bus 同层的独立解析）→ 只重
+            # 解析**带的键**，参数与 known 原样保留（部分帧不清参数）。
+            for _attr in _flow_keys:
+                if _attr in doc:
+                    setattr(self, _attr, _f_or_none(doc.get(_attr)))
+            if proto.KEY_DF_UNIT in doc:
+                self.unit = self._i_or_none(doc.get(proto.KEY_DF_UNIT)) or 0
+            if proto.KEY_DF_UNIT_TEXT in doc:
+                self.unit_text = str(doc.get(proto.KEY_DF_UNIT_TEXT) or "")
+            if proto.KEY_DF_TIME_UNIT in doc:
+                self.time_unit = self._i_or_none(
+                    doc.get(proto.KEY_DF_TIME_UNIT)) or 0
         elif self.online:
             # [在线但没带值键] 异常/老服务端帧：沿用旧"缺键=None"口径清掉旧值，
             # 但**不**置 known（没拿到真值就不冒充；界面按 "--" 显示）。
@@ -1450,10 +1477,23 @@ class DosingFlowState(object):
             self.unit = 0
             self.unit_text = ""
             self.time_unit = 0
-        # [离线帧] 值键与 known 原样保留（不清零、不冒充），只更新状态/身份键。
+        else:
+            # [离线且启用 2026-12-14] 服务端明确不带流量值键 → 旧值是断线
+            # 前的残影，清掉（主界面加药卡离线分支拆除后靠 None 显示
+            # "--"，语义与拆分支前一致）。参数键与 known 保留（2026-12-07
+            # 纪律：参数表单不被清零）。
+            for _attr in _flow_keys:
+                setattr(self, _attr, None)
+        # [离线帧] 参数键与 known 原样保留（不清零、不冒充），只更新状态/身份键。
         self.bus = str(doc.get(proto.KEY_DF_BUS) or "")
         self.unit_id = self._i_or_none(doc.get(proto.KEY_DF_UNIT_ID)) or 0
         self.text = str(doc.get(proto.KEY_DF_TEXT) or "")
+        # [加药量显示键 2026-12-14] 服务端正常/离线/停用三分支都发
+        # doseAmount/doseAmountUnit → 与 bus/text 同层解析（不进上面的
+        # 全量帧闸）；缺键（老服务端）→ None/""，显示回落 total 旧口径。
+        self.dose_amount = _f_or_none(doc.get(proto.DF_KEY_DOSE_AMOUNT))
+        self.dose_amount_unit = str(
+            doc.get(proto.DF_KEY_DOSE_AMOUNT_UNIT) or "")
         self.updated_ms = _now_ms()
 
     def is_fresh(self, stale_ms=5000):

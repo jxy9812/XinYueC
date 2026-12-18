@@ -909,7 +909,10 @@ class Config(object):
             # 照读、save 照写，但不再被 0x0116 GET/SET 暴露，也不给逐台
             # 兜底（逐台缺/非法一律回 500）。
             "poll_ms": 500,
-            "move_timeout_ms": 20000,
+            # [2026-12-15 用户拍板 20s→30s] 缺省 30000（与 property 兜底同值：
+            # 曾在 property 改成 30000 而这里/load/save 三处仍是 20000 ⇒
+            # 实际生效仍是 20s，注释与行为不符——本轮补齐）。
+            "move_timeout_ms": 30000,
             "stale_ms": 5000,
             # [故障时停止设备 2026-12-03] 执行器故障 ⇒ 报警 + **始终锁存**；
             # 本键只控制"要不要顺带停设备"（缺省 true = 停，安全侧）。
@@ -1493,7 +1496,11 @@ class Config(object):
 
     @property
     def smart_valve_move_timeout_ms(self):
-        return int((self.smart_valves or {}).get("move_timeout_ms", 20000))
+        # [2026-12-15 用户拍板 20s→30s] 这台 ZXQ 响应时间长（端点爬行慢），
+        # 20s 窗贴着机械极限的目标（如 100%）会先到 → 缺省超时给足 30s
+        # 走完余程；到位容差保持 1.0%（ARRIVED_EPS，用户纠正回 1.0），
+        # 真卡死仍会在 30s 报警。
+        return int((self.smart_valves or {}).get("move_timeout_ms", 30000))
 
     @property
     def smart_valve_stale_ms(self):
@@ -1633,6 +1640,7 @@ class Config(object):
 
     @property
     def dosing_pump_max_flow_lpm(self):
+        """加药计量泵最大流量 L/h（键名沿用 max_flow_lpm 不改，数值单位已改）。"""
         try:
             val = float(self._dosing_pump_sub().get(
                 "max_flow_lpm", proto.DOSING_PUMP_MAX_FLOW_LPM_DEF))
@@ -1716,7 +1724,8 @@ class Config(object):
 
         enabled 严格布尔；bus 仅 a/b（缺省 a）；unit 1~254（缺省 9）；
         poll_ms 200~60000（缺省 1000）；max_flow_lpm 严格 0.1~1000.0
-        （缺省 10.0，0/非法回缺省——不许除零）；max_freq 严格 int 1~180
+        （单位 L/h，键名沿用；缺省 10.0，0/非法回缺省——不许除零）；
+        max_freq 严格 int 1~180
         （缺省 180，bool/非整数/越界回缺省）；pct_factor 严格 0.1~10.0
         （缺省 1.0，0/负数/非法回缺省——除数不许为 0）。
         """
@@ -2287,7 +2296,7 @@ class Config(object):
             poll = _int(smart.get("poll_ms"), sv["poll_ms"])
             sv["poll_ms"] = poll if poll > 0 else 500
             move = _int(smart.get("move_timeout_ms"), sv["move_timeout_ms"])
-            sv["move_timeout_ms"] = move if move > 0 else 20000
+            sv["move_timeout_ms"] = move if move > 0 else 30000
             stale = _int(smart.get("stale_ms"), sv["stale_ms"])
             sv["stale_ms"] = stale if stale > 0 else 5000
             # [fault_stop 2026-12-03] 缺键/非法（含字符串 "false" 这类坏
@@ -2772,6 +2781,9 @@ class Config(object):
                                     proto.AUTO_VC_MODE_FLOW):
                         mode = proto.AUTO_VC_MODE_FIXED
                     cur[proto.AUTO_VC_MODE] = mode
+                    _pump_freq = (dev == "dosingValve" and
+                                  not self.enable_dosing_flow and
+                                  not self.enable_dosing_valve)
                     for key, lo, hi in (
                             (proto.AUTO_VC_OPEN_PCT,
                              proto.AUTO_VC_OPEN_PCT_MIN,
@@ -2779,6 +2791,9 @@ class Config(object):
                             (proto.AUTO_VC_FLOW_SET,
                              proto.AUTO_VC_FLOW_SET_MIN,
                              proto.AUTO_VC_FLOW_SET_MAX)):
+                        if (_pump_freq and key == proto.AUTO_VC_OPEN_PCT):
+                            # [停用计量泵呈现 2026-12-15] 该项存泵频率 1~180。
+                            lo, hi = proto.AUTO_VC_FREQ_MIN,                                 proto.AUTO_VC_FREQ_MAX
                         try:
                             cur[key] = max(lo, min(hi, float(sub.get(
                                 key, dflt[key]))))
@@ -3019,7 +3034,7 @@ class Config(object):
                 "enabled": bool((self.smart_valves or {}).get("enabled", True)),
                 "poll_ms": int((self.smart_valves or {}).get("poll_ms", 500)),
                 "move_timeout_ms":
-                    int((self.smart_valves or {}).get("move_timeout_ms", 20000)),
+                    int((self.smart_valves or {}).get("move_timeout_ms", 30000)),
                 "stale_ms": int((self.smart_valves or {}).get("stale_ms", 5000)),
                 # [故障时停止设备 2026-12-03] 缺省 True（安全侧）。
                 "fault_stop": bool((self.smart_valves or {}).get(
@@ -3283,6 +3298,71 @@ class Config(object):
     def save_auto_mode(self, mode):
         """把粘性模式写进 runtime 节并落盘（原子替换，小文件无压力）。"""
         self._runtime["auto_mode"] = str(mode or "")
+        self.save()
+
+    # ---- 长期累计量（cfg runtime 持久化；2026-12-15 用户定案）----
+    # 三个长期累计的单位与键名：产水量/清洗量 m³、加药量 L。与
+    # run_mode/auto_run_ms/auto_mode 同款先例（runtime 节 + save()）。
+    # [恢复优先级] cfg runtime 值优先；**缺键**（老配置/首次）才回落历史
+    # 最新行（见 app.start_storage）。故 getter 缺键必须回 None（≠ 0：0
+    # 是合法的清零后累计值，不能与"没存过"混为一谈）。
+    RUNTIME_KEY_PRODUCE_TOTAL = "produce_total_m3"
+    RUNTIME_KEY_CLEAN_TOTAL = "clean_total_m3"
+    RUNTIME_KEY_DOSE_TOTAL = "dose_total_l"
+
+    def _runtime_total(self, key, default=None):
+        """读 runtime 节里的长期累计；缺键/非法值 → default（缺省 None）。"""
+        if not isinstance(self._runtime, dict) or key not in self._runtime:
+            return default
+        value = self._runtime.get(key)
+        if isinstance(value, bool):
+            return default
+        try:
+            val = float(value)
+        except (TypeError, ValueError):
+            return default
+        if val != val or val < 0 or val == float("inf"):
+            return default
+        return val
+
+    def produce_total_m3(self, default=None):
+        """已持久化的产水量累计（m³；缺键返回 default=None）。"""
+        return self._runtime_total(self.RUNTIME_KEY_PRODUCE_TOTAL, default)
+
+    def clean_total_m3(self, default=None):
+        """已持久化的清洗量累计（m³；缺键返回 default=None）。"""
+        return self._runtime_total(self.RUNTIME_KEY_CLEAN_TOTAL, default)
+
+    def dose_total_l(self, default=None):
+        """已持久化的加药量累计（L；缺键返回 default=None）。"""
+        return self._runtime_total(self.RUNTIME_KEY_DOSE_TOTAL, default)
+
+    def save_produce_total_m3(self, value):
+        """产水量累计写 runtime 节并落盘（单个落盘；控制器批量走
+        save_stat_totals 一次写两项）。"""
+        self._runtime[self.RUNTIME_KEY_PRODUCE_TOTAL] = float(value)
+        self.save()
+
+    def save_clean_total_m3(self, value):
+        """清洗量累计写 runtime 节并落盘。"""
+        self._runtime[self.RUNTIME_KEY_CLEAN_TOTAL] = float(value)
+        self.save()
+
+    def save_stat_totals(self, produce=None, clean=None):
+        """产水量/清洗量一次写进 runtime 节并**一次落盘**（值 None=不动该项）。
+
+        [为什么合一次 save] 控制器结算/节流落盘同时推进两项 → 分开写会
+        连做两次原子写（整份 cfg JSON 两遍）；合一次只写一盘。
+        """
+        if produce is not None:
+            self._runtime[self.RUNTIME_KEY_PRODUCE_TOTAL] = float(produce)
+        if clean is not None:
+            self._runtime[self.RUNTIME_KEY_CLEAN_TOTAL] = float(clean)
+        self.save()
+
+    def save_dose_total_l(self, value):
+        """加药量累计（L）写 runtime 节并落盘。"""
+        self._runtime[self.RUNTIME_KEY_DOSE_TOTAL] = float(value)
         self.save()
 
 

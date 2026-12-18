@@ -297,6 +297,7 @@ class MainWindow(QMainWindow):
         # 缺省开、离屏（offscreen，自动化/回归/探针）缺省关** —— 离屏上下文
         # 预热会把页面提前塞进 pages/stack，污染回归断言与测量的确定性。
         self._prewarm_queue = []
+        self._prewarm_building = False   # 建造重入门闸（循环根修 2026-12-15）
         self._prewarm_timer = QTimer(self)
         self._prewarm_timer.setInterval(self.PREWARM_INTERVAL_MS)
         self._prewarm_timer.timeout.connect(self._prewarm_step)
@@ -416,13 +417,29 @@ class MainWindow(QMainWindow):
         （回归 home 组实测 2 条 RuntimeError: wrapped C/C++ object …）。
         预热是纯性能优化 ⇒ 摸到已删对象就静默停表收队，绝不外抛。
         """
+        # [循环根修 2026-12-15] 两道重入门闸：
+        # ① 铺设途中（populate 呼吸 processEvents）预热定时器再入：本拍
+        #    跳过，页留在队首下拍再建——populate 秒级的板端上，嵌套建造
+        #    会把「预取→铺设→预热→预取」级联成 CPU 100%（实锅取证：
+        #    预取 GET 的触发链落在 populate 呼吸里）；
+        # ② 建造本身再入（上一轮建页的 processEvents 又触发本定时器）：
+        #    同样跳过。
+        # [2026-12-14 卸载竞态兜底，合并自远端] 窗口 deleteLater 与预热
+        # 定时器竞争时，最后一拍可能在 C++ 对象已析构后才派发 ⇒ 摸到
+        # 已删对象（RuntimeError）就静默停表收队，绝不外抛。
         try:
+            if getattr(self.ctx, "populate_pumping", False) \
+                    or getattr(self, "_prewarm_building", False):
+                return
             if not self._prewarm_queue:
                 self._prewarm_timer.stop()
                 return
             idx = self._prewarm_queue.pop(0)
-            self._build_page_warm(idx)
-            self._build_page_warm(idx)
+            self._prewarm_building = True
+            try:
+                self._build_page_warm(idx)
+            finally:
+                self._prewarm_building = False
         except RuntimeError:
             # 包装器已删（窗口析构竞态）：停表清队，本次预热作废。
             self._prewarm_queue = []
@@ -499,6 +516,10 @@ class MainWindow(QMainWindow):
             self._prewarm_timer.stop()
         except Exception:                           # noqa: BLE001
             pass
+        # [循环根修 2026-12-15] 同步建造全程持闸：循环内的 processEvents
+        # 若把 populate 呼吸/预取 GET 送进来，嵌套的定时器预热步不得再入
+        # （建造顺序由本循环独占）。
+        self._prewarm_building = True
         pending = [i for i in self.PREWARM_ORDER if i not in self.pages]
         total = max(1, len(pending))
         try:
@@ -524,6 +545,7 @@ class MainWindow(QMainWindow):
                 pass
             self._build_page_warm(idx)
         self._prewarm_queue = []
+        self._prewarm_building = False
         try:
             splash.set_progress(total, total, "就绪")
             _QA.processEvents()

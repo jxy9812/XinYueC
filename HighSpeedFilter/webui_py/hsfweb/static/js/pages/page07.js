@@ -652,6 +652,14 @@
       }
     }
 
+    /* [停用隐藏 2026-12-15] 服务端停用某台时发 i 项 text="已停用"（无独立
+     * disabled 键）；判据统一用 text。逐卡 toggle .hidden（全局定义 =
+     * display:none !important）——不移除 DOM：台数/索引与服务端 items
+     * 一一对齐，重新启用后 text 变化 ⇒ 下一拍自然显示回来。 */
+    function isDisabledItem(item) {
+      return !!(item && String(item.text || "") === "已停用");
+    }
+
     function renderSmart() {
       var doc = store.get("smartvalve") || {};
       var count = doc.count | 0;
@@ -672,9 +680,17 @@
         "repeat(" + Math.min(3, Math.max(1, count)) + ", minmax(0, 1fr))";
       var reason = blockedReason();
       var items = doc.items || [];
+      /* 全台停用 ⇒ 整块隐藏（不留只有标题的空架子，与桌面 teardown 同款）。 */
+      var shown = 0;
       for (var i = 0; i < svCards.length; i++) {
-        svCards[i].apply(items[i], reason);
+        var svItem = items[i];
+        var off = isDisabledItem(svItem);
+        if (!off) shown++;
+        /* 停用台隐藏整卡（含滑块/大字），重新启用自动回来。 */
+        svCards[i].root.classList.toggle("hidden", off);
+        svCards[i].apply(svItem, reason);
       }
+      svSection.classList.toggle("hidden", shown === 0);
     }
 
     /* ---- 加药调节阀：发送器（input/change 共用 250ms 去抖 ⇒ 一帧 POST） */
@@ -715,6 +731,11 @@
 
     function renderDosing() {
       var item = store.get("dosingvalve") || {};
+      /* [停用隐藏 2026-12-15] 服务端停用该阀时发 text="已停用"（无独立
+       * disabled 键）；整块隐藏（.hidden = display:none !important），
+       * 重新启用后 text 变化 ⇒ 下一拍自然显示回来。 */
+      var off = isDisabledItem(item);
+      dvSection.classList.toggle("hidden", off);
       dvCard.apply(item, blockedReason());
     }
 

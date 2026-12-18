@@ -125,7 +125,10 @@ HISTORY_HEADERS = (
     "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)",
     # [加药流量计 2026-12-05] 显示列 21→23（追加在末尾；线上列序另在
     # proto.HISTORY_COLUMNS 末尾追加）。
-    "加药瞬时流量", "加药累计量")
+    # [2026-12-14 用户「只要填数字即可」「单位写到标题」] 单位上移进表头
+    # （与 client COLUMNS / server DISPLAY_COLUMNS 三处同步）。
+    # [2026-12-15] 瞬时列改 L/h（写入值已 ×60），累计列 L 不变。
+    "加药瞬时流量(L/h)", "加药累计量(L)")
 
 #: 浊度越限阈值（与历史/水质页同一口径；仅异常行判定用）。
 TURBIDITY_WARN_NTU = 20.0
@@ -205,13 +208,11 @@ def history_row_texts(raw, cols):
         _fmt_num(rec, "temp", "%.1f"), _fmt_num(rec, "hum", "%.1f"),
         "--" if di is None else "0x%08X" % (int(di) & 0xFFFFFFFF),
         "--" if do is None else "0x%08X" % (int(do) & 0xFFFFFFFF),
-        # [加药流量计 2026-12-05] 瞬时/累计（单位随列存；NULL ⇒ "--"）。
-        _fmt_num(rec, "dosing_flow", "%.2f") +
-        ("" if rec.get("dosing_flow") is None
-         else " " + (rec.get("dosing_flow_unit") or "")),
-        _fmt_num(rec, "dosing_total", "%.3f") +
-        ("" if rec.get("dosing_total") is None
-         else " " + (rec.get("dosing_total_unit") or "")),
+        # [加药流量计 2026-12-05] 瞬时/累计；NULL ⇒ "--"。
+        # [2026-12-14 用户「只要填数字即可」「单位写到标题」] 格内纯数值，
+        # 单位在导出表头（与客户端 COLUMNS 同步改名）。
+        _fmt_num(rec, "dosing_flow", "%.2f"),
+        _fmt_num(rec, "dosing_total", "%.3f"),
     ]
     abnormal = ("故障" in vfd_state
                 or bool(press_note)

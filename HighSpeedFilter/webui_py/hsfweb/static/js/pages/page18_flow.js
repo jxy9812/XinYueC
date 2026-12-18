@@ -331,6 +331,9 @@
     }
     function renderDosing() {
       var st = store.get("dosingflow") || {};
+      /* [2026-12-14 用户「禁用的时候不显示这个卡片」] 停用/未装配 ⇒ 整卡
+       * 隐藏（重新启用自动回来）；其余状态照常。 */
+      dfCard.style.display = st.disabled ? "none" : "";
       /* 徽标：停用（服务端权威态）> 离线/无数据 > 在线正常。 */
       var badgeText, badgeColor;
       if (st.disabled) {
@@ -346,10 +349,13 @@
       var usable = !!(st.fresh && st.online);
       /* 主读数行：单位随 K24 单位码（服务端给的 unitText）。 */
       var unit = st.unitText || "?";
+      /* [2026-12-15 对外展示统一 L/h] 流速寄存器按 timeUnit 解读：分钟档
+       * ×60、小时档原值；累计量（体积 L）与参数不动。 */
+      var flowMul = st.timeUnit === 0 ? 60 : 1;
       df.instant.set(usable && typeof st.instant === "number"
-        ? st.instant.toFixed(3) : "--", C_TEXT, usable ? unit : "");
+        ? (st.instant * flowMul).toFixed(3) : "--", C_TEXT, usable ? "L/h" : "");
       df.avg.set(usable && typeof st.avg === "number"
-        ? st.avg.toFixed(2) : "--", C_TEXT, "L/min");
+        ? (st.avg * flowMul).toFixed(2) : "--", C_TEXT, "L/h");
       df.dose.set(usable && typeof st.dose === "number"
         ? st.dose.toFixed(3) : "--", C_TEXT, unit);
       df.shift.set(usable && typeof st.shift === "number"

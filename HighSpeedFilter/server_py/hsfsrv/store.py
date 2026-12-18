@@ -201,7 +201,7 @@ CREATE TABLE IF NOT EXISTS history (
     -- [加药流量计 2026-12-05 用户「历史数据增加记录加药流量计的瞬时流量、
     -- 加药累计量」] K24 瞬时流量与总累计（+各自单位文本；离线/停用 NULL）。
     dosing_flow REAL,                -- 加药瞬时流量（K24，数值）
-    dosing_flow_unit TEXT,           -- 加药瞬时流量单位（如 L/min）
+    dosing_flow_unit TEXT,           -- 加药瞬时流量单位（统一 L/h，2026-12-15 起）
     dosing_total REAL,               -- 加药累计量（K24 总累）
     dosing_total_unit TEXT           -- 加药累计量单位（如 L）
 );
@@ -1850,6 +1850,34 @@ class Store(object):
             "INSERT OR REPLACE INTO history(ts,%s) VALUES(%s)"
             % (",".join(cols), marks), values)
 
+    def history_ts_exists(self, ts):
+        """该时间戳是否已有历史行（清零插 0 基准行前防覆盖）。
+
+        [为什么存在] insert_history 用 INSERT OR REPLACE（ts 是主键）——
+        清零入口拿 now_ms 撞上**既有采样行**会把那行整行覆盖掉（数据丢
+        失）⇒ 插之前先探一下，撞了由调用方 +1ms 前进找空位。
+        [连接口径] 点查主键是微秒级索引定位，走**写连接**（与
+        first_last_ts 同款：不在事件循环里与长关键字查询抢读连接锁）。
+        库未开 = False（调用方本就不插）。
+        """
+        if self._conn is None:
+            return False
+        conn = self._conn
+        for _ in range(3):
+            try:
+                hit = conn.execute(
+                    "SELECT ts FROM history WHERE ts = ?", (int(ts),)
+                ).fetchone()
+                return hit is not None
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    return False
+                time.sleep(0.002)
+            except sqlite3.Error:
+                return False
+        return False
+
     # ---- 查询（历史页/图表用；无连接返回空）----
     def query_history(self, limit=500):
         """取最近 limit 行历史（时间正序）。库未开 = 空列表。"""
@@ -1890,7 +1918,12 @@ class Store(object):
         "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)",
         # [加药流量计 2026-12-05] 显示列追加在末尾（21→23）；线上列序另在
         # HISTORY_COLUMNS 末尾追加，两套顺序互不影响。
-        "加药瞬时流量", "加药累计量")
+        # [2026-12-14 用户「只要填数字即可」「单位写到标题」] 单位上移进
+        # 表头（与 压差(MPa)/产水量(m³) 同款），格内纯数值。
+        # [2026-12-15 用户「历史数据加药瞬时流量按升/时记录」] 这一列改
+        # L/h（写入值已 ×60 换算）；累计量列 L 不变。不做老库迁移/兼容：
+        # 已有旧行原样留，读显示一律纯数值不拼单位。
+        "加药瞬时流量(L/h)", "加药累计量(L)")
 
     #: 每列的 SQLite 文本表达式 —— 与客户端 `_server_row_texts` 的
     #: 格式化规则逐字对齐（数值列两位小数、转速零位、位图 0x%08X、
@@ -1945,13 +1978,13 @@ class Store(object):
         "CASE WHEN hum IS NULL THEN '--' ELSE printf('%.1f', hum) END",
         "CASE WHEN di IS NULL THEN '--' ELSE printf('0x%08X', di & 0xFFFFFFFF) END",
         "CASE WHEN do IS NULL THEN '--' ELSE printf('0x%08X', do & 0xFFFFFFFF) END",
-        # [加药流量计 2026-12-05] 数值 + 单位文本（离线/停用 NULL ⇒ "--"）。
+        # [加药流量计 2026-12-05] 数值列（离线/停用 NULL ⇒ "--"）。
+        # [2026-12-14 用户「只要填数字即可」「单位写到标题」] 格内不再串
+        # 单位文本（原 `|| ' ' || 单位列`），单位在 DISPLAY_COLUMNS 表头。
         "CASE WHEN dosing_flow IS NULL THEN '--' "
-        "ELSE printf('%.2f', dosing_flow) || ' ' || "
-        "COALESCE(dosing_flow_unit, '') END",
+        "ELSE printf('%.2f', dosing_flow) END",
         "CASE WHEN dosing_total IS NULL THEN '--' "
-        "ELSE printf('%.3f', dosing_total) || ' ' || "
-        "COALESCE(dosing_total_unit, '') END",
+        "ELSE printf('%.3f', dosing_total) END",
     )
 
     # 时间列单独用 ts（本地时间格式化靠 strftime）；注意时区口径：
@@ -2181,6 +2214,45 @@ class Store(object):
             return (float(row[0] or 0.0), float(row[1] or 0.0))
         except (TypeError, ValueError):
             return 0.0, 0.0
+
+    def latest_dosing_total(self):
+        """最新一条历史行的**加药累计量与单位**；无行/异常 → (None, "")。
+
+        [用途] 服务端启动时恢复主界面加药量显示的锚定镜像（App 读它 →
+        DoseDisplayTracker.restore_history），重启后"纯历史口径"与锚定
+        基点都有数据。取 `ts` 最新的**带值**行（dosing_total IS NOT NULL；
+        ts 是主键，DESC 即最新）。
+
+        [为什么走写连接] 与 latest_stat_totals 同款：本方法只在启动路径
+        调用一次，不需要读连接，也不去抢读连接那把锁（长查询在途时互等
+        会把事件循环堵住）。BUSY 重试照 latest_stat_totals。
+        """
+        if self._conn is None:
+            return None, ""
+        conn = self._conn
+        row = None
+        for _ in range(3):
+            try:
+                row = conn.execute(
+                    "SELECT dosing_total, dosing_total_unit FROM history "
+                    "WHERE dosing_total IS NOT NULL "
+                    "ORDER BY ts DESC LIMIT 1").fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" not in msg and "busy" not in msg:
+                    return None, ""
+                time.sleep(0.002)
+            except sqlite3.Error:
+                return None, ""
+        else:
+            return None, ""
+        if not row or row[0] is None:
+            return None, ""
+        try:
+            return (float(row[0]), str(row[1] or ""))
+        except (TypeError, ValueError):
+            return None, ""
 
     # ---- 分页窗口 COUNT 缓存（2026-12-06 性能优化）----
     #

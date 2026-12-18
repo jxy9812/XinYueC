@@ -417,7 +417,7 @@
       var h = Math.floor(secs / 3600), m, s;
       secs %= 3600; m = Math.floor(secs / 60); s = secs % 60;
       function pad(n) { return (n < 10 ? "0" : "") + n; }
-      return h ? (h + ":" + pad(m) + ":" + pad(s)) : (pad(m) + ":" + pad(s));
+      return h ? (h + ":" + pad(m)) : (pad(m) + ":" + pad(s));
     }
 
     function draw() {
@@ -553,7 +553,8 @@
     /* [2026-11-27] 下拉回显改为每拍同步（syncModeSelect）⇒ 原上升沿
      * 状态位 cycleWasRunning 已删除。 */
     /* [用户是否动过模式下拉 2026-11-18] 动过之后，服务端粘性对齐就不再
-     * 覆盖操作员的选择（一次性对齐，见 refreshAutoCard）。 */
+     * 覆盖操作员的选择；停止/复位时清零恢复对齐（见 autoAction /
+     * syncModeSelect；2026-12-17 同步桌面 pages_other 口径）。 */
     var modeUserPicked = false;
     /* 无界「本次运行」分段计时：lastSegKey=null=尚未观测/断线作废（此时
      * 在跑只能回退服务端累计，起点未知不编造）；""=停止/有界相位；其余=
@@ -823,13 +824,14 @@
      * 直接**点叶轮**（客户端同款）；② 滑块旁加**微调框**直接输频率，
      * 微调框**前加单位下拉**（百分比/频率/流量，按所选单位输入与回显，
      * 下发统一换算成 dutyPct）；③ 频率下方并排显示**换算后的流量**
-     * （duty% ÷100 × 最大流量，L/min——随最大流量/频率联动）。
+     * （duty% ÷100 × 最大流量，L/h——泵最大流量 2026-12-15 改 L/h，
+     * 随最大流量/频率联动）。
      * [空框实锅] 微调框创建时无初值 + 回显被「焦点在微调框」判据跳过
      * ⇒ 打开弹卡是空框。修：创建带初值 0 + 打开弹卡时无条件回填一次。 */
     var dpUnitSel = HSF.el("select.ctrl", null, [
       HSF.el("option", { value: "pct", text: "百分比 %" }),
       HSF.el("option", { value: "freq", text: "频率" }),
-      HSF.el("option", { value: "flow", text: "流量 L/min" }),
+      HSF.el("option", { value: "flow", text: "流量 L/h" }),
     ]);
     dpUnitSel.title = "选择微调框的输入单位（百分比/频率/流量）";
     var dpSpin = HSF.el("input.ctrl", { type: "number", min: "0",
@@ -856,19 +858,292 @@
       if (ev.target === dpShade) closeDppPopup();
     });
     document.body.appendChild(dpShade);
+    /* [2026-12-17 加药弹层支持自动] dppAutoDone/AutoTimer 供自动热改三态
+     * 终态（成功/失败/超时只落一次）用，与过滤卡 fmDone/fmTimer 同款。 */
     var dppOpen = false, dppBusy = false;
+    var dppAutoDone = false, dppAutoTimer = null;
+
+    /* ---- 过滤卡参数设置浮层（2026-12-17 用户「点过滤卡弹出参数卡，
+     * 切换进水调节阀固定开合度 ↔ 流量闭环 + 设定值」）----
+     * 与加药卡详情浮层同款**页面内 fixed 遮罩+面板**（div.fm-shade.hidden +
+     * div.fm-panel，复用 .reg-shade/.reg-panel CSS；不 window.open/新 tab ⇒
+     * kiosk 不抬任务栏）。点遮罩或 × 关闭。 */
+    var fmShade = HSF.el("div.reg-shade.hidden.fm-shade");
+    var fmPanel = HSF.el("div.reg-panel.fm-panel");
+    var fmTitle = HSF.el("div.reg-title", { text: "过滤 · 进水调节阀" });
+    var fmClose = HSF.el("button.reg-close", { text: "×" });
+    fmClose.addEventListener("click", closeFmPopup);
+    fmPanel.appendChild(HSF.el("div.reg-head", null, [fmTitle, fmClose]));
+    /* 方式下拉：userData 用协议值 fixed/flow（与三端 proto 同值）。 */
+    var fmMode = HSF.el("select.ctrl", null, [
+      HSF.el("option", { value: "fixed", text: "固定开合度" }),
+      HSF.el("option", { value: "flow", text: "流量闭环" }),
+    ]);
+    fmMode.title = "切换进水调节阀的控制方式";
+    fmPanel.appendChild(fmMode);
+    /* 固定开度 0~100（%）；流量设定 0~100000（m³/h）。按方式显隐。 */
+    var fmOpen = HSF.el("input.ctrl", { type: "number", min: "0", max: "100",
+                                        step: "0.1", value: "50" });
+    fmOpen.title = "固定开合度目标开度（0~100%）";
+    /* [2026-12-17] 变量名 fmFlowInput：本页下方过滤卡瞬时流量显示块也叫
+     * fmFlow（statBlock），同属 mountPage 函数作用域，var 后声明覆盖前者 ⇒
+     * 输入框引用被显示块对象顶掉、.style 报 undefined、普通用户回读失败。 */
+    var fmFlowInput = HSF.el("input.ctrl", { type: "number", min: "0",
+                                        max: "100000", step: "0.01",
+                                        value: "10" });
+    fmFlowInput.title = "流量闭环的流量设定值（m³/h）";
+    fmPanel.appendChild(fmOpen);
+    fmPanel.appendChild(fmFlowInput);
+    var fmNote = HSF.el("div.card-note", { text: "" });
+    fmPanel.appendChild(fmNote);
+    var fmOk = HSF.el("button.ctrl", { type: "button", text: "确定" });
+    fmOk.style.minHeight = "44px";
+    fmOk.addEventListener("click", submitFmPopup);
+    fmPanel.appendChild(fmOk);
+    /* 状态行（三态：正在…→ 成功 / 失败 / 超时）。 */
+    var fmStatus = HSF.el("div.card-note", { text: "" });
+    fmPanel.appendChild(fmStatus);
+    fmShade.appendChild(fmPanel);
+    fmShade.addEventListener("click", function (ev) {
+      if (ev.target === fmShade) closeFmPopup();
+    });
+    document.body.appendChild(fmShade);
+    var fmOpened = false, fmBusy = false, fmDone = false;
+    var fmTimer = null, fmManualVc = null;
+
+    function fmApplyVisibility() {
+      var flow = fmMode.value === "flow";
+      fmOpen.style.display = flow ? "none" : "";
+      fmFlowInput.style.display = flow ? "" : "none";
+      fmNote.textContent = flow
+        ? "流量闭环：按设定流量自动调节开度（自动运行时生效）"
+        : "固定开合度：直接下发目标开度（0~100%）";
+    }
+    fmMode.addEventListener("change", fmApplyVisibility);
+    fmApplyVisibility();
+
+    /* 当前自动模式 id（组合循环时 autoMode 即当前子阶段；手动回落 produce）。 */
+    function fmModeId() {
+      var m = store.get("mode") || lastModeDoc || {};
+      return m.autoMode || "produce";
+    }
+    function fmIsAuto() {
+      var m = store.get("mode") || lastModeDoc || {};
+      return m.auto === true;
+    }
+    function fmFill(mode, openPct, flowSet) {
+      var v = (mode === "flow") ? "flow" : "fixed";
+      fmMode.value = v;
+      var op = Number(openPct);
+      if (!isFinite(op)) op = 50;
+      var fl = Number(flowSet);
+      if (!isFinite(fl)) fl = 10;
+      fmOpen.value = String(Math.max(0, Math.min(100, op)));
+      fmFlowInput.value = String(Math.max(0, Math.min(100000, fl)));
+      fmApplyVisibility();
+    }
+    function fmFillFromVc(vc) {
+      vc = vc || {};
+      if (!vc || typeof vc !== "object") return;
+      fmFill(vc.mode,
+             vc.openPct == null ? 50 : vc.openPct,
+             vc.flowSet == null ? 10 : vc.flowSet);
+    }
+
+    function openFmPopup() {
+      fmOpened = true;
+      fmBusy = false;
+      fmDone = false;
+      fmStatus.textContent = "";
+      fmStatus.style.color = "";
+      var mid = fmModeId();
+      /* 自动模式恢复方式选择（手动分支禁用固定 fixed，见 else）。 */
+      if (fmIsAuto()) fmMode.disabled = false;
+      /* 回显：自动取当前模式 valveControl.inletValve；手动用本地记忆或缺省。
+       * [2026-12-17] 回读失败也要让普通用户看到值——用 async/await 显式检查
+       * doc.ok（configGet 的 request 封装失败时返回 {ok:false} 而非 reject，
+       * 老 .then().catch() 写法会把失败误报成"回读失败/用缺省值"，且普通
+       * 用户拿不到当前设定值）。读不到时保留缺省值但不打吓人文案。 */
+      if (fmIsAuto()) {
+        (async function () {
+          /* 网页端惰性连上游：刚登录/刚刷新时 configGet 可能短暂失败
+           *（503 上游未连）。读不到就延迟重试一次，确保普通用户也能看到
+           * 当前设定值，而不是一直停在缺省。最多两次，不无限重试。 */
+          for (var attempt = 0; attempt < 2; attempt++) {
+            try {
+              var doc = await HSF.api.configGet();
+              if (!fmOpened) return;
+              if (!doc || doc.ok === false || !(doc.auto)) {
+                if (attempt === 0) { await new Promise(function (r) { setTimeout(r, 900); }); continue; }
+                return;   // 两次仍读不到：保留缺省，不误报
+              }
+              var auto = doc.auto || {};
+              var modes = auto.modes || {};
+              var vc = ((modes[mid] || {}).valveControl || {}).inletValve || {};
+              fmFillFromVc(vc);
+              return;
+            } catch (e) {
+              if (attempt === 0) { await new Promise(function (r) { setTimeout(r, 900); }); continue; }
+              return;   // 网络异常：静默保留缺省值，不打吓人文案
+            }
+          }
+        })();
+      } else {
+        /* [2026-12-18 用户口径] 手动模式没有「当前子模式」，闭环配置无处
+         * 可写 ⇒ 手动下弹层只做**开度控制**：方式固定固定开合度（下拉
+         * 禁用）、不写自动配置；流量闭环请在自动运行时设置。 */
+        fmMode.disabled = true;
+        fmFill("fixed",
+               (fmManualVc && fmManualVc.openPct != null)
+                 ? fmManualVc.openPct : 50, 10);
+        fmNote.textContent = "手动模式：直接下发目标开度（0~100%）；" +
+          "流量闭环请在自动运行时设置";
+      }
+      fmShade.classList.remove("hidden");
+    }
+    function closeFmPopup() {
+      fmOpened = false;
+      fmBusy = false;
+      if (fmTimer) { clearTimeout(fmTimer); fmTimer = null; }
+      fmShade.classList.add("hidden");
+    }
+
+    /* 三态终态：成功 / 失败 / 超时，只落一次，迟到应答不覆盖。 */
+    function fmFinish(ok, text) {
+      if (fmDone) return;
+      fmDone = true;
+      fmBusy = false;
+      if (fmTimer) { clearTimeout(fmTimer); fmTimer = null; }
+      fmOk.disabled = false;
+      fmStatus.textContent = (ok ? "成功：" : "失败：") + text;
+      fmStatus.style.color = ok ? "#2E7D32" : "var(--color-fault, #C62828)";
+    }
+    function submitFmPopup() {
+      if (fmBusy) { fmStatus.textContent = "上一笔正在处理，请稍候…"; return; }
+      var auto = fmIsAuto();
+      var mode = (auto && fmMode.value === "flow") ? "flow" : "fixed";
+      var openPct = Number(fmOpen.value);
+      var flowSet = Number(fmFlowInput.value);
+      if (!isFinite(openPct) || openPct < 0 || openPct > 100) {
+        fmStatus.textContent = "失败：开度需在 0~100%"; return;
+      }
+      if (mode === "flow"
+          && (!isFinite(flowSet) || flowSet < 0 || flowSet > 100000)) {
+        fmStatus.textContent = "失败：流量设定需在 0~100000 m³/h"; return;
+      }
+      var vc = { mode: mode, openPct: openPct, flowSet: flowSet };
+
+      /* 权限闸：自动热改需管理员（0x0117 同 root）；手动需操作者。 */
+      var reason = HSF.controlBlockedReason(
+        ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
+      if (!auto && reason) { fmStatus.textContent = "禁止操作：" + reason; return; }
+      if (auto && !ctx.canPerm(HSF.app.PERM.ACCOUNT_ADMIN)) {
+        fmStatus.textContent = "权限不足：自动运行参数热改需管理员账户";
+        return;
+      }
+
+      fmBusy = true;
+      fmDone = false;
+      fmOk.disabled = true;
+      fmStatus.textContent = "正在提交…";
+      fmStatus.style.color = "";
+      fmTimer = setTimeout(function () {
+        fmFinish(false, "超时：未收到服务端应答");
+      }, 5500);
+      if (!auto) fmManualVc = { mode: "fixed", openPct: openPct,
+                                flowSet: flowSet };
+
+      function onResp(okText) {
+        return function (doc) {
+          fmFinish(!!(doc && doc.ok),
+                   (doc && doc.ok)
+                     ? okText
+                     : ((doc && doc.err) || "未知原因"));
+        };
+      }
+      function onErr(err) {
+        fmFinish(false, String(err && err.message ? err.message : err));
+      }
+
+      if (auto) {
+        /* 自动（单模式 + 组合循环）：热改运行中实例，立即生效不停机。 */
+        HSF.api.configSet({
+          section: "auto",
+          runtimeValveControl: { inletValve: vc }
+        }).then(onResp("已生效（立即生效、不停机）"))["catch"](onErr);
+      } else {
+        /* [2026-12-18 用户口径] 手动 = 纯开度下发（0x011E，执行器保持
+         * 目标）；不再写自动配置（手动没有「当前子模式」可落）。 */
+        HSF.api.smartValveControl({ index: 0, pos: openPct })
+          .then(onResp("开度已下发 " + openPct.toFixed(1) + "%"))
+          ["catch"](onErr);
+      }
+    }
 
     function openDppPopup() {
       dppOpen = true;
+      dppAutoDone = false;
+      if (dppAutoTimer) { clearTimeout(dppAutoTimer); dppAutoTimer = null; }
       refreshDppPopup();
       /* [打开即回填 2026-12-14] 打开瞬间焦点可能落在微调框 ⇒ 普通回显
        * 被"输入中不覆盖"判据跳过 ⇒ 空框（用户实测）。打开时强制回填。 */
       dppSpinEcho(true);
       dpShade.classList.remove("hidden");
+      /* [2026-12-17 加药弹层支持自动] 自动模式回显当前子模式 dosingValve。
+       * 复用过滤卡 fm-shade 的 async/await 回读范式：显式判 doc.ok，读不到
+       * 保留缺省不打吓人文案。变量用 dppXxx 前缀避免与显示块（dpState 等）
+       * 及过滤卡（fmXxx）重名（上次 var fmFlow 重名坑）。 */
+      if (fmIsAuto()) {
+        var dppMid = fmModeId();
+        (async function () {
+          for (var dppTry = 0; dppTry < 2; dppTry++) {
+            try {
+              var dppCfg = await HSF.api.configGet();
+              if (!dppOpen) return;
+              if (!dppCfg || dppCfg.ok === false || !dppCfg.auto) {
+                if (dppTry === 0) {
+                  await new Promise(function (r) { setTimeout(r, 900); });
+                  continue;
+                }
+                return;
+              }
+              var dppModes = (dppCfg.auto || {}).modes || {};
+              var dppVc = ((dppModes[dppMid] || {}).valveControl || {}).dosingValve || {};
+              dppFillFromVc(dppVc);
+              return;
+            } catch (dppErr) {
+              if (dppTry === 0) {
+                await new Promise(function (r) { setTimeout(r, 900); });
+                continue;
+              }
+              return;
+            }
+          }
+        })();
+      }
     }
     function closeDppPopup() {
       dppOpen = false;
+      if (dppAutoTimer) { clearTimeout(dppAutoTimer); dppAutoTimer = null; }
       dpShade.classList.add("hidden");
+    }
+    /* 自动回显：dosingValve.flowSet(L/h)/openPct(频率 raw) → dutyPct →
+     * 滑块 + 微调框（按当前单位），与桌面 _dpp_fill_from_vc 同款口径。 */
+    function dppFillFromVc(vc) {
+      if (!vc || typeof vc !== "object") return;
+      var pct = null;
+      if (vc.mode === "flow") {
+        var fl = Number(vc.flowSet == null ? 2 : vc.flowSet);
+        var mx = dppSpinMaxFlow();
+        pct = isFinite(fl) && mx > 0 ? fl / mx * 100 : 0;
+      } else {
+        var raw = Number(vc.openPct == null ? 1 : vc.openPct);
+        pct = isFinite(raw) ? raw / 180 * 100 * dppSpinFactor() : null;
+      }
+      if (pct == null || !isFinite(pct)) return;
+      pct = Math.max(0, Math.min(100, pct));
+      dpSlider.value = String(Math.round(pct));
+      dpSpin.value = String(Math.round(dppPctToSpin(pct) * 100) / 100);
     }
     function refreshDppPopup() {
       if (!dppOpen) return;
@@ -886,7 +1161,11 @@
         dpState.textContent = "加药计量泵：" + online + " · "
           + (dp.running ? "运行" : "停止") + " · 频率 " + duty + freq;
         dpVal.textContent = "频率 " + duty + freq;
-        if (document.activeElement !== dpSlider) {
+        /* [2026-12-17 自动模式不铺遥测] 滑块在自动模式下的事实源是当前
+         * 子模式配置（openDppPopup 回显/用户输入）——每拍遥测回写
+         * （dutyPct，泵停止=0）会把配置回显覆盖回 0（联调实测，与桌面
+         * _refresh_dpp_popup 同步修）。手动模式保持原口径。 */
+        if (!fmIsAuto() && document.activeElement !== dpSlider) {
           dpSlider.value = String(typeof dp.dutyPct === "number"
             ? Math.round(dp.dutyPct) : 0);
         }
@@ -910,14 +1189,26 @@
       }
       dpMax.textContent = "最大流量 " +
         (typeof dp.maxFlowLpm === "number"
-          ? dp.maxFlowLpm.toFixed(2) + " L/min" : "--");
-      if (fl.fresh && fl.online) {
+          ? dp.maxFlowLpm.toFixed(3) + " L/h" : "--");
+      /* [2026-12-18 用户「禁用加药流量计的时候会根据计量泵来换算显示吗」]
+       * 与主卡 refreshDosing 同口径：**停用（disabled）也显示**——服务端
+       * 停用分支带 instant（计量泵换算流量）与 doseAmount（估算累计）；
+       * 只有「启用但掉线」（有仪表的通信故障）才 "--"（不拿估算冒充实测，
+       * 防恢复后双重计数）。 */
+      var flHasDisplay = (fl.doseAmount != null) || (fl.instant != null);
+      if (fl.fresh && (fl.online || fl.disabled || flHasDisplay)) {
         var u = (fl.unitText && fl.unitText !== "?") ? fl.unitText : "L";
+        /* [2026-12-15 用户「外部展示都按 L/h」] 与主卡同款：分钟档 ×60、
+         * 小时档原值，单位固定 L/h。 */
+        var flLph = fl.timeUnit === 1 ? 1 : 60;
         dpFlow.textContent = "加药流量 " +
-          (fl.instant == null ? "--" : Number(fl.instant).toFixed(2)) +
-          " " + u + "/" + (fl.timeUnit === 1 ? "h" : "min");
+          (fl.instant == null
+            ? "--" : (Number(fl.instant) * flLph).toFixed(2)) + " L/h";
+        /* 加药量优先 doseAmount（估算累计/历史锚定；停用分支 total 缺），
+         * 缺键回落 total 旧口径（在线实测）。 */
+        var _dav = (fl.doseAmount != null) ? fl.doseAmount : fl.total;
         dpTotal.textContent = "加药量 " +
-          (fl.total == null ? "--" : fmtCum(fl.total)) + " " + u;
+          (_dav == null ? "--" : fmtCum(_dav)) + " " + u;
       } else {
         dpFlow.textContent = "加药流量 --";
         dpTotal.textContent = "加药量 --";
@@ -929,23 +1220,45 @@
           ? (pit.on ? "运行" : "停止") : "--");
       dpAddr.textContent = "连接 " +
         (known && dp.bus ? dp.bus + " · 站 " + dp.unitId : "--");
-      var reason = HSF.controlBlockedReason(
-        ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
-      var can = !reason && known && dp.online && !dp.disabled;
-      dpSlider.disabled = !can;
-      dpSpin.disabled = !can;
+      /* [2026-12-17 自动热改闸] 自动模式不能拿 controlBlockedReason 灰
+       * 滑块/微调框——它对自动模式**恒有原因**（「自动（运行中）：远程
+       * 控制已被禁用…」）⇒ 热改入口永远置灰、自动提示永远显不出来。
+       * 自动热改写的是**当前子模式配置**（下一拍生效），不直接驱动设备
+       * ⇒ 按「已连接 + 管理员」开闸；叶轮启停（0x0126）仍走 dppGate
+       * 原闸（自动模式禁手动启停，安全件不动）。与桌面
+       * _refresh_dpp_popup 同步修。 */
+      var dppAuto = fmIsAuto();
+      var dppLinkReady = !!((store.get("link") || {}).ready);
+      var dppAdmin = ctx.canPerm(HSF.app.PERM.ACCOUNT_ADMIN);
+      var dppCan;
+      if (dppAuto) {
+        dppCan = dppLinkReady && dppAdmin;
+        dpSlider.disabled = !dppCan;
+        dpSpin.disabled = !dppCan;
+        dpHint.textContent = !dppLinkReady
+          ? "未连接服务端"
+          : (!dppAdmin ? "权限不足：自动运行参数热改需管理员账户"
+            : "自动模式：拖滑块/输入按当前子模式配置热改加药" +
+              "计量泵，立即生效不停机（需管理员）。点浮层外或 × 关闭");
+      } else {
+        var reason = HSF.controlBlockedReason(
+          ctx.canPerm(HSF.app.PERM.DEVICE_CONTROL));
+        dppCan = !reason && known && dp.online && !dp.disabled;
+        dpSlider.disabled = !dppCan;
+        dpSpin.disabled = !dppCan;
+        dpHint.textContent = reason || ("手动模式下拖滑块/输入频率、点叶轮启停；" +
+          "自动模式下由系统驱动。点浮层外或 × 关闭");
+      }
       /* [换算流量 2026-12-14] duty% ÷100 × 最大流量（maxFlow 变/回读变
-       * 都随本函数刷新）。 */
+       * 都随本函数刷新）；2026-12-15 泵最大流量改 L/h ⇒ 文案 L/h，公式
+       * 不变（duty% × maxFlow(L/h) 本就是 L/h）。 */
       if (typeof dp.dutyPct === "number" && typeof dp.maxFlowLpm === "number") {
         dpCalc.textContent = "换算流量 " +
-          (dp.dutyPct / 100 * dp.maxFlowLpm).toFixed(2) + " L/min";
+          (dp.dutyPct / 100 * dp.maxFlowLpm).toFixed(2) + " L/h";
       } else {
         dpCalc.textContent = "换算流量 --";
       }
       dppSpinEcho(false);
-      dpHint.textContent = reason ||
-        "手动模式下拖滑块/输入频率、点叶轮启停；自动模式下由系统驱动。" +
-        "点浮层外或 × 关闭";
     }
     function dppGate(verb) {
       var reason = HSF.controlBlockedReason(
@@ -967,7 +1280,52 @@
       }
       return true;
     }
+    /* [2026-12-17] 自动模式热改：configSet auto 节的 runtimeValveControl。
+     * 载荷形状严格 {section:"auto", runtimeValveControl:{dosingValve:{mode,
+     * flowSet|openPct}}}，与桌面同款、复用过滤卡 L1068 范式。 */
+    function dppSendAuto(vc, verb) {
+      if (!ctx.canPerm(HSF.app.PERM.ACCOUNT_ADMIN)) {
+        HSF.statusMessage("权限不足：自动运行参数热改需管理员账户");
+        return;
+      }
+      dppBusy = true;
+      dppAutoDone = false;
+      HSF.statusMessage("加药计量泵 → 正在" + verb +
+        "（自动改当前子模式，立即生效不停机）…");
+      if (dppAutoTimer) clearTimeout(dppAutoTimer);
+      dppAutoTimer = setTimeout(function () {
+        dppAutoFinish(false, "超时：未收到服务端应答", verb);
+      }, 5500);
+      function onResp(doc) {
+        dppAutoFinish(!!(doc && doc.ok),
+          (doc && doc.ok) ? "已生效（立即生效、不停机）"
+            : ((doc && doc.err) || "未知原因"), verb);
+      }
+      function onErr(err) {
+        dppAutoFinish(false, String(err && err.message ? err.message : err),
+          verb);
+      }
+      HSF.api.configSet({
+        section: "auto",
+        runtimeValveControl: { dosingValve: vc }
+      }).then(onResp)["catch"](onErr);
+    }
+    function dppAutoFinish(ok, text, verb) {
+      if (dppAutoDone) return;
+      dppAutoDone = true;
+      dppBusy = false;
+      if (dppAutoTimer) { clearTimeout(dppAutoTimer); dppAutoTimer = null; }
+      HSF.statusMessage(ok ? ("加药计量泵：" + verb + "成功")
+        : ("加药计量泵" + verb + "失败：" + text));
+    }
     function dppSend(payload, verb) {
+      /* 自动模式：滑块/微调回调已把载荷构造成 vc（含 mode 键）⇒ 走
+       * configSet 热改；叶轮启停的 {running} 载荷无 mode ⇒ 仍走 0x0126
+       * 并被 dppGate 的自动闸拦（自动模式下远程启停照旧禁用）。 */
+      if (payload && Object.prototype.hasOwnProperty.call(payload, "mode")) {
+        dppSendAuto(payload, verb);
+        return;
+      }
       if (!dppGate(verb)) return;
       dppBusy = true;
       HSF.statusMessage("加药计量泵 → 正在" + verb + "…");
@@ -986,21 +1344,40 @@
         HSF.statusMessage("加药计量泵" + verb + "失败：" + err);
       });
     }
+    /* 由 dutyPct 造自动热改 vc（单位口径：流量档→flow/flowSet(L/h)，
+     * 百分比/频率档→fixed/openPct(频率 raw 1~180)。与桌面
+     * _dpp_make_auto_doc 同款，事实源是 flowSet(L/h)。 */
+    function dppMakeAutoVc(pct) {
+      pct = Math.max(0, Math.min(100, Number(pct) || 0));
+      if (dpUnitSel.value === "flow") {
+        var fl = pct / 100 * dppSpinMaxFlow();
+        fl = Math.max(0, Math.min(100000, fl));
+        return { mode: "flow", flowSet: fl };
+      }
+      var raw = pct / 100 * 180 / dppSpinFactor();
+      raw = Math.max(1, Math.min(180, raw));
+      return { mode: "fixed", openPct: raw };
+    }
     dpSlider.addEventListener("change", function () {
       if (!dppOpen) return;
-      dppSend({ dutyPct: Number(dpSlider.value) }, "频率下发");
+      var dppPct = Number(dpSlider.value);
+      dppSend(fmIsAuto() ? dppMakeAutoVc(dppPct) : { dutyPct: dppPct },
+              "频率下发");
       dppSpinEcho(false);
     });
     /* ---- 微调框单位换算（百分比/频率/流量 ⇄ dutyPct）----
-     * 频率 = 寄存器原值（180=100%）；流量 = duty%÷100×最大流量。
-     * 下发统一换算成 dutyPct（0x0126 只收百分比）。 */
+     * 频率 = 寄存器原值（180=100%）；流量档数值 = duty%÷100×最大流量
+     * （L/h 口径原值——2026-12-15 用户确认「数值对、单位标签曾错标
+     * L/min」，与最大流量同量纲直乘，无 60 倍换算；键名 maxFlowLpm
+     * 沿用）。下发统一换算成 dutyPct（0x0126 只收百分比）。 */
     var DP_SPIN_RANGES = {
       pct:  { min: 0, max: 100, step: 1 },
       freq: { min: 1, max: 180, step: 1 },
-      flow: { min: 0, max: 100000, step: 0.1 },
+      flow: { min: 0, max: 100000, step: 0.01 },
     };
     function dppSpinMaxFlow() {
       var dp = store.get("dosingpump") || {};
+      /* 泵最大流量（L/h 口径原值，直接用）。 */
       return (typeof dp.maxFlowLpm === "number" && dp.maxFlowLpm > 0)
         ? dp.maxFlowLpm : 10;
     }
@@ -1011,7 +1388,7 @@
     }
     function dppSpinToPct(v) {
       var u = dpUnitSel.value;
-      /* 频率(raw)→%：raw/180×100×系数；流量(L/min)→%：v÷maxFlow×100。 */
+      /* 频率(raw)→%：raw/180×100×系数；流量(L/h)→%：v÷maxFlow(L/h)×100。 */
       if (u === "freq") return v / 180 * 100 * dppSpinFactor();
       if (u === "flow") return v / dppSpinMaxFlow() * 100;
       return v;
@@ -1026,22 +1403,38 @@
       var u = dpUnitSel.value, r = DP_SPIN_RANGES[u];
       dpSpin.min = String(r.min);
       dpSpin.max = String(u === "flow"
-        ? dppSpinMaxFlow().toFixed(1) : r.max);
+        ? dppSpinMaxFlow().toFixed(2) : r.max);
       dpSpin.step = String(r.step);
     }
     function dppSpinEcho(force) {
       /* 打开弹卡/切单位 ⇒ 无条件回填；普通刷新 ⇒ 焦点在框内不覆盖
-       * （不打断输入）。 */
+       * （不打断输入）。[2026-12-17 自动模式不铺遥测] 自动模式下微调框
+       * 事实源=当前子模式配置（回显/用户输入），遥测 dutyPct（停止=0）
+       * 会在每拍覆盖回显（与桌面同步修）⇒ 自动模式改为**从滑块当前值
+       * 换算**（切单位保持用户设定一致，不碰遥测）。 */
+      dppSpinApplyRange();
+      if (fmIsAuto()) {
+        var pctAuto = Number(dpSlider.value);
+        dpSpin.value = String(
+          Math.round(dppPctToSpin(isFinite(pctAuto) ? pctAuto : 0) * 100)
+          / 100);
+        return;
+      }
       if (!force && document.activeElement === dpSpin) return;
       var dp = store.get("dosingpump") || {};
       var pct = (typeof dp.dutyPct === "number") ? dp.dutyPct : 0;
-      dppSpinApplyRange();
-      dpSpin.value = String(Math.round(dppPctToSpin(pct) * 10) / 10);
+      dpSpin.value = String(Math.round(dppPctToSpin(pct) * 100) / 100);
     }
     dpUnitSel.addEventListener("change", function () {
       dppSpinApplyRange();
       dppSpinEcho(true);
     });
+    /* [2026-12-14 用户「默认显示流量」] 缺省单位 = 流量 L/h（现场按
+     * 流量配药，百分比/频率是维护视角；2026-12-15 泵最大流量改 L/h）；
+     * wiring 之后置值并手动刷一次
+     * 范围（change 监听不响应程序化置值）。 */
+    dpUnitSel.value = "flow";
+    dppSpinApplyRange();
     dpSpin.addEventListener("change", function () {
       if (!dppOpen) return;
       var v = Number(dpSpin.value);
@@ -1052,7 +1445,8 @@
         return;
       }
       dpSlider.value = String(Math.round(pct));
-      dppSend({ dutyPct: pct }, "频率下发");
+      dppSend(fmIsAuto() ? dppMakeAutoVc(pct) : { dutyPct: pct },
+              "频率下发");
     });
     /* [2026-12-14 弹卡去按钮] 「启动/停止」按钮已删（启停直接点叶轮，
      * 客户端同款）⇒ dpStart/dpStop 的两个监听一并删除——漏删监听时
@@ -1161,6 +1555,12 @@
       HSF.el("div.card-title", { text: "过滤" }),
       fmRow, fmSub, fmWater.root,
     ]);
+    /* [过滤卡整卡可点 2026-12-17] 点过滤卡 ⇒ 弹进水调节阀参数浮层。
+     * [挂接位置 2026-12-17] 必须在 fmCard 创建之后（提前引用 ⇒ ReferenceError
+     * 整页 JS 崩、首页挂不上——doseCard 实锅同款）。 */
+    fmCard.style.cursor = "pointer";
+    fmCard.title = "单击设置进水调节阀（固定开合度 / 流量闭环）";
+    fmCard.addEventListener("click", function () { openFmPopup(); });
 
     /* [加药卡片 2026-12-05 用户「主界面制作加药卡片，显示瞬时、平均、
      *  总累计」] 数据源 = dosingflow 主题（store 同键），单位随服务端
@@ -1468,7 +1868,9 @@
       };
     }
     var doseInstant = doseRow("瞬时流量", 22);
-    var doseAvg = doseRow("平均流量", 22);
+    /* [删平均流量行 2026-12-14 用户口径] 主界面加药卡去掉「平均流量」
+     * （服务端 DF_KEY_AVG 键保留、K24 平均寄存器照读，只删主卡显示；
+     * 桌面客户端加药卡同批删）。 */
     var doseTotal = doseRow("加药量", 22);
     /* [加药搅拌泵状态行 2026-12-07 用户「网页端加药卡同款」] 与桌面客户端
      * 加药卡同款：卡内加一行「加药搅拌泵 ● 运行中 / ○ 已停止 / --」。
@@ -1499,7 +1901,7 @@
       set_state: function (s) { dosePumpImp.setState(s); },
     };
     var doseDataCol = HSF.el("div.dose-data-col", null,
-      [doseInstant.root, doseAvg.root, doseTotal.root]);
+      [doseInstant.root, doseTotal.root]);
     var doseRows = HSF.el("div.dose-two-col", null,
       [doseDataCol, dosePump.root]);
     /* [水流动画 2026-12-11 用户「水流还没做」] 加药卡同一条：速度按
@@ -1656,14 +2058,18 @@
       },
     });
     alarmMore.style.display = "none";
+    /* [2026-12-16 用户「点最近报警卡片应跳转到报警界面（客户端可以）」]
+     * 网页端原口径是"点卡展开 + 展开后链接跳页"，与桌面"点整卡直接跳页"
+     * 不一致 ⇒ 改为**点卡直接跳报警页**（客户端同款手感）；展开链接
+     * alarmMore 保留为兼容（点它仍跳页，stopPropagation 防双跳）。 */
     var alarmCard = HSF.el("div.card.alarm-card", {
       role: "button", tabindex: "0",
-      title: "点击展开报警原文",
-      onclick: function () { toggleAlarmExpand(); },
+      title: "点击查看报警页",
+      onclick: function () { HSF.router.go(11); },
       onkeydown: function (ev) {
         if (ev.key === "Enter" || ev.key === " ") {
           ev.preventDefault();
-          toggleAlarmExpand();
+          HSF.router.go(11);
         }
       },
     }, [
@@ -2244,13 +2650,17 @@
         var mode = modeSelect.value;
         payload = { on: true, autoMode: mode };
         busyText = "正在启动自动运行（" + modeNameOf(mode) + "）…";
-      } else if (kind === "stop") {
-        payload = { on: false };
-        busyText = "正在停止自动运行…";
-      } else {
-        payload = { op: 4 };
-        busyText = "正在复位（清除报警/急停锁存）…";
-      }
+    } else if (kind === "stop") {
+      payload = { on: false };
+      busyText = "正在停止自动运行…";
+      /* [2026-12-17 同步桌面口径] 停止/复位清用户选择保护位 ⇒ 服务端
+       * 粘性回显恢复（此前 modeUserPicked 一旦置位整个会话不再恢复）。 */
+      modeUserPicked = false;
+    } else {
+      payload = { op: 4 };
+      busyText = "正在复位（清除报警/急停锁存）…";
+      modeUserPicked = false;
+    }
       HSF.statusMessage(busyText);
       busy = kind;
       applyEnabled();
@@ -2725,9 +3135,12 @@
     function refreshDosing(doc) {
       var fresh = !!doc.fresh;
       var online = !!doc.online;
-      if (!fresh || !online) {
+      /* [停用也显示 2026-12-14 用户口径] 停用流量计时服务端带 instant
+       * （计量泵换算流量）与 doseAmount（历史锚定加药量）→ 不再整卡
+       * "--"，照常显示；离线且启用时这些键缺失 → 全 "--"（语义不变）。 */
+      var hasDisplay = (doc.doseAmount != null) || (doc.instant != null);
+      if (!fresh || (!online && !hasDisplay)) {
         doseInstant.set("--", C_TEXT, "");
-        doseAvg.set("--", C_TEXT, "");
         doseTotal.set("--", C_TEXT, "");
         doseWater.setFlow(null);        /* 无数据 ⇒ 水珠浅灰静止 */
         setNote(doseNote, !fresh ? "无数据"
@@ -2740,13 +3153,30 @@
       /* [单位缩短] 网页服务端给中文「分钟/小时」，三列窄卡放不下；
        * 用 min/h（与桌面客户端同口径）。 */
       var speedUnit = u + "/" + (doc.timeUnit === 1 ? "h" : "min");
-      doseInstant.set(fmt2(doc.instant), C_TEXT, speedUnit);
-      doseAvg.set(fmt2(doc.avg), C_TEXT, speedUnit);
-      doseTotal.set(fmtCum(doc.total), C_TEXT, u);
-      /* [水流动画 2026-12-11] 瞬时流量 + 速度单位（L/min | L/h）。 */
+      /* [2026-12-15 用户「主界面瞬时流量显示成升/时」] 主卡这一行统一
+       * 显示 L/h：instant 口径随 timeUnit——0(分钟，含停用分支泵换算
+       * L/min) ⇒ ×60；1(小时，K24 已是 L/h) ⇒ 原值。单位固定 L/h。
+       * 历史/参数页 K24 口径不动。 */
+      var lphFactor = doc.timeUnit === 1 ? 1 : 60;
+      doseInstant.set(doc.instant == null ? "--"
+        : fmt2(Number(doc.instant) * lphFactor), C_TEXT, "L/h");
+      /* [加药量 2026-12-14] 绑历史锚定显示值 doseAmount（服务端三分支都
+       * 发）；缺键（老服务端）回落 doc.total 旧口径；单位用 doseAmountUnit
+       * （最新历史 dosing_total_unit），缺了回落体积单位 u。 */
+      var doseVal = (doc.doseAmount != null) ? doc.doseAmount : doc.total;
+      var doseUnit = doc.doseAmountUnit || u;
+      doseTotal.set(fmtCum(doseVal), C_TEXT, doseUnit);
+      /* [水流动画 2026-12-11] 仍传 instant 原值（ref=60 是 L/min 量纲）
+       * + 原速度单位，不跟主卡显示改 L/h（小时档动画慢 60 倍是既存行为）。
+       * 停用分支的 instant 是计量泵换算流量 → 停用时动画照动（预期）。 */
       doseWater.setFlow(doc.instant == null ? null : Number(doc.instant),
                         speedUnit);
-      setNote(doseNote, "", C_SUB);
+      /* [note] 拆掉整卡早退后由 online 位区分：在线/停用清空（停用已按
+       * 新口径正常出数，「已停用」提示行是噪音，2026-12-14 用户口径），
+       * 只报真离线（启用但失联=既有文案）。 */
+      var doseOff = !online && !doc.disabled;
+      setNote(doseNote, doseOff ? (doc.text || "离线：从站失联") : "",
+              doseOff ? C_OFFLINE : C_SUB);
       refreshDosePump();
     }
 
@@ -3253,8 +3683,9 @@
      *
      *  [运行中] 每拍跟随实际模式：循环 ⇒ auto，单模式 ⇒ autoMode；
      *  下拉在运行中已禁用，对齐不会覆盖用户操作。
-     *  [未运行/暂停] 仅在用户没动过下拉时按服务端粘性对齐一次
-     *  （防止刷新页面后「屏幕启动」与「物理启动按钮」跑不同模式）。 */
+     *  [未运行/暂停] 仅在用户没动过下拉时按服务端粘性对齐
+     *  （防止刷新页面后「屏幕启动」与「物理启动按钮」跑不同模式；
+     *  停止/复位清保护位后恢复对齐）。 */
     function syncModeSelect(m, running) {
       if (!canAutoCtrl()) return;
       var srvMode = "";

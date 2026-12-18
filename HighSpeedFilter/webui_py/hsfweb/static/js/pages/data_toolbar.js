@@ -203,7 +203,10 @@
    * :param items: 选项名数组；:param o:
    *   allText（缺省"全部列"）/ initial:"all"|"none" / minChecked（至少保留
    *   几个勾选，0=允许全不勾）/ emptyText（空选独立文案，None 沿用 allText）/
-   *   onChange()（勾选变化回调，等价 selectionChanged）。
+   *   onChange()（勾选变化回调，等价 selectionChanged）/
+   *   values（与 items 平行的业务 id 数组；checkedValues() 返回勾选项的
+   *   id，不传 = 显示名兜底）/ locked（与 items 平行的 bool 数组：锁定条目
+   *   恒勾选且用户改不了——"配置里已勾选但设备已禁用"的存量占位）。
    * 汇总口径照参考 _summary_text：全勾 → allText（minChecked>0 时后缀
    * "（全部）"）；部分勾 → "、".join(names)；空选 → emptyText || allText。
    */
@@ -212,7 +215,21 @@
     var allText = o.allText || "全部列";
     var minChecked = Math.max(0, o.minChecked | 0);
     var labels = (items || []).map(String);
-    var checked = labels.map(function () { return o.initial === "all"; });
+    var values = Array.isArray(o.values) && o.values.length === labels.length
+      ? o.values.slice() : null;
+    /* [2026-12-18 修回显丢失] o.checked = **勾选条目的下标数组**（page14
+     * 实例卡设备多选的条目方案一次成型用）——此前构造函数只认 o.initial
+     * ⇒ 传入的 checked 被忽略 ⇒ 实例卡启动设备回显全未勾选（保存即丢
+     * 已勾设备）。无 o.checked 走旧 initial 口径（旧调用方零改动）。 */
+    var checked = Array.isArray(o.checked)
+      ? labels.map(function (_, i) { return o.checked.indexOf(i) >= 0; })
+      : labels.map(function () { return o.initial === "all"; });
+    var locked = Array.isArray(o.locked) && o.locked.length === labels.length
+      ? o.locked.map(Boolean)
+      : labels.map(function () { return false; });
+    /* [锁定恒勾选] 占位条目的存在意义就是"配置里还勾着"（构造期
+     * checkedIndexes 尚未回显，先把锁定项抬成勾选）。 */
+    checked = checked.map(function (on, i) { return on || locked[i]; });
     var checks = [];
 
     /* [箭头独立 2026-11-24 多尺寸目视实锅] 「▾」原来拼在按钮文本里，窄屏
@@ -240,9 +257,11 @@
       if (fire && o.onChange && !syncing) o.onChange();
     }
 
-    /** 改单项勾选（受 min_checked 约束）。返回是否真的改了。 */
+    /** 改单项勾选（受 min_checked 与锁定约束）。返回是否真的改了。 */
     function setChecked(index, on) {
       if (index < 0 || index >= checked.length) return false;
+      /* [锁定项不可改] 占位条目只用来保住"配置里还勾着"的事实。 */
+      if (locked[index]) return false;
       if (!on && minChecked > 0 && sum() <= minChecked) return false;
       if (checked[index] === on) return false;
       checked[index] = on;
@@ -270,7 +289,14 @@
         labels.forEach(function (label, i) {
           var cb = HSF.el("input.check", { type: "checkbox" });
           cb.checked = checked[i];
+          /* [锁定行置灰 2026-12-18] disabled 复选框 + 灰字行：点不动、
+             看得见（"配置里已勾选但设备已禁用"的存量占位）。 */
+          cb.disabled = !!locked[i];
           var row = HSF.el("label.mcc-item", null, [cb, HSF.el("span", { text: label })]);
+          if (locked[i]) {
+            row.style.opacity = "0.55";
+            row.style.cursor = "default";
+          }
           cb.addEventListener("change", function () {
             /* 至少留一列的约束在 setChecked 里；被拒时把勾选框回弹。 */
             if (!setChecked(i, cb.checked)) cb.checked = checked[i];
@@ -289,11 +315,23 @@
         checked.forEach(function (on, i) { if (on) out.push(i); });
         return out;
       },
-      /** 整体重设勾选（给定下标集合，其余全清；"整体回显"语义）。 */
+      /** 勾中条目的业务 id 列表（按条目顺序；未传 values = 显示名兜底）。
+       *  [为什么有它] 条目集合可能是**过滤过的**（禁用设备不在列表里）
+       *  ⇒ 调用方不能再用"勾选下标 ↔ 全表下标"的老映射——由控件自己
+       *  报每条的身份，调用方不再各自维护平行数组（会漂）。 */
+      checkedValues: function () {
+        var vals = values || labels;
+        return checked.map(function (on, i) { return on ? vals[i] : null; })
+          .filter(function (v) { return v !== null; });
+      },
+      /** 整体重设勾选（给定下标集合，其余全清；"整体回显"语义）。
+       *  [锁定恒勾选] 回显下标集不含锁定项也不解勾。 */
       setCheckedIndexes: function (indexes) {
         var want = {};
         (indexes || []).forEach(function (i) { want[i | 0] = true; });
-        checked = labels.map(function (_l, i) { return !!want[i]; });
+        checked = labels.map(function (_l, i) {
+          return !!want[i] || !!locked[i];
+        });
         syncing = true;
         try {
           checks.forEach(function (cb, i) { if (cb) cb.checked = checked[i]; });
@@ -316,6 +354,32 @@
         if (next.length !== labels.length) return false;
         labels = next;
         syncText(false);
+        return true;
+      },
+      /** 整体替换条目（**项数可变**）：重建文字/勾选/锁定/值并刷汇总。
+       *  :param o: values / checked（下标数组）/ locked（下标数组）。
+       *  [与 setLabels 的分工] setLabels 只改名不改条目（趋势图例）；
+       *  这里是"选项集合本身变了"——自动模式「启动设备」按服务端配置
+       *  的设备启停重建可选清单（禁用设备从列表里去掉、配置里已勾选的
+       *  禁用设备以锁定占位条目追加在尾部）。旧调用方不用它，行为不变。 */
+      setItems: function (items, o2) {
+        o2 = o2 || {};
+        var next = (items || []).map(String);
+        var want = {};
+        (o2.checked || []).forEach(function (i) { want[i | 0] = true; });
+        var lock = {};
+        (o2.locked || []).forEach(function (i) { lock[i | 0] = true; });
+        labels = next;
+        values = Array.isArray(o2.values) && o2.values.length === labels.length
+          ? o2.values.slice() : null;
+        locked = labels.map(function (_l, i) { return !!lock[i]; });
+        checked = labels.map(function (_l, i) {
+          return !!want[i] || locked[i];
+        });
+        /* 浮层若开着，旧条目的勾选框已过期 → 直接收起（下次点开重建）。 */
+        if (openPopupState && openPopupState.owner === api) closeAnchoredPopup();
+        checks = [];
+        syncText(true);
         return true;
       },
       destroy: function () {

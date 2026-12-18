@@ -204,16 +204,22 @@ def main():
               "%s" % (file_cycle.get("stage_minutes"),))
         # [2026-11-26 实例化] 显式 instances（含逐实例 press1/换相策略）
         # 落盘往返。
+        # [定时切换 2026-12-18] (值,单位) 与 timer_minutes 是同一事实源的
+        # 两份键形（值+单位为准）⇒ 手拼实例必须成对给（timer_value 缺省
+        # 10.0/m 若与 timer_minutes 不一致，load 会按值+单位派生把分钟数
+        # 改写——SET/normalize 两条出口都成对同步，手拼夹具同规）。
         cfg.auto_cycle["instances"] = [
             dict(proto.default_cycle_instance("produce"),
                  devices=["valve1", "stirPump"], stir_rpm=700,
                  stir_reverse=True, press_enabled=True, press_threshold=0.3,
                  timer_enabled=False, timer_minutes=30,
+                 timer_value=30.0, timer_unit=proto.AUTO_TIME_UNIT_M,
                  stir_switch_policy=proto.AUTO_SWITCH_POLICY_CARRY,
                  press1_enabled=True, press1_threshold=1.2,
                  inlet_switch_policy=proto.AUTO_SWITCH_POLICY_DIRECT),
             dict(proto.default_cycle_instance("rinse"),
-                 devices=["valve3"], timer_enabled=True, timer_minutes=7),
+                 devices=["valve3"], timer_enabled=True, timer_minutes=7,
+                 timer_value=7.0, timer_unit=proto.AUTO_TIME_UNIT_M),
         ]
         cfg.auto_cycle["instances_explicit"] = True
         cfg.save()
@@ -226,7 +232,10 @@ def main():
               == proto.AUTO_SWITCH_POLICY_CARRY
               and cfg3.auto_cycle["instances"][0]["press1_threshold"] == 1.2
               and cfg3.auto_cycle["instances"][0]["stir_rpm"] == 700
-              and cfg3.auto_cycle["instances"][1]["timer_minutes"] == 7,
+              and cfg3.auto_cycle["instances"][1]["timer_minutes"] == 7
+              and cfg3.auto_cycle["instances"][1]["timer_value"] == 7.0
+              and cfg3.auto_cycle["instances"][1]["timer_unit"]
+              == proto.AUTO_TIME_UNIT_M,
               "%s" % (cfg3.auto_cycle.get("instances"),))
         check("显式 instances 下派生视图一致（cycleModes 去重保序）",
               list(cfg3.auto_cycle.get("cycle_modes") or [])

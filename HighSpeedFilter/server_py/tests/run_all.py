@@ -311,6 +311,11 @@ def main():
     results.append(("加药计量泵", run([py, "tests/test_dosing_pump.py"],
                                   "加药计量泵（配置/设备/sim/自动闭环三分支）",
                                   timeout=300)))
+    # [加药量显示锚定 2026-12-14] 主界面加药卡显示改造：锚定器状态机
+    # （启动沿锚定/负差重锚/泵停保留）+ 计量泵互逆公式 + 启动恢复查询。
+    results.append(("加药量显示锚定", run([py, "tests/test_dose_display.py"],
+                                       "加药量显示锚定（tracker/互逆公式/"
+                                       "latest_dosing_total）")))
     # [采集连接参数 2026-12-04] 逐设备 485 串口/波特率 + TCP IP/端口：
     # 配置层往返/冲突检测 + App 层逐键校验 + 真 sim 端到端（SET 后重建
     # 采集栈生效、同口异速整包拒 + 回滚、同值回写不重建）。
@@ -334,6 +339,12 @@ def main():
     # 表达式（末尾两列）；离线/停用不写键。
     results.append(("历史加药两列", run([py, "tests/test_history_dosing.py"],
                                      "历史加药瞬时流量/累计量（落库/显示/离线NULL）")))
+    # [长期累计 cfg 持久化/清零 2026-12-15] 三个长期累计写 cfg runtime
+    # 节（produce_total_m3/clean_total_m3/dose_total_l）；启动 cfg 优先、
+    # 历史兜底；10s 节流 + 沿强制；0x0127 产水/清洗分别清零。
+    results.append(("长期累计cfg持久化", run(
+        [py, "tests/test_stat_totals_persist.py"],
+        "长期累计（cfg 持久化/节流/0x0127 清零/重启恢复）")))
     # 元门禁放最后：此时上面所有 test_*.py 都已注册，扫差集才能全绿。
     results.append(("孤儿测试元门禁", run([py, "tests/test_no_orphans.py"],
                                      "所有 test_*.py 都注册进 run_all（防静默腐化）")))

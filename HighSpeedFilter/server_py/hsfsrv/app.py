@@ -25,6 +25,7 @@ from . import bson
 from . import buttons
 from . import camera as camera_mod
 from . import devices
+from . import dosedisp
 from . import modbus
 from . import permissions
 from . import store
@@ -139,7 +140,7 @@ class HealthEntry(object):
         #: [停用标志 2026-12-03 用户口径「关闭采集后，不再检测是否离线，
         #: 显示禁用」] True = 该设备被采集开关关掉（health 维持 OFFLINE、
         #: text="已停用" 只为对外兼容；**disabled 才是"停用"的权威标志**）
-        #: ⇒ 健康边沿不写离线/恢复告警、客户端状态列显示「禁用」而非
+        #: → 健康边沿不写离线/恢复告警、客户端状态列显示「禁用」而非
         #: 「离线」、离线计数不计它。未装配（非停用）条目保持 False。
         self.disabled = bool(disabled)
 
@@ -148,7 +149,7 @@ class HealthEntry(object):
 
         [必须含 addr] 否则改了配置里的 IP/站号，健康快照的 seq 不变，
         客户端不会重绘 —— 界面会一直显示旧地址。
-        [必须含 disabled] 停用/启用切换要触发 seq 前进 ⇒ 客户端重绘
+        [必须含 disabled] 停用/启用切换要触发 seq 前进 → 客户端重绘
         状态列（「离线」↔「禁用」）。
         """
         return (self.name, self.kind, self.side, self.health, self.error,
@@ -190,7 +191,7 @@ def _valid_host_text(text):
     """IPv4/IPv6 字面量或合法主机名（RFC 1123 简化）。
 
     [用户口径 2026-12-04「ip 和端口输入后要验证是否合法」] Modbus TCP
-    模块地址写错时表现为"设备一直离线"，很难和接线问题区分 ⇒ SET 时
+    模块地址写错时表现为"设备一直离线"，很难和接线问题区分 → SET 时
     fail-closed 明确拒（空白/带空格/拼音点/段值越界都不收）。主机名按
     标签校验（字母数字与连字符，标签首尾不能是连字符）。
     """
@@ -241,12 +242,18 @@ def _auto_vc_view(mode_cfg, dev):
     out[proto.AUTO_VC_MODE] = mode
     # [PID 全局化 2026-12-09] 键表只剩工艺三键——kp/ki/kd 不再出现在
     # 模式级视图（闭环增益统一走全局 valvePid，见 _config_auto_doc）。
+    # [停用计量泵呈现 2026-12-15] 加药阀该项在两设备停用时存泵频率
+    # 1~180；这里只做展示归一化，放宽上限不会改变 0~100 的既有值。
+    _pf = dev == "dosingValve"
     for key, lo, hi in ((proto.AUTO_VC_OPEN_PCT,
                          proto.AUTO_VC_OPEN_PCT_MIN,
                          proto.AUTO_VC_OPEN_PCT_MAX),
                         (proto.AUTO_VC_FLOW_SET,
                          proto.AUTO_VC_FLOW_SET_MIN,
                          proto.AUTO_VC_FLOW_SET_MAX)):
+        if _pf and key == proto.AUTO_VC_OPEN_PCT:
+            # 停用计量泵呈现：该项存泵频率 1~180（键名不改）。
+            lo, hi = proto.AUTO_VC_FREQ_MIN, proto.AUTO_VC_FREQ_MAX
         try:
             out[key] = max(lo, min(hi, float(sub.get(key, dflt[key]))))
         except (TypeError, ValueError):
@@ -258,7 +265,7 @@ def _cfg_obj_snapshot(obj):
     """浅快照一个配置对象（普通对象取 __dict__；__slots__ 对象逐槽取）。
 
     [为什么] SerialConfig / AnalogConfig / StorageConfig 都是 `__slots__`
-    类 ⇒ **没有 __dict__** ⇒ 直接访问会抛 AttributeError（实测：整条
+    类 → **没有 __dict__** → 直接访问会抛 AttributeError（实测：整条
     配置 SET 报「服务端处理异常：AttributeError」）。
     """
     if obj is None:
@@ -298,14 +305,14 @@ def _cfg_obj_restore(obj, snap):
 def strict_bool(value, key):
     """严格取布尔：只认真正的布尔值（或 0/1），其它**明确报错**。
 
-    [为什么不能用 `bool(value)`] `bool("false")` 是 **True** ⇒ 载荷里写成
+    [为什么不能用 `bool(value)`] `bool("false")` 是 **True** → 载荷里写成
     字符串 `"false"`（客户端拼错、老版本客户端发字符串）时，"只报警不停机"
-    会被当成"**直接停机**"⇒ 现场误停线。布尔开关在本项目里全是**安全
-    语义**（是否停设备、是否关阀复位、是否启用保护）⇒ 宁可报错让人看见，
+    会被当成"**直接停机**"→ 现场误停线。布尔开关在本项目里全是**安全
+    语义**（是否停设备、是否关阀复位、是否启用保护）→ 宁可报错让人看见，
     也不能猜。
 
     [为什么放行 0/1] JSON 里 0/1 是无歧义的整数开关（有些客户端这么发）
-    ⇒ 接受；但**字符串**一律拒（"0"/"false" 到底是啥只能靠猜）。
+    → 接受；但**字符串**一律拒（"0"/"false" 到底是啥只能靠猜）。
 
     :raises ValueError: 值不是布尔/0/1。
     """
@@ -349,8 +356,8 @@ def _cfg_cycle_log(app, msg, category=None):
 def _looks_like_host(text):
     """像 IPv4 地址或主机名吗（**只做形状校验**，不做 DNS 解析）。
 
-    [为什么需要] 相机 IP 写错 ⇒ 服务端连不上、画面全黑，现场分不清是
-    "相机坏了"还是"地址写错了" ⇒ 形状都不像的地址当场拒掉（fail-closed）。
+    [为什么需要] 相机 IP 写错 → 服务端连不上、画面全黑，现场分不清是
+    "相机坏了"还是"地址写错了" → 形状都不像的地址当场拒掉（fail-closed）。
     """
     if not text:
         return False
@@ -402,6 +409,9 @@ class App(object):
     SMART_VALVE_PUSH_MS = 500
     #: 加药两台的推送节拍：流量/阀位都是慢变量，500ms 足够（与浊度/泵同档）。
     DOSING_PUSH_MS = 500
+    #: [加药量 cfg 持久化 2026-12-15] 每 10 秒节流把加药量写进 cfg runtime
+    #: 节（dose_total_l）；停泵沿/清零沿/退出路径强制写（不等节流）。
+    DOSE_PERSIST_MS = 10000
     #: 数字量没有模拟量的「慢变量」特性，跟基准节拍即可。
 
     #: 陈旧阈值（毫秒）：超过即判数据失效。
@@ -418,6 +428,11 @@ class App(object):
 
     #: 健康巡检节拍（毫秒）。事件驱动：状态不变不推，故不必太快。
     HEALTH_TICK_MS = 500
+
+    #: [阀故障 30s 自愈门 2026-12-17] 进水/加药调节阀故障边沿先报警不锁存，
+    #: 持续超过此时长仍未恢复才锁存（对齐旧口径的锁存/停机效果）；期间自愈
+    #: 则清计时不锁存、不影响自动运行。变频器故障锁存逻辑不受此门影响。
+    VALVE_FAULT_LATCH_MS = 30000
 
     def __init__(self, config, log=None):
         self.cfg = config
@@ -459,6 +474,17 @@ class App(object):
         #: 加药计量泵（雷德西浦，路 A 115200·站 9；2026-12-12 接入）。
         #: 装配恒建对象，enabled 只门控轮询（与加药两台同口径）。
         self.dosing_pump = None
+        #: [加药量显示锚定器 2026-12-14] 主界面加药卡"历史锚定"口径的
+        #: 纯状态机（dosedisp.DoseDisplayTracker）：有流量计 = 启动沿锚定
+        #: H0+(M_now-M0)，无流量计 = 最新历史 dosing_total；不逐拍查历史
+        #: （历史在并发写入会重复计数），锚一次用到底，下次启动再重锚。
+        self._dose_tracker = dosedisp.DoseDisplayTracker()
+        #: [加药量 cfg 持久化 2026-12-15] 上一次把加药量写进 cfg runtime 节
+        #: 的时刻（单调毫秒；0 = 还没写过）。每 DOSE_PERSIST_MS 节流写一次；
+        #: 停泵沿/清零沿/退出路径强制写。
+        self._dose_last_persist_ms = 0
+        #: 上一拍计量泵运行位（停泵沿判定用；上升/下降沿都只记状态）。
+        self._dose_prev_running = False
         #: 进水泵组（数字量模块上的一路 DO，只有输出无反馈）
         self.pump_bank = None
         self.analog = None
@@ -473,14 +499,14 @@ class App(object):
         # ---- 相机（2026-11-19 新增）----
         #: 相机采集器（RTSP → 板端硬解 → JPEG 帧队列）；未启用时为 None。
         self.camera = None
-        #: 上一帧已发布的**帧序号**（只推新帧 ⇒ 同一帧不重复推）。
+        #: 上一帧已发布的**帧序号**（只推新帧 → 同一帧不重复推）。
         self._camera_published_seq = -1
         #: 相机状态快照（在线/帧数/错误），随配置快照一起给客户端。
         self._camera_status = {"online": False, "frames": 0, "error": ""}
 
         # ---- 推送闸 ----
         # [2026-12-04 抽出] 连接参数变更要走 rebuild_devices()（关连接→
-        # 重装配→起轮询）⇒ build_devices 必须**幂等**：append 类闸每组
+        # 重装配→起轮询）→ build_devices 必须**幂等**：append 类闸每组
         # 重置一次，否则重建后同一设备攒两道闸、推送间隔被砍半。
         self._reset_gates()
 
@@ -510,7 +536,7 @@ class App(object):
         #: 恢复）。
         self._fm_alarm_reported = False
         #: [去抖 2026-11-30] 本进程**真实上报过**流量计报警没有。基线挂着
-        #: 的报警（启动时已如此）从没推给操作员 ⇒ 它回落时**不推「已恢
+        #: 的报警（启动时已如此）从没推给操作员 → 它回落时**不推「已恢
         #: 复」**（没出现过却推恢复＝假消息）；真实上报过才推。
         self._fm_alarm_ever_reported = False
         #: [去抖 2026-11-30] 非零报警位**连续挂起**的起始时刻（单调毫秒；
@@ -519,7 +545,7 @@ class App(object):
         self._fm_alarm_pending_since = -1
         #: 变频器故障状态（上次值；边沿判定用；2026-11-15）。
         #: [为什么不用"已取过基线"标志] 启动就带着故障**也要报**（那是真故障，
-        #:  设备带着故障上线必须让人看见）⇒ 首帧与后续同口径。
+        #:  设备带着故障上线必须让人看见）→ 首帧与后续同口径。
         self._vfd_faulted = False
         #: 智能执行器故障状态（按 index 记上一拍是否故障；边沿判定用；
         #: 2026-12-03）。首拍记基线——但启动就带着故障**也要报**（同 VFD
@@ -528,8 +554,15 @@ class App(object):
         #: 加药调节阀故障状态（上一拍；边沿判定用；2026-12-05 与进水
         #: 调节阀同口径）。None = 还没看过（首拍记基线，带故障也报）。
         self._dv_faulted = None
+        #: [阀故障 30s 自愈门 2026-12-17] 边沿报警不立即锁存：记录故障起始
+        #: 单调毫秒（-1 = 当前无未恢复故障），持续超过 30s 才锁存；恢复即
+        #: 清零，下次故障重新计时。进水调节阀逐台（index -> ms）/ 加药阀单值。
+        self._sv_fault_since = {}
+        self._sv_fault_latched = {}
+        self._dv_fault_since = -1
+        self._dv_fault_latched = False
         #: 「进水泵开着且流量计报空管」这件事**成立**的时刻（单调毫秒；
-        #: 0 = 当前不成立）。持续超过配置的超时 ⇒ 保护动作。
+        #: 0 = 当前不成立）。持续超过配置的超时 → 保护动作。
         self._protect_since_ms = 0
         #: 压差**连续**超过上限的起始时刻（0 = 当前未超；去抖用）。
         self._press_high_since_ms = 0
@@ -544,7 +577,7 @@ class App(object):
 
         # ---- 设备掉线保护（device_guard；2026-12-03 新增）----
         #: 各设备上一拍是否"掉线"（键 = proto.DEVICE_GUARD_DEVICE_KEYS；
-        #: 值 = bool）⇒ **边沿**判定用（正常→掉线才发告警，掉线挂着不重发）。
+        #: 值 = bool）→ **边沿**判定用（正常→掉线才发告警，掉线挂着不重发）。
         self._dg_offline = {}
         #: 掉线时触发了「停机 + 锁存」的设备键（恢复日志只对它们记——
         #: 仅当之前因它锁过才说"报警仍锁存"；解锁仍只走人工复位）。
@@ -562,7 +595,7 @@ class App(object):
         #: [485 轮询调度 2026-12-12] 每条总线（master 实例）一个 PollPlan：
         #: 实测单台整轮耗时 + 按周期排序/相位，整轮串行化避免踩踏。
         self._poll_plans = []
-        #: 数字量通道名是否已变更（true ⇒ 下一拍主动下发一帧只含名字的
+        #: 数字量通道名是否已变更（true → 下一拍主动下发一帧只含名字的
         #: full 帧）。对齐 C 侧 s_digitalNamesDirty /
         #: HsfServerApp_notifyChannelNamesChanged：名字是部署参数（点位
         #: 映射来自配置），装配/配置变更处置位一次，见
@@ -581,14 +614,14 @@ class App(object):
         #:
         #: [日志类别 = auto] 本模块全部日志都是自动运行生命周期事件
         #: （启动/停止/急停/复位/全停/运行相位/现场按钮受理），类别是
-        #: **调用点的属性** ⇒ 装配处绑定一次，模块内经单参 log() 自然带上。
+        #: **调用点的属性** → 装配处绑定一次，模块内经单参 log() 自然带上。
         self.auto_ctx = autocontrol.AutoContext(
             self, log=self._log_as(proto.LOG_CAT_AUTO))
         self.auto_controller = autocontrol.AutoController(
             self.auto_ctx, log=self._log_as(proto.LOG_CAT_AUTO),
             on_reset=self._on_field_reset)
         # [设备掉线保护 2026-12-03] 启动闸注入：block=True 且当前掉线的
-        # 设备 ⇒ start_preconditions 拒启动（远程 op=1 / 现场启动按钮 /
+        # 设备 → start_preconditions 拒启动（远程 op=1 / 现场启动按钮 /
         # 启动灯 ready 三处同源，见 autocontrol.start_preconditions）。
         self.auto_controller.set_offline_block_fn(self._offline_block_text)
 
@@ -687,7 +720,7 @@ class App(object):
 
             [站号冲突明确记日志 + 跳过挂载] 同一条虚拟总线上两台从站同号
             = 后挂的会把先挂的**静默覆盖**（老 sim 的浊度站2 覆盖变频器
-            站2 实锅同款）⇒ 绝不覆盖；但也不为配置冲突炸掉整个服务端
+            站2 实锅同款）→ 绝不覆盖；但也不为配置冲突炸掉整个服务端
             （现场可能先改了别的设备站号）——响亮记一条日志、跳过该台
             挂载。后果是该执行器读不到（健康表「从站失联」+ 日志有记录），
             与真机"两台从站同号互相踢"的表现一致，fail-closed 不装死。
@@ -728,7 +761,7 @@ class App(object):
             （可配旋钮；缺省 2.27 L/min）。
 
             [必须按 bus 过滤 2026-12-03 复核实锅] make_rtu 建**每一条**总线
-            时都会调用本函数；不比较 cfg 里的 bus ⇒ 两台模型会被同时挂到
+            时都会调用本函数；不比较 cfg 里的 bus → 两台模型会被同时挂到
             路 A 与路 B（规格 §3.3 要求"挂到对应 bus"）——副作用是另一条
             总线上若恰有同站号设备会误报"站号冲突"，且模型重复挂载。
             设备侧 master 工厂本来就按 bus 取线（make_dosing_*_master），
@@ -778,7 +811,7 @@ class App(object):
             :param bus: "a"=变频器/温湿度那条（115200），
                         "b"=流量计/浊度仪那条（9600）。
             :param dev: 485 设备键（vfd/temphum/turbidity1/turbidity2/
-                        flowmeter/dosing_flow/dosing_valve）。给了它 ⇒ 该设备
+                        flowmeter/dosing_flow/dosing_valve）。给了它 → 该设备
                         **逐台连接覆盖**（cfg.device_serial）优先，缺键才用
                         总线缺省 —— 远端设置改过串口/波特率的设备走这条。
             :param port: 显式串口号（智能执行器逐台覆盖用；非 None 时优先于
@@ -813,7 +846,7 @@ class App(object):
                     # sim 也按 bus 各建一台 VirtualMultiMaster——不能像早先
                     # 那样把全部从站塞进同一张表：站号表按配置走之后，浊度
                     # 站 2 会把变频器站 2（两路缺省都指向 2）从表里**覆盖**
-                    # ⇒ VFD 写 0x1000 落进"浊度仪只读"。真实现场两台从站
+                    # → VFD 写 0x1000 落进"浊度仪只读"。真实现场两台从站
                     # 根本不在同一条线上，建模必须与接线一致。
                     if bus == "b":
                         models = {}
@@ -1244,8 +1277,8 @@ class App(object):
         """模式同步到设备层 / 自动控制器。
 
         :param switched: 本次是**模式真的发生了切换**（不是幂等重放）。
-            切换 ⇒ 关闭所有设备（双向，见下面的「切模式 ⇒ 全停」）；
-            幂等重放 ⇒ 不动设备（见「幂等重放不动设备」）。
+            切换 → 关闭所有设备（双向，见下面的「切模式 → 全停」）；
+            幂等重放 → 不动设备（见「幂等重放不动设备」）。
 
         [⚠ 安全口径 2026-11-05 订正：进自动**不**自动启动控制器]
         原实现是"进自动就 ctl.start()"，等于把一个模式开关变成了**设备启动
@@ -1259,7 +1292,7 @@ class App(object):
         还在自动跑 = 手动模式下设备被偷偷驱动，是硬性安全问题）。
         启动路径在独立的 CMD_AUTO_CONTROL 里，见 _h_auto_control。
 
-        [2026-11-10 用户口径：切换模式 ⇒ 关闭所有设备（**双向**）]
+        [2026-11-10 用户口径：切换模式 → 关闭所有设备（**双向**）]
         「切换模式后要关闭所有设备，只有按了启动按钮后设备才允许工作，
         这是自动模式的运行逻辑」：
             · 切到自动：自动模式会**拒掉全部远程控制**、控制器又要等人按
@@ -1281,17 +1314,17 @@ class App(object):
             return
         now = self._now_ms()
         if not self.is_auto():
-            # 退自动 ⇒ 必须停控制器（安全，单向，与是否切换无关：手动模式
+            # 退自动 → 必须停控制器（安全，单向，与是否切换无关：手动模式
             # 下控制器还跑着 = 设备被偷偷驱动）。
             # [不判 ctl.running] 控制器可能已经停了但设备还在转（比如上一批
             # 全停失败了一台），此时切手动仍要再停一次 —— 这是补漏机会。
             # [全停只在真切换时做] 幂等重放（同一模式再下一遍）不动设备：
             # 手动模式下设备正由人操作，停掉人家手动开的泵是事故。
             # [阀一定关回 2026-11-12] 切模式的全停是**既有安全契约**
-            # （「切换模式 ⇒ 关闭所有设备」含阀），不受"停止/急停是否复位
-            # 阀"的新配置影响 ⇒ 显式 reset_valves=True。
+            # （「切换模式 → 关闭所有设备」含阀），不受"停止/急停是否复位
+            # 阀"的新配置影响 → 显式 reset_valves=True。
             # [切模式＝重来 2026-11-19 用户口径] 切模式不是"人按停止"
-            # ⇒ 清掉暂停态（下次启动从头），只有普通停止命令保留暂停。
+            # → 清掉暂停态（下次启动从头），只有普通停止命令保留暂停。
             ctl.stop(now, stop_devices=switched, reason="切回手动",
                      reset_valves=True, clear_pause=True)
             # 类别 = auto（模式切换，与 C 侧 hsfAppApplyModeToDevices 的
@@ -1303,7 +1336,7 @@ class App(object):
             # 跟随"设备在动"——见 buttons.ButtonStation.poll）。
             ctl._sync_station()
         elif switched:
-            # 切到自动 ⇒ 也全停设备（2026-11-10 用户口径「切换模式后要关闭
+            # 切到自动 → 也全停设备（2026-11-10 用户口径「切换模式后要关闭
             # 所有设备」）：自动模式拒掉全部远程控制，控制器又要等人按启动
             # 才跑 —— 设备若还转着，现场既停不掉也看不到谁在驱动它。
             # [不启动控制器] 模式开关不是启动按钮：设备要等"启动"才允许工作。
@@ -1343,7 +1376,7 @@ class App(object):
             self.apply_mode_to_devices(switched=False)
             return True
         self.run_mode = mode
-        # 真切换 ⇒ 关闭所有设备（双向；2026-11-10 用户口径）。
+        # 真切换 → 关闭所有设备（双向；2026-11-10 用户口径）。
         self.apply_mode_to_devices(switched=True)
         self.cfg.save_run_mode(mode)
         self._log_with_store("运行模式切到 %s（远程控制%s）"
@@ -1370,7 +1403,7 @@ class App(object):
     def _auto_state_extra(self):
         """运行状态快照的公共部分（CMD_RUN_MODE 查询 / 0x0115 应答 extra 共用）。
 
-        [除了自动状态族，还带「最近报警」] 主页要一行「最近报警」摘要 ⇒
+        [除了自动状态族，还带「最近报警」] 主页要一行「最近报警」摘要 →
         放进**每次都发的**状态快照里（客户端 1s 轮询一次，已经在了），
         不必让主页再发一条分页命令。
         """
@@ -1381,19 +1414,19 @@ class App(object):
             stage_elapsed, stage_total = -1, 0
         # [回显口径 2026-11-13·对齐 C reportedMode] 组合模式把子阶段记账在
         # ctl.mode（运行中报子阶段）；停止/急停收尾把 ctl.mode 还原 "auto"
-        # （与 C s_mode 分账同口径，使无 mode 再启动重进循环）⇒ 停止后带
+        # （与 C s_mode 分账同口径，使无 mode 再启动重进循环）→ 停止后带
         # 循环记忆时改报**记忆阶段**（「下次将从哪一步继续」，C
         # HsfServerAutoMode_reportedMode 同款三分支），两端键值逐字一致。
         rep_mode = getattr(ctl, "mode", "") or ""
         if ctl is not None and not getattr(ctl, "running", False):
             # [粘性分账 2026-11-18] 停止时 self.mode 是「上次跑的模式」，
-            # 而用户**当前选中**的可能是另一个（运行中改过下拉）⇒ 停止后
+            # 而用户**当前选中**的可能是另一个（运行中改过下拉）→ 停止后
             # 报粘性（selected_mode）：客户端据此回显下拉，也保证
             # 「物理启动按钮」与「屏幕启动按钮」按同一个模式跑。
             rep_mode = (getattr(ctl, "selected_mode", "") or rep_mode)
         # [2026-11-26 实例化] 记忆校验改按**实例下标**有效性：同 mode 可
-        # 重复出现在实例列表里 ⇒ mode id 成员判断区分不了是第几个，且
-        # 下标越界（列表被改短）时 mode 可能仍在列表 ⇒ 会误报有效阶段。
+        # 重复出现在实例列表里 → mode id 成员判断区分不了是第几个，且
+        # 下标越界（列表被改短）时 mode 可能仍在列表 → 会误报有效阶段。
         resume_idx = int(getattr(ctl, "_cycle_resume_idx", -1)) \
             if ctl is not None else -1
         resume_mode = str(getattr(ctl, "_cycle_resume_mode", "") or "") \
@@ -1402,7 +1435,7 @@ class App(object):
         # 下标是否越界（同 mode 多实例时 mode id 成员判断会漏报越界）。
         # [2026-11-27 工作流] 还要比对**该下标的 mode 名**：暂停期间改了
         # 实例顺序/内容时，只判长度会报「从 rinse/#1 继续」而 start() 实际
-        # 按下标跑新列表里的 produce ⇒ 回显与续跑不一致。mode 不一致则
+        # 按下标跑新列表里的 produce → 回显与续跑不一致。mode 不一致则
         # 视为记忆失效（回显 auto，start 从头）。
         try:
             _stages = ctl.cycle_stages() if ctl is not None else []
@@ -1422,8 +1455,8 @@ class App(object):
                         and _stage_mode_ok)
         if ctl is not None and rep_mode == proto.AUTO_MODE_AUTO \
                 and not getattr(ctl, "running", False):
-            # 下标有效且有记忆模式 id ⇒ 报记忆实例的 mode id；越界/无记忆
-            # ⇒ 回显 "auto"（别显示一个下次不会跑的实例）。
+            # 下标有效且有记忆模式 id → 报记忆实例的 mode id；越界/无记忆
+            # → 回显 "auto"（别显示一个下次不会跑的实例）。
             rep_mode = resume_mode if resume_valid else proto.AUTO_MODE_AUTO
         running = bool(getattr(ctl, "running", False)) if ctl is not None \
             else False
@@ -1437,8 +1470,8 @@ class App(object):
                 stage_idx = -1
         else:
             stage_idx = -1
-        # [实例标题 2026-11-27] 循环运行 ⇒ 当前实例标题（「产水模式2」，
-        # 同 mode 第 2 个）；暂停 ⇒ 记住的那个实例；单模式/无循环 ⇒ ""
+        # [实例标题 2026-11-27] 循环运行 → 当前实例标题（「产水模式2」，
+        # 同 mode 第 2 个）；暂停 → 记住的那个实例；单模式/无循环 → ""
         # （用户口径：单模式不带序号后缀）。与服务端日志/报错同一算法。
         stage_title = ""
         try:
@@ -1451,7 +1484,7 @@ class App(object):
         except Exception:                           # noqa: BLE001
             stage_title = ""
         # [组合循环进度] 从**当前阶段项**取（展开项自带 _rep_*；暂停态
-        # 用记住的下标项）。不在组内 ⇒ 空/0/0，客户端不显示。
+        # 用记住的下标项）。不在组内 → 空/0/0，客户端不显示。
         _rep_group, _rep_cur, _rep_total = "", 0, 0
         try:
             _cur_item = None
@@ -1466,7 +1499,7 @@ class App(object):
         except Exception:                       # noqa: BLE001
             _rep_group, _rep_cur, _rep_total = "", 0, 0
         # [顶层循环次数 2026-11-27] 当前轮次 / 总轮数（控制器快照口径）。
-        # 访问器异常（老夹具/桩）⇒ 0/0（= 不可用），不让状态快照整条失败。
+        # 访问器异常（老夹具/桩）→ 0/0（= 不可用），不让状态快照整条失败。
         _round, _round_total = 0, 0
         try:
             if ctl is not None:
@@ -1485,7 +1518,7 @@ class App(object):
             # [顶层循环次数进度 2026-11-27] 当前第几轮 / 配置总轮数
             # （0=一直循环；0=不在循环）。取控制器的**快照口径**访问器
             # （运行期改 topRepeat 不打断当前循环）。控制器缺这两个方法
-            # （老夹具/桩）⇒ 报 0，不抛异常也不编造轮次。
+            # （老夹具/桩）→ 报 0，不抛异常也不编造轮次。
             proto.KEY_AUTO_ROUND: _round,
             proto.KEY_AUTO_ROUND_TOTAL: _round_total,
             proto.KEY_AUTO_PHASE: getattr(ctl, "phase", "") or "",
@@ -1493,13 +1526,13 @@ class App(object):
             # [累计自动运行时长 2026-11-12] 服务端计（唯一事实源）。
             proto.KEY_AUTO_RUN_MS: int(ctl.run_ms()) if ctl is not None else 0,
             # [子阶段剩余时间 2026-11-12] 主界面模式卡的表盘/文字都用它：
-            # elapsed=-1（不在跑）或 total=0（本阶段无定时）⇒ 客户端显示
+            # elapsed=-1（不在跑）或 total=0（本阶段无定时）→ 客户端显示
             # 「--」/「已运行」，不倒推一个假的倒计时。
             proto.KEY_AUTO_STAGE_ELAPSED_MS: (stage_elapsed
                                              if ctl is not None else -1),
             proto.KEY_AUTO_STAGE_TOTAL_MS: (stage_total
                                            if ctl is not None else 0),
-            # [暂停态 2026-11-19] 停止＝暂停 ⇒ 快照带上"暂停中"的记忆
+            # [暂停态 2026-11-19] 停止＝暂停 → 快照带上"暂停中"的记忆
             # （暂停标志 + 记住的模式/阶段）。客户端据此显示「暂停中（还剩
             # X）」；老客户端不认这两个键也不受影响（缺键不改原值）。
             proto.KEY_AUTO_PAUSED: bool(getattr(ctl, "_paused", False)),
@@ -1522,10 +1555,10 @@ class App(object):
 
         [为什么源类别也带上] 客户端按 **dev**（设备类别，proto.KIND_*）
         映射「类型」列（与报警页同源，model.KIND_TEXT）；但 dev 可能缺
-        （老行/某些告警）⇒ 再带一个 kind（来源类别：health/auto/valve…）
-        供客户端兜底 ⇒ 两端都能说清"哪类事"。
+        （老行/某些告警）→ 再带一个 kind（来源类别：health/auto/valve…）
+        供客户端兜底 → 两端都能说清"哪类事"。
 
-        [为什么 atMs 是墙钟] 与 alarms 表的 ts 同口径（墙钟 epoch 毫秒）⇒
+        [为什么 atMs 是墙钟] 与 alarms 表的 ts 同口径（墙钟 epoch 毫秒）→
         客户端直接格式化 HH:MM:SS，不用再做一次时钟换算。
         """
         row = None
@@ -1608,10 +1641,10 @@ class App(object):
                           else "turbidity2_poll_ms", None))
         # ---- 智能执行器（启用项各一个采集任务；停用项不轮询）----
         # [逐台开关 2026-12-03] 装配恒建对象，enabled 只在这里门控轮询：
-        # 远程 itemsEnabled 改完 restart_polling ⇒ 立即生效（与浊度同款）。
+        # 远程 itemsEnabled 改完 restart_polling → 立即生效（与浊度同款）。
         # [逐台周期 2026-12-03] 周期取**每台自己的** dev.poll_ms（装配时
         # 来自 items[i]["poll_ms"]；远程 itemPollMs SET 后同步对象属性），
-        # _poll_loop 经 period_dev_attr 每拍重读 ⇒ 改完下拍生效，不依赖
+        # _poll_loop 经 period_dev_attr 每拍重读 → 改完下拍生效，不依赖
         # 重启；不退化为全组同周期。
         # [必须 getattr] 半初始化实例（object.__new__ 的单测桩）没有本属性。
         sv_items = getattr(self.cfg, "smart_valve_items", None) or []
@@ -1648,8 +1681,8 @@ class App(object):
         # 写一次的话，"按配置停用启动 → 远端 collect SET 开回来"会出现
         # cfg=true/dev.enabled=False 的三处口径矛盾：健康「未配置」、快照
         # ready/在线、控制「已停用」。start_polling 是开关变更的唯一汇聚
-        # 点（SET→restart_polling→这里）⇒ 每次进本函数都按 cfg 重同步。
-        # [周期口径] 每台按 cfg 属性（period_attr 每拍重读 ⇒ 远程改周期下拍
+        # 点（SET→restart_polling→这里）→ 每次进本函数都按 cfg 重同步。
+        # [周期口径] 每台按 cfg 属性（period_attr 每拍重读 → 远程改周期下拍
         # 生效，不必重启任务）；阀另有设备对象 poll_ms 同步口径（itemPollMs
         # 同款），两者同源（cfg.dosing.valve.poll_ms）。
         df_dev = getattr(self, "dosing_flow", None)
@@ -1738,7 +1771,7 @@ class App(object):
 
         [为什么按 master 分组] 只有同一条 485（同一个 RtuMaster）上的从站
         会互相踩总线；路 A/路 B 是两个 master，各排各的，互不拖累。
-        没有 master 的桩设备（单测）各自成组、单设备组**不起计划** ⇒
+        没有 master 的桩设备（单测）各自成组、单设备组**不起计划** →
         行为等价于原来的自走循环。
         """
         from .poll_sched import PollPlan
@@ -1792,8 +1825,8 @@ class App(object):
 
         [必须限时等待旧任务退出 2026-11-24 板端实锅] 旧实现逐任务
         `await task`：某个轮询正卡在串口/网络 IO 上时取消不会立刻生效
-        ⇒ 这里永远 await 不返回 ⇒ **新任务永远起不来**，而旧任务已被
-        cancel ⇒ 全设备「数据过期」，直到重启服务端才恢复（现场 14:19
+        → 这里永远 await 不返回 → **新任务永远起不来**，而旧任务已被
+        cancel → 全设备「数据过期」，直到重启服务端才恢复（现场 14:19
         应用采集配置后触发）。现在最多等 3s，未退出的旧任务不再等
         （它们已 cancel，下一次 await 会自行退出），先把新任务拉起来。
         """
@@ -1855,7 +1888,7 @@ class App(object):
         self.build_devices()
         await self.start_polling()
         # [停止灯离线兜底 2026-12-08] 采集栈重建后 VFD/阀都是新对象，
-        # 控制器上挂的「等关阀完成」上下文已失效 ⇒ 清掉，避免停止灯
+        # 控制器上挂的「等关阀完成」上下文已失效 → 清掉，避免停止灯
         # 按旧 pending 永久闪（数字量模块若仍无数据，pending 无清除路径）。
         _ctl = getattr(self, "auto_controller", None)
         if _ctl is not None:
@@ -1875,7 +1908,7 @@ class App(object):
 
         [period_dev_attr] 设备对象上的周期属性名（2026-12-03 智能执行器
         **逐台周期**口径）：每拍重读 `dev.<属性>`，远程 itemPollMs SET 后
-        同步的是各设备对象自己的属性 ⇒ 每台各按各的周期跑，同口径下拍
+        同步的是各设备对象自己的属性 → 每台各按各的周期跑，同口径下拍
         生效。与 period_attr 二选一（都给时 cfg 键优先，现无这种用法）。
 
         [2026-12-12 总线计划] `dev._poll_plan`（由 start_polling 挂上）负责
@@ -1883,7 +1916,7 @@ class App(object):
         样本后按「周期 + 耗时」重排相位；有计划的路径不再自己 sleep，
         下一拍到点由 `plan.wait_turn` 统一等待（失败退避也由计划算）。
         计划在任务启动时**捕获**：restart_polling 期间尚未退出的老任务
-        只会看到旧计划（已 close ⇒ 下一拍退出），不会误用新计划。
+        只会看到旧计划（已 close → 下一拍退出），不会误用新计划。
         """
         from .poll_sched import PollTurnClosed
         plan = getattr(dev, "_poll_plan", None)
@@ -1892,7 +1925,7 @@ class App(object):
             # [周期每拍重读] 放在等锁**之前**：远程改周期后本拍就用新值；
             # 智能执行器等逐台周期同款（period_dev_attr）。
             # [0 = 跟随口径 2026-12-12 修正] flowmeter_poll_ms=0 表示"跟随
-            # 温湿度"（start_polling 已解析成 temphum 周期传进来）⇒ 每拍
+            # 温湿度"（start_polling 已解析成 temphum 周期传进来）→ 每拍
             # 重读读到 0 时不能压成 CFG_POLL_MS_MIN(50ms)，否则流量计被
             # 按 50ms 猛轮询（实测总线占用被它一台顶到 200%+）。
             period = max(proto.CFG_POLL_MS_MIN, int(period_ms))
@@ -2049,10 +2082,10 @@ class App(object):
         → 打日志 → 又写库 → 死循环。
 
         [2026-11-15 审计] 入库**异常不能外冒**：本函数是全服务的日志入口，
-        被异常处理路径（告警/保护/故障）大量调用 ⇒ 一次入库抛异常（库被
+        被异常处理路径（告警/保护/故障）大量调用 → 一次入库抛异常（库被
         rotate 掉、磁盘满、句柄失效）会把**正在处理异常的代码**一起打断
-        ⇒ 严重的连 tick 都会停（现场表现：整个界面停更，没有任何报错）。
-        ⇒ 入库失败只记一条原始日志，不外冒。
+        → 严重的连 tick 都会停（现场表现：整个界面停更，没有任何报错）。
+        → 入库失败只记一条原始日志，不外冒。
 
         :param category: 运行日志类别（C 端口径 conn/ctrl/alarm/auto/auth；
             缺省 sys = 非上述五类的普通运行日志）。
@@ -2069,7 +2102,7 @@ class App(object):
 
         [为什么要它] 子模块（autocontrol/valves/pumps/buttons…）的 log 回调
         约定是单参 log(msg)；类别是**调用点**的属性（同一条消息在哪一类事情
-        里发生），不是消息文本的属性 ⇒ 由装配处按模块语义绑定。
+        里发生），不是消息文本的属性 → 由装配处按模块语义绑定。
         """
         def _log(msg):
             self._log_with_store(msg, category)
@@ -2096,12 +2129,38 @@ class App(object):
     async def start_storage(self):
         """打开数据库（若启用）并启动历史采样任务（启动路径调用一次）。"""
         self.storage_apply()
-        # [产水量/清洗量累计启动恢复 2026-12-01] 长期累计的唯一事实源是
-        # 最新一行历史（两条新列）；库没打开（未启用落盘）就不恢复（本次
-        # 运行从 0 起算，累计仍会随本次历史行落盘）。
+        # [长期累计启动恢复 2026-12-15 用户口径：cfg 优先、历史兜底]
+        # 恢复顺序：cfg runtime 节（produce_total_m3/clean_total_m3/
+        # dose_total_l）优先；**缺键**（老配置/首次）才回落历史最新行
+        # （latest_stat_totals / latest_dosing_total）。历史表照常写入
+        # （审计 + 历史页），恢复只作兼容兜底。
+        # 库没打开（未启用落盘）时 cfg 值照常恢复（cfg 持久化不依赖库）。
+        _hist_produce = _hist_clean = 0.0
+        _hist_dose_val, _hist_dose_unit = None, ""
         if self.store.db_path is not None:
-            produce_total, clean_total = self.store.latest_stat_totals()
-            self.auto_controller.set_stat_totals(produce_total, clean_total)
+            _hist_produce, _hist_clean = self.store.latest_stat_totals()
+            _hist_dose_val, _hist_dose_unit = self.store.latest_dosing_total()
+        try:
+            _cfg_produce = self.cfg.produce_total_m3()
+            _cfg_clean = self.cfg.clean_total_m3()
+        except Exception:                           # noqa: BLE001
+            _cfg_produce = _cfg_clean = None
+        _produce = (_cfg_produce if _cfg_produce is not None
+                    else float(_hist_produce or 0.0))
+        _clean = (_cfg_clean if _cfg_clean is not None
+                  else float(_hist_clean or 0.0))
+        self.auto_controller.set_stat_totals(_produce, _clean)
+        # [加药量恢复] cfg 值优先；缺键回落历史最新 dosing_total（只查
+        # 这一次，不逐拍查；锚定语义见 dosedisp.DoseDisplayTracker）。
+        try:
+            _cfg_dose = self.cfg.dose_total_l()
+        except Exception:                           # noqa: BLE001
+            _cfg_dose = None
+        if _cfg_dose is not None:
+            self._dose_tracker.restore_history(_cfg_dose, "L")
+        elif self.store.db_path is not None:
+            self._dose_tracker.restore_history(_hist_dose_val,
+                                                _hist_dose_unit)
         self._store_task = asyncio.ensure_future(self._store_loop())
 
     async def stop_storage(self):
@@ -2134,8 +2193,8 @@ class App(object):
             try:
                 row = self._history_snapshot()
                 # [历史行热身门 2026-11-09] 逐字段记「是否见过有效值」：
-                # 服务端刚起的 1~2 秒里 485 变频器还没上报 ⇒ 那行变频器
-                # 四列全是 NULL ⇒ 界面整行半屏 "--"（现场截图确认）。
+                # 服务端刚起的 1~2 秒里 485 变频器还没上报 → 那行变频器
+                # 四列全是 NULL → 界面整行半屏 "--"（现场截图确认）。
                 # NULL＝无数据的口径本身对（设备真掉线就该记 NULL），但
                 # "还没开始报"与"报过又掉"要分开：后者该留无数据行。
                 # 某字段还没见过有效值之前，带该字段空洞的行不入库；
@@ -2174,11 +2233,11 @@ class App(object):
         """热身门判定：True=可入库；False=启动瞬态（带从未见过有效的空洞）不入库。
 
         [只拦"该出数的设备"的瞬态 2026-11-16 审计] 热身门原意是"别把启动
-        瞬态的空洞行写进库"，但它要求**六组全部**见过有效值 ⇒ 任何一组因
+        瞬态的空洞行写进库"，但它要求**六组全部**见过有效值 → 任何一组因
         配置而**永久**无值（停用出水浊度仪、关掉数字量、模拟量未标定、变频器
-        未装配…）⇒ **历史表一行都不写、无任何日志**——与板端 2026-11-11
+        未装配…）→ **历史表一行都不写、无任何日志**——与板端 2026-11-11
         「历史看不到」同现象的配置性版本，且比那次更隐蔽（那次至少有
-        485 全离线的日志线索）。⇒ 每组先问 `_hist_warm_keys`：停用/未装配/
+        485 全离线的日志线索）。→ 每组先问 `_hist_warm_keys`：停用/未装配/
         未标定的组不参与判定（视为已满足）。
         """
         warm = getattr(self, "_hist_warm", None)
@@ -2189,13 +2248,13 @@ class App(object):
         for name, keys in self._HIST_WARM_GROUPS:
             active = self._hist_warm_keys(name, keys)
             if not active:
-                warm.add(name)          # 该组没有"该出数的设备" ⇒ 不拦门
+                warm.add(name)          # 该组没有"该出数的设备" → 不拦门
                 continue
             if any(row.get(k) is None for k in active):
                 need.add(name)
             else:
                 warm.add(name)
-        # 还有"从未见过有效值"的组 ⇒ 这一行是启动瞬态，不入库。
+        # 还有"从未见过有效值"的组 → 这一行是启动瞬态，不入库。
         return not (need - warm)
 
     def _hist_warm_keys(self, name, keys):
@@ -2232,7 +2291,7 @@ class App(object):
                 return ()
             return keys
         if name == "press":
-            # 模拟量停用 / 压差通道未标定 ⇒ press_mpa 永远 None ⇒ 不拦门。
+            # 模拟量停用 / 压差通道未标定 → press_mpa 永远 None → 不拦门。
             if analog is None or not bool(getattr(cfg, "enable_analog",
                                                  True)):
                 return ()
@@ -2326,7 +2385,7 @@ class App(object):
                     int(doc[prefix + proto.KEY_TURB_NTU]) / 100.0)
                 # [水温 2026-11-10] 带温度的机型（浙仪 ZHEYI-5100ZDY）随帧带
                 # "v{i}_temp"（℃×100）；**缺键 = 该机型没有温度**，不写列
-                # ⇒ 入库 NULL、界面 "--"（写 0℃ 会被当成真实读数）。
+                # → 入库 NULL、界面 "--"（写 0℃ 会被当成真实读数）。
                 # 多台都有温度时后面的台覆盖前面的（口径=「出水浊度仪 的水温」）。
                 if (prefix + proto.KEY_TURB_TEMP) in doc:
                     row["water_temp"] = float(
@@ -2342,7 +2401,7 @@ class App(object):
                 # [历史存完整浮点 2026-12-02 用户「他存的是完整的浮点数吗」]
                 # encode_flowmeter 是**遥测展示帧**（flow 4 位/累计 3 位定点，
                 # 只负责界面显示）；历史表列是 REAL（SQLite = 64 位双精度）
-                # ⇒ 这里直接取设备对象的原始 float，不做展示舍入。
+                # → 这里直接取设备对象的原始 float，不做展示舍入。
                 fm = self.flowmeter
                 row["flow"] = float(fm.flow)
                 row["flow_unit"] = self.FLOW_UNIT_TEXT.get(
@@ -2352,25 +2411,71 @@ class App(object):
                     int(doc.get("totalUnit", 0xFF)), "?")
         # ---- 加药流量计（K24；2026-12-05 用户「历史数据增加记录加药
         #      流量计的瞬时流量、加药累计量」）----
-        # [读数口径] 与 K24 卡/遥测帧同源：瞬时 = dev.instant（L/min 或
-        # L/h，随单位码/时间单位）；累计 = dev.grand_total（总累）。
-        # [读不到 ≠ 0] 未装配/停用/离线 ⇒ 四列都不写（入库 NULL，界面
-        # "--"）；在线才写数值与单位文本。单位拆开存是为了显示时拼得对
-        # （K24 的单位码与时间单位都可配）。
+        # [读数口径 2026-12-15 用户「历史数据加药的瞬时流量记录也要按照
+        # 升/时记录」] 历史瞬时列**统一 L/h** 写入：K24 time_unit=0 →
+        # dev.instant 是 L/min → ×60；time_unit=1 → 已是 L/h → 原值。
+        # 累计仍 dev.grand_total（总累，L，与积分口径无关）。主卡瞬时也
+        # 按同款 time_unit 两档换算显示 L/h。注意 K24 在线遥测帧本身
+        # （DF_KEY_INSTANT）保持仪表口径不变，换算只发生在历史写入。
+        # [三态 2026-12-14] 启用且在线 → 实测四列；停用/未装配 → 估算两
+        # 列（普通单位文本，见 elif 块）；启用但掉线 → 四列都不写
+        # （NULL，维持现状）。不做老库迁移/兼容：已有旧行原样留着，
+        # 新写入与表头一律 L/h，读显示纯数值不拼单位。
         df = getattr(self, "dosing_flow", None)
-        if (df is not None and bool(getattr(df, "enabled", True))
-                and bool(getattr(df, "online", False))):
+        _meter_on = (df is not None and bool(getattr(df, "enabled", True))
+                     and bool(getattr(df, "online", False)))
+        _meter_off_mode = (df is None
+                           or not bool(getattr(df, "enabled", True)))
+        if _meter_on:
             _df_unit = proto.DOSING_FLOW_UNIT_TEXT.get(
                 int(getattr(df, "unit_code", 0) or 0), "--")
-            _df_time = ("h" if int(getattr(df, "time_unit", 0) or 0) == 1
-                        else "min")
-            row["dosing_flow"] = float(df.instant)
-            row["dosing_flow_unit"] = "%s/%s" % (_df_unit, _df_time)
+            # [2026-12-15] 历史瞬时列固定 L/h：分钟档 ×60、小时档原值。
+            _df_time_unit = int(getattr(df, "time_unit", 0) or 0)
+            _df_lph_factor = 60.0 if _df_time_unit == 0 else 1.0
+            row["dosing_flow"] = float(df.instant) * _df_lph_factor
+            row["dosing_flow_unit"] = "L/h"
             row["dosing_total"] = float(df.grand_total)
             row["dosing_total_unit"] = _df_unit
+            # [加药量显示镜像 2026-12-14] 历史行写库同时喂显示锚定器（纯
+            # 内存镜像，不查库）——未锚定时显示走"最新历史"纯历史口径。
+            self._dose_tracker.note_history(float(df.grand_total), _df_unit)
+        elif _meter_off_mode:
+            # [2026-12-14 用户定案「停流量计的时候，加药量是估算的流速
+            # ×时间，所以还是要写入历史行的」] 停用/未装配流量计 → 历史
+            # 两列写估算值：瞬时 = 计量泵换算流量（dosing_pump_flow_of_raw
+            # 返回 L/min，写入历史 ×60 转 L/h；泵停 = 0 是真实语义）；累计
+            # = 估算累计（单一事实源：只在 tick 拍 estimate_tick 积分，
+            # 本块**只读结果**——见 2026-12-15 根修注）。**启用但掉线不
+            # 走这里**——那是有仪表的通信故障，估算会在恢复时与仪表实测
+            # 双重计数（保持 NULL，见 else 注）。
+            # [2026-12-15 根修] 估算积分绝不能放在这里：本快照只在
+            # _store_loop 调，且受 history_trigger 闸控（history_trigger=
+            # auto + 手动模式 → 恒不跑）→ 主界面加药量冻结在锚定值。
+            # 积分已挪到 _dose_display_step（每 tick 约 100ms 一拍，与
+            # 主界面推送同频，与 history_trigger 无关）；这里只读，未跑
+            # 过 tick 时（假 app/服务刚起首拍前）estimate_total 为 None
+            # → 回退 display(None)（未锚定=历史镜像，锚定过=差值链），
+            # 没有镜像则写 NULL 不编 0。
+            # [单位 2026-12-14 用户「只要填数字即可」「单位写到标题」]
+            # 单位列写普通单位文本（不带估算标记）；历史显示格内纯数值、
+            # 单位在 DISPLAY_COLUMNS 表头（见 store.py）。
+            # [2026-12-15] _dose_est_flow 返回 L/min → ×60 写入历史 L/h。
+            _est_flow = self._dose_est_flow()
+            row["dosing_flow"] = round(float(_est_flow) * 60.0, 3)
+            row["dosing_flow_unit"] = "L/h"
+            _est_total = self._dose_tracker.estimate_total
+            if _est_total is None:
+                _est_total = self._dose_tracker.display(None)
+            row["dosing_total"] = (
+                round(float(_est_total), 3) if _est_total is not None
+                else None)
+            row["dosing_total_unit"] = "L"
+        # else（启用但掉线）：什么都不写（NULL），维持现状——掉线是通信
+        # 故障不是"没装表"，估算会在恢复时与仪表实测双重计数（读不到
+        # 也不把 0/估算冒充实测）。
         # ---- 压差（按配置来源取数 + 越限说明）----
         # [按名查通道 2026-11-27 工作流] pressChannel 可远端改（CH0 只是缺省）
-        # ⇒ 写死下标会在改通道后让历史压差永远 NULL。按名查表与压力1/2 同源。
+        # → 写死下标会在改通道后让历史压差永远 NULL。按名查表与压力1/2 同源。
         # [来源可配 2026-11-30] analog=压差计模拟量（既有口径）/
         # difference=压力1−压力2，统一走 press_value_note()（与自动循环、
         # encode_analog 的 dp 同一权威入口），别在这里另写一份取数。
@@ -2381,7 +2486,7 @@ class App(object):
         # ---- 压力1 / 压力2（模拟量；2026-11-23 用户口径「压力1和压力2
         #      也要进历史数据被采集」）----
         # [按名字找通道] 通道号远端可配（collect 节 press1Channel/
-        # press2Channel）⇒ 写死下标会在改通道后记错路；换算表名字是配置侧
+        # press2Channel）→ 写死下标会在改通道后记错路；换算表名字是配置侧
         # 唯一稳定标识（与首页压差卡 findAnalogByName 同源）。
         # [valid 闸] 该通道本拍真读到才出数，否则入库 NULL（"--"）——
         # 「没数据」≠「压力 0」。
@@ -2418,7 +2523,7 @@ class App(object):
             row["di"] = int(best.di_mask())
             row["do"] = int(best.do_mask())
         # ---- 产水量/清洗量累计（2026-12-01）----
-        # [无控制器不写] 不写 ⇒ 入库 NULL（历史列显示 "--"），而不是编造 0；
+        # [无控制器不写] 不写 → 入库 NULL（历史列显示 "--"），而不是编造 0；
         # 有控制器时累计是**长期**值，流量计本拍离线也照记（它不是"本拍
         # 读数"，是服务端按模式归属的统计结果）。
         ctl = getattr(self, "auto_controller", None)
@@ -2431,12 +2536,12 @@ class App(object):
         return row
 
     def _press_channel_mpa(self, idx):
-        """第 idx 路（1=进水压力 / 2=出水压力）压力读数（**MPa**）；读不到 ⇒ None。
+        """第 idx 路（1=进水压力 / 2=出水压力）压力读数（**MPa**）；读不到 → None。
 
         [单一入口] 历史列（press1_mpa/press2_mpa）、首页压力卡、运行保护
         （压力1/2 过高）与**循环实例的压力触发**（2026-11-26）都走它 ——
         同一条换算链（`_history_analog_by_name(PRESS{idx}_LABEL)`，按换算
-        表名字找通道）。读不到（离线/未标定/本拍无数据）⇒ None ⇒ 调用方
+        表名字找通道）。读不到（离线/未标定/本拍无数据）→ None → 调用方
         **不判定**（拿"没数据"当 0 会误切相/误停线）。
         """
         name = proto.PRESS1_LABEL if int(idx) == 1 else proto.PRESS2_LABEL
@@ -2450,12 +2555,12 @@ class App(object):
 
         [2026-11-30 压差取值来源可配] 两条口径：
           · analog（缺省）= 直接取压差计模拟量值（既有口径：按换算表名字
-            proto.PRESSURE_LABEL 找通道，pressChannel 可远端改 ⇒ 不能写死
+            proto.PRESSURE_LABEL 找通道，pressChannel 可远端改 → 不能写死
             下标；逐闸 configured/通道号/valid，再经 scale.engineering 换算
             ——与旧 _history_snapshot 内联实现逐位等价）。
           · difference = 进水压力（压力1）−出水压力（压力2），走
             _press_channel_mpa（与历史 press1/2 列、首页压力卡同一条换算
-            链）；**任一路读不到 ⇒ (None, "")** ——「没数据」≠「压差 0」，
+            链）；**任一路读不到 → (None, "")** ——「没数据」≠「压差 0」，
             调用方（历史入库/循环切相/保护）拿 None 自己决定不判定。
         返回 (value, note)：value 为 None 时表示本拍无有效压差；note 为
         越限/断线说明（空串=正常）。异常一律 (None, "")（取数失败不能把
@@ -2492,19 +2597,19 @@ class App(object):
             return None, ""
 
     def press_mpa(self):
-        """压差读数（**MPa**；本拍无有效数据 ⇒ None）——见 press_value_note。"""
+        """压差读数（**MPa**；本拍无有效数据 → None）——见 press_value_note。"""
         value, _note = self.press_value_note()
         return value
 
     def _history_analog_by_name(self, name):
-        """按**换算表名字**取一路模拟量压力（MPa）；未配/无读数 ⇒ None。
+        """按**换算表名字**取一路模拟量压力（MPa）；未配/无读数 → None。
 
         [为什么按名字查] 压力1/压力2（以及压差计）的通道号可在远端设置里
-        改（collect 节 press1Channel/press2Channel）⇒ 写死下标会在改通道
+        改（collect 节 press1Channel/press2Channel）→ 写死下标会在改通道
         后记错路。cfg.analog.scales 每条都带 name（rebuild_scales 生成：
         "压差计"/"进水压力"/"出水压力"/"温度传感器"），名字是稳定标识。
         [valid 闸] 只有该通道本拍**真读到**（analog.valid[ch]）才返回数值，
-        否则 None ⇒ 入库 NULL、界面 "--"。拿"没数据"当 0 会把历史表写成
+        否则 None → 入库 NULL、界面 "--"。拿"没数据"当 0 会把历史表写成
         假读数（与压差列同口径）。
         [复用换算] 走 AnalogChannelScale.engineering（4~20mA 线性 + 断线
         判定 + belowValid 口径），别在这里另写一份换算。
@@ -2546,7 +2651,7 @@ class App(object):
         同一份客户端要连两边 —— 清单必须由服务端按运行平台枚举。
         [2026-12-07 RK3568 实锅] 板上 pyserial 装了但 comports() 返回空
         （sysfs tty class 虚拟控制台噪声 + 权限口径），整段 try 曾静默回 []
-        ⇒ 客户端下拉只剩配置里的 COM17/COM18。加 glob 兜底：Linux 直接列
+        → 客户端下拉只剩配置里的 COM17/COM18。加 glob 兜底：Linux 直接列
         /dev/ttyS* 与 /dev/ttyUSB*，与 C 框架 XSerialPortInfo_availablePorts
         的 POSIX 口径同源（都走 /dev 节点），不再依赖 pyserial；仍失败才回空。
         """
@@ -2591,7 +2696,7 @@ class App(object):
             proto.CFGK_CAMERA_COLLECT_ENABLED: bool(
                 getattr(c, "camera_enabled", False)),
             # [加药系统 2026-12-03] 巡回采集开关 + 周期（规格 §2：四键 GET/SET
-            # 双向；C 端本批不同步 ⇒ test_server_alignment 的 PY-only 白名单）。
+            # 双向；C 端本批不同步 → test_server_alignment 的 PY-only 白名单）。
             proto.CFGK_DOSING_FLOW_ENABLED: bool(c.enable_dosing_flow),
             proto.CFGK_DOSING_FLOW_POLL_MS: int(c.dosing_flow_poll_ms),
             proto.CFGK_DOSING_VALVE_ENABLED: bool(c.enable_dosing_valve),
@@ -2810,7 +2915,7 @@ class App(object):
             "frames": int(self._camera_status.get("frames") or 0),
             "error": str(self._camera_status.get("error") or ""),
         }
-        # [实际编码回传] SDP 探测的 actualCodec ⇒ 客户端选解码器、UI 显示
+        # [实际编码回传] SDP 探测的 actualCodec → 客户端选解码器、UI 显示
         # 「编码 H.265」。缺省给配置期望值（探测前不撒谎成另一种编码）。
         doc["actualCodec"] = str(self._camera_status.get("codec")
                                  or getattr(c, "camera_codec",
@@ -2840,7 +2945,7 @@ class App(object):
         sv = self.cfg.smart_valves or {}
         items = []
         # [逐台连接参数回落 2026-12-04] 条目若没显式 port/baudrate，回落到
-        # **该台所在总线**（bus=b → serial_b，否则 serial）的缺省 ⇒ GET
+        # **该台所在总线**（bus=b → serial_b，否则 serial）的缺省 → GET
         # 回显的永远是"生效值"，客户端整包回写也不会把未覆盖的台写死成
         # 某个具体口（SET 只写覆盖，配置落盘同一字段）。
         ports = []
@@ -2907,7 +3012,7 @@ class App(object):
             self._camera_published_seq = -1
         # [订阅沿判据一并复位 2026-11-19 审查实修] 重启采集后，已开着的
         # 页面算**新订阅者**（要 GOP 自举）——不复位的话 _camera_subs_last
-        # 还是正数 ⇒ 重启后的首拍被当"老订阅者"，页面拿不到 GOP 黑屏到
+        # 还是正数 → 重启后的首拍被当"老订阅者"，页面拿不到 GOP 黑屏到
         # 下一次订阅沿。（无条件复位：连 stop 两次也对。）
         self._camera_subs_last = 0
 
@@ -2921,10 +3026,10 @@ class App(object):
         :param width/height: 缺省用 frame 自带宽高；ES 模式显式传 0
             （尺寸客户端解码后自知）。
 
-        [为什么必须切] XLink 单帧载荷上限 16KB（XLINK_MAX_PAYLOAD）⇒
+        [为什么必须切] XLink 单帧载荷上限 16KB（XLINK_MAX_PAYLOAD）→
         一张 704² JPEG（板端实测稳态 47~91KB、峰值 104KB）塞不进；
-        **超限不是丢一帧，而是让客户端 decode_header 返回 None ⇒ 整会话
-        断链** ⇒ 必须按**峰值**设计分片（ES 模式下大 IDR 同理，也是 NAL
+        **超限不是丢一帧，而是让客户端 decode_header 返回 None → 整会话
+        断链** → 必须按**峰值**设计分片（ES 模式下大 IDR 同理，也是 NAL
         切片而不是整条发）。
 
         [片头格式] magic(2) frameId(4) seq(2) total(2) width(2) height(2)
@@ -2961,12 +3066,12 @@ class App(object):
         """把相机负载**分片**推给订阅者。
 
         [只在有人看相机页时才推 —— 用户 2026-11-19 口径] 「推送相机帧，只在
-        客户端显示打开了那个相机界面要看画面的时候才推送」⇒ **没有任何会话
+        客户端显示打开了那个相机界面要看画面的时候才推送」→ **没有任何会话
         订阅相机主题时，一帧都不推**（连切片都不做）。
         [采集不受影响] 采集照常（服务端与相机同局域网，采集成本可忽略），
         这样客户端打开相机页时**立刻**有画面可看（不用等采集器起流）。
-        [覆盖式丢帧] 客户端慢时，XLink 发送缓冲超限会丢这一片 ⇒ 该帧自然
-        作废（客户端组帧时发现缺片就丢整帧）⇒ **不会堆积**。
+        [覆盖式丢帧] 客户端慢时，XLink 发送缓冲超限会丢这一片 → 该帧自然
+        作废（客户端组帧时发现缺片就丢整帧）→ **不会堆积**。
 
         [ES 直传分支（transport=stream，缺省）] 发布单位 = **NAL**：
           · 订阅人数 0→正：先发**最近完整 GOP**（参数集+IDR…，新订阅者
@@ -2987,7 +3092,7 @@ class App(object):
             await self._publish_camera_es(count)
             return
         if count <= 0:
-            # 没人看 ⇒ 不推（也不更新已推序号：等有人看了要立刻补最新帧）
+            # 没人看 → 不推（也不更新已推序号：等有人看了要立刻补最新帧）
             return
         frame = self.camera.latest_frame()
         if frame is None:
@@ -3015,7 +3120,7 @@ class App(object):
             # [积压必须丢弃 2026-11-19 审查实修] 无人看时 pending 若只是
             # 攒着（采集器侧涨到 512KB 上限才自截），等有人订阅时会把
             # **订阅前几分钟的过期 NAL** 一股脑发出去（白耗 0.5MB 带宽、
-            # 客户端解码器还要全吃再丢）。自举靠 GOP 缓冲就够了 ⇒ 无订阅
+            # 客户端解码器还要全吃再丢）。自举靠 GOP 缓冲就够了 → 无订阅
             # 拍直接 drain 丢弃，订阅沿只发「GOP + 订阅后的新 NAL」。
             self.camera.drain_nals()
             return
@@ -3024,7 +3129,7 @@ class App(object):
         first_join = self._camera_subs_last <= 0
         self._camera_subs_last = count
         # [先 GOP 后增量] 新订阅者从参数集+IDR 自举；老订阅者只吃增量。
-        # （老订阅者重复收 GOP 会把解码器冲乱 ⇒ 只在 0→正 的沿上发。）
+        # （老订阅者重复收 GOP 会把解码器冲乱 → 只在 0→正 的沿上发。）
         nals = (list(gop) if first_join else []) + list(pend)
         if not nals:
             return
@@ -3080,7 +3185,7 @@ class App(object):
 
         [键名与 C 侧 HSF_CFGK_PROTECT_* 逐字同值] 两端同一份语义：
           · inletNoFlowTimeoutMs：进水泵开着且流量计仍报空管，持续这么久
-            ⇒ 保护动作（0 = 关闭该保护）。
+            → 保护动作（0 = 关闭该保护）。
           · inletNoFlowStop：动作是**停止设备**（true）还是只报警（false）。
         """
         c = self.cfg
@@ -3101,8 +3206,8 @@ class App(object):
             proto.CFGK_PROTECT_PRESS_HIGH_STOP:
                 bool(c.protect_press_high_stop),
             # [电机超温保护 2026-11-20] 温度传感器（模拟量，通道可配）连续
-            # 超过阈值 ⇒ 报警（锁存）+（按配置）停设备；缺省**不启用**
-            # （阈值与现场电机强相关，写死必误动作 ⇒ 现场自己定）。
+            # 超过阈值 → 报警（锁存）+（按配置）停设备；缺省**不启用**
+            # （阈值与现场电机强相关，写死必误动作 → 现场自己定）。
             proto.CFGK_PROTECT_MOTOR_OVER_TEMP_ENABLED:
                 bool(c.protect_motor_over_temp_enabled),
             proto.CFGK_PROTECT_MOTOR_OVER_TEMP_LIMIT_C:
@@ -3110,14 +3215,14 @@ class App(object):
             proto.CFGK_PROTECT_MOTOR_OVER_TEMP_STOP:
                 bool(c.protect_motor_over_temp_stop),
             # [电箱超温保护 2026-11-25] 温湿度变送器的电箱温度连续超阈值
-            # ⇒ 报警（锁存）+（按配置）停设备；缺省不启用（阈值现场定）。
+            # → 报警（锁存）+（按配置）停设备；缺省不启用（阈值现场定）。
             proto.CFGK_PROTECT_BOX_OVER_TEMP_ENABLED:
                 bool(c.protect_box_over_temp_enabled),
             proto.CFGK_PROTECT_BOX_OVER_TEMP_LIMIT_C:
                 float(c.protect_box_over_temp_limit_c),
             proto.CFGK_PROTECT_BOX_OVER_TEMP_STOP:
                 bool(c.protect_box_over_temp_stop),
-            # [压力1/2 过高保护 2026-11-25] 两路压力各自连续超上限 ⇒
+            # [压力1/2 过高保护 2026-11-25] 两路压力各自连续超上限 →
             # 报警（锁存）+（按配置）停设备；缺省不启用。
             proto.CFGK_PROTECT_PRESS1_HIGH_ENABLED:
                 bool(c.protect_press1_high_enabled),
@@ -3138,7 +3243,7 @@ class App(object):
 
         [纯函数：不写任何状态] 配合 `_cfg_set_protect_key` 做**先校验后
         写入**：一包里既有合法键又有非法键时，不能"前面几个已经写进去了、
-        后面那个报错" ⇒ 半截配置（现场最难查的一种）。
+        后面那个报错" → 半截配置（现场最难查的一种）。
         """
         if key == proto.CFGK_PROTECT_INLET_NOFLOW_TIMEOUT_MS:
             try:
@@ -3151,8 +3256,8 @@ class App(object):
             return strict_bool(value, key)
         # ---- 流量计报警位去抖（2026-11-30）----
         if key == proto.CFGK_PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS:
-            # [bool 不是整数] True/False 是 int 子类 ⇒ int(True)=1 会被
-            # 静默当成 1ms（topRepeat 同款实锅）⇒ 显式拒；小数也拒。
+            # [bool 不是整数] True/False 是 int 子类 → int(True)=1 会被
+            # 静默当成 1ms（topRepeat 同款实锅）→ 显式拒；小数也拒。
             if isinstance(value, bool):
                 raise ValueError("%s 需要整数毫秒（0=立即上报）" % key)
             if isinstance(value, float) and not float(value).is_integer():
@@ -3216,12 +3321,12 @@ class App(object):
         raise ValueError("未知的运行保护配置键：%s" % key)
 
     def _cfg_set_protect_key(self, key, value):
-        """写运行保护的一个键（非法值抛 ValueError ⇒ 应答 fail-closed）。
+        """写运行保护的一个键（非法值抛 ValueError → 应答 fail-closed）。
 
         [为什么逐键校验而不是整节覆盖] 保护动作会**停设备**，写错一个键
-        可能把"只报警"变成"直接停线" ⇒ 非法值明确报错、不静默接受。
+        可能把"只报警"变成"直接停线" → 非法值明确报错、不静默接受。
         """
-        # 先算值（未知键/非法值在这里抛 ValueError）⇒ 再落盘属性。
+        # 先算值（未知键/非法值在这里抛 ValueError）→ 再落盘属性。
         val = self._cfg_protect_value(key, value)
         setattr(self.cfg, self._PROTECT_ATTR[key], val)
 
@@ -3290,10 +3395,10 @@ class App(object):
     }
 
     def _cfg_camera_value(self, key, value):
-        """相机配置键的值（**纯函数**：非法值抛 ValueError ⇒ fail-closed）。
+        """相机配置键的值（**纯函数**：非法值抛 ValueError → fail-closed）。
 
-        [为什么逐键严格校验] 相机配错 ⇒ 画面全黑/连不上，现场分不清是
-        "相机坏了"还是"配错了" ⇒ 非法值明确报错，不静默回落缺省。
+        [为什么逐键严格校验] 相机配错 → 画面全黑/连不上，现场分不清是
+        "相机坏了"还是"配错了" → 非法值明确报错，不静默回落缺省。
         """
         if key == proto.CFGK_CAMERA_ENABLED:
             return strict_bool(value, key)
@@ -3308,7 +3413,7 @@ class App(object):
         if key == proto.CFGK_CAMERA_MAC:
             # 任意常见写法归一成小写冒号；不合法明确拒（连不上最难排查）。
             # [空串合法 2026-11-20 实锅] 按 IP 模式根本不用 MAC、想清空也
-            # 该允许 ⇒ 空串原样收（MAC 模式没填 MAC 由采集器报可读错误，
+            # 该允许 → 空串原样收（MAC 模式没填 MAC 由采集器报可读错误，
             # 不在协议面卡死——否则按 IP 的应用永远过不去）。
             from hsfsrv import camera_mac as _cmac
             if str(value or "").strip() == "":
@@ -3348,9 +3453,9 @@ class App(object):
         if key == proto.CFGK_CAMERA_USERNAME:
             return str(value or "").strip()
         if key == proto.CFGK_CAMERA_PASSWORD:
-            # [空串在 setter 里被当作"不改"] GET 应答**不回显明文** ⇒ 客户端
-            # 回填的 password 恒是空 ⇒ 若把空串当真值写下去，**一存就把
-            # 口令抹了**（现场直接连不上相机）。⇒ 空 = 不改。
+            # [空串在 setter 里被当作"不改"] GET 应答**不回显明文** → 客户端
+            # 回填的 password 恒是空 → 若把空串当真值写下去，**一存就把
+            # 口令抹了**（现场直接连不上相机）。→ 空 = 不改。
             return str(value or "")
         if key == proto.CFGK_CAMERA_STREAM:
             val = str(value or "").strip()
@@ -3415,22 +3520,22 @@ class App(object):
         raise ValueError("未知的相机配置键：%s" % key)
 
     def _cfg_set_camera_key(self, key, value):
-        """写相机配置的一个键（非法值抛 ValueError ⇒ 应答 fail-closed）。"""
+        """写相机配置的一个键（非法值抛 ValueError → 应答 fail-closed）。"""
         val = self._cfg_camera_value(key, value)
         if key == proto.CFGK_CAMERA_PASSWORD and not val:
-            return          # 空口令 = 不改（不回显明文 ⇒ 空是常态）
+            return          # 空口令 = 不改（不回显明文 → 空是常态）
         setattr(self.cfg, self._CAMERA_ATTR[key], val)
 
     @staticmethod
     def _cycle_stage_entry_check(mid, val):
-        """校验一个 stageCfg 条目 ⇒ 返回 (entry, err)。
+        """校验一个 stageCfg 条目 → 返回 (entry, err)。
 
         :param mid: 模式 id（用于报错文案）。
         :param val: 条目内容（对象）。
         :return: (entry_dict_or_None, err_text)——出错时 entry 为 None。
 
         [fail-closed] 协议面是**逐字段严格校验**的：写错一个键可能把
-        "压差大于才切"变成"小于才切"（= 流程反了）⇒ 宁可拒，不能静默
+        "压差大于才切"变成"小于才切"（= 流程反了）→ 宁可拒，不能静默
         接受（静默接受＝悄悄换掉工艺）。
         """
         if not isinstance(val, dict):
@@ -3493,10 +3598,10 @@ class App(object):
 
         [同 mode 可重复出现] 这是本口径的核心：循环顺序＝实例顺序，
         「产水→反洗→产水→顺洗」是合法配置（旧 cycleModes 的「重复模式
-        ⇒ 拒」在 instances 上**不再适用**）。
+        → 拒」在 instances 上**不再适用**）。
         """
         c = self.cfg.auto_cycle
-        # ① 非数组 ⇒ 拒；元素非对象 ⇒ 拒。
+        # ① 非数组 → 拒；元素非对象 → 拒。
         if not isinstance(raw, (list, tuple)):
             return "%s 需要数组" % proto.CFG_AUTO_CYCLE_INSTANCES
         insts = []
@@ -3504,7 +3609,7 @@ class App(object):
             if not isinstance(item, dict):
                 return "%s[%d] 需要对象（模式实例）" % (
                     proto.CFG_AUTO_CYCLE_INSTANCES, pos)
-            # ② mode 必填且 ∈ AUTO_CYCLE_MODE_POOL；未知/缺失 ⇒ 拒。
+            # ② mode 必填且 ∈ AUTO_CYCLE_MODE_POOL；未知/缺失 → 拒。
             mode_raw = item.get(proto.CYCLE_INST_MODE, item.get("mode"))
             mid = str(mode_raw or "").strip()
             # [嵌套组合 2026-11-27] 顶层允许 group（组合容器）；
@@ -3516,11 +3621,12 @@ class App(object):
                            proto.CYCLE_INST_MODE,
                            "/".join(proto.AUTO_CYCLE_MODE_POOL),
                            proto.CYCLE_INST_GROUP, mode_raw))
-            inst, err = self._cycle_instance_entry_check(pos, item, 0)
+            inst, err = self._cycle_instance_entry_check(
+                pos, item, 0, pump_freq=self._dosing_pump_freq_mode())
             if err:
                 return err
             insts.append(inst)
-        # ④ len<2 ⇒ 拒（沿用旧 cycleModes 的行为与文案）。
+        # ④ len<2 → 拒（沿用旧 cycleModes 的行为与文案）。
         if not insts:
             return ("%s 不能为空（至少 2 个模式才能构成循环）"
                     % proto.CFG_AUTO_CYCLE_INSTANCES)
@@ -3576,7 +3682,7 @@ class App(object):
 
         :return: 错误文案；空串 = 通过。
         [深度] depth=0 是顶层；组合的 children 进 depth+1；
-        `depth + 1 > CYCLE_GROUP_DEPTH_MAX` ⇒ 拒（最多 3 层）。
+        `depth + 1 > CYCLE_GROUP_DEPTH_MAX` → 拒（最多 3 层）。
         [组合] 组本身不设触发，但组内每个子项都要能切走（否则卡死）
         ——空组/子项全关都显式拒，文案带层级名。
         """
@@ -3598,6 +3704,22 @@ class App(object):
                 if err:
                     return err
                 continue
+            # [强制运行时间 ≤ 定时 2026-12-17 fail-closed] 强制闸挡住**全部**
+            # 触发（含定时）⇒ 强制时长比定时还长时，定时到点切不出去、要
+            # 白等到强制时长结束才切（与用户预期「定时兜底」矛盾）⇒ SET
+            # 明确拒整包。timerEnabled=False（无定时兜底）豁免。
+            # [跨单位 2026-12-18] 定时时长走 cycle_inst_timer_ms（三键优先、
+            # 缺省回落 timer_minutes×60000）⇒「定时 5 分钟、强制 300 秒=
+            # 等值 ⇒ 过；301 秒 ⇒ 拒」。
+            force_ms = proto.cycle_inst_duration_ms(inst, "force_run")
+            if force_ms > 0 and bool(inst.get("timer_enabled")):
+                timer_ms = proto.cycle_inst_timer_ms(inst)
+                if force_ms > timer_ms:
+                    return ("实例 %s 的强制运行时间（%s）必须不大于定时切换"
+                            "时长（%s）"
+                            % (title,
+                               proto.cycle_duration_display_text(force_ms),
+                               proto.cycle_duration_display_text(timer_ms)))
             if not (inst.get("press_enabled") or inst.get("press1_enabled")
                     or inst.get("press2_enabled")
                     or inst.get("turb1_enabled")
@@ -3608,10 +3730,20 @@ class App(object):
                         "至少一个）" % title)
         return ""
 
+    def _dosing_pump_freq_mode(self):
+        """加药流量计与加药调节阀**都停用** ⇒ dosingValve 这一项控制泵频率。
+
+        [2026-12-15] 此时界面叫「加药计量泵 / 频率控制」，openPct 字段存
+        频率原始值 1~180（与 devices.DosingPump.RAW_FULL 同口径）。
+        """
+        return (not bool(getattr(self.cfg, "enable_dosing_flow", True))
+                and not bool(getattr(self.cfg, "enable_dosing_valve", True)))
+
     @staticmethod
-    def _validate_valve_control(raw, where, cur=None):
+    def _validate_valve_control(raw, where, cur=None, pump_freq=False):
         """严格校验一段 valveControl（模式级/实例级共用）。
 
+        :param pump_freq: True 时 dosingValve.openPct 按泵频率 1~180 校验
         :return: (clean, err)；clean 为「只含本次显式给的阀」的完整子表
             （与 cur 合并；空对象 = 不覆盖）。
         [fail-closed] 未知阀键明确拒（拼错键不能静默存不上）；控制方式只认
@@ -3644,6 +3776,11 @@ class App(object):
                      proto.AUTO_VC_FLOW_SET_MAX)):
                 if key not in sub:
                     continue
+                if (pump_freq and dev == "dosingValve"
+                        and key == proto.AUTO_VC_OPEN_PCT):
+                    # [停用计量泵呈现 2026-12-15] 停用流量计时该项控制泵
+                    # 频率（1~180），键名 openPct 不改（数值语义=频率）。
+                    lo, hi = proto.AUTO_VC_FREQ_MIN, proto.AUTO_VC_FREQ_MAX
                 try:
                     val = float(sub.get(key))
                 except (TypeError, ValueError):
@@ -3654,14 +3791,14 @@ class App(object):
         return out, ""
 
     @staticmethod
-    def _cycle_instance_entry_check(pos, item, depth=0):
-        """严格校验一个实例对象的逐键值 ⇒ 返回 (inst, err)。
+    def _cycle_instance_entry_check(pos, item, depth=0, pump_freq=False):
+        """严格校验一个实例对象的逐键值 → 返回 (inst, err)。
 
         [fail-closed] SET 是**逐键严格校验**：布尔只认 true/false（字符串
         "false" 明确拒——bool("false") 是 True，方向/开关会被静默翻反）；
         数字非数字拒、越界**钳位**（沿用 stageCfg/modes 的口径）；枚举
         （比较方向/换相策略）只认合法值。设备清单：未知 id 丢弃（前向
-        兼容），有内容但全未知 ⇒ 拒。
+        兼容），有内容但全未知 → 拒。
         """
         inst = proto.default_cycle_instance(
             str(item.get(proto.CYCLE_INST_MODE, item.get("mode")) or "").strip())
@@ -3752,6 +3889,28 @@ class App(object):
                                   % (label, proto_key))
                 inst[file_key] = max(0, min(proto.AUTO_CYCLE_HOLD_MS_MAX,
                                             src))
+            elif kind == "durval":
+                # [搅拌电机扩展 2026-12-17] 延迟/时长/强制的数值：布尔/
+                # 非数字明确拒；负数拒（时长没有负语义）。上限**不在此钳**
+                # ——值与单位是两个键，逐键钳会因"单位键还没解析"钳错；
+                # 统一由函数出口的 clamp_cycle_duration_pairs 成对后钳。
+                if isinstance(src, bool):
+                    return None, ("%s.%s 需要数字" % (label, proto_key))
+                try:
+                    num = float(src)
+                except (TypeError, ValueError):
+                    return None, ("%s.%s 需要数字" % (label, proto_key))
+                if num < 0.0:
+                    return None, ("%s.%s 不能为负" % (label, proto_key))
+                inst[file_key] = num
+            elif kind == "durunit":
+                # 单位枚举：只认 s/m（fail-closed，拼错单位会让换算全错）。
+                text = str(src or "").strip().lower()
+                if text not in proto.AUTO_TIME_UNIT_IDS:
+                    return None, ("%s.%s 只能是 %s"
+                                  % (label, proto_key,
+                                     "/".join(proto.AUTO_TIME_UNIT_IDS)))
+                inst[file_key] = text
             elif kind in ("rpm", "accel"):
                 if isinstance(src, bool):
                     return None, ("%s.%s 需要整数"
@@ -3786,7 +3945,8 @@ class App(object):
                 # 未知阀/坏类型/非法控制方式明确拒；数值越界钳位。空对象
                 # 合法 = 不覆盖（沿用模式级配置）。
                 clean, err = App._validate_valve_control(
-                    src, "%s.%s" % (label, proto_key))
+                    src, "%s.%s" % (label, proto_key),
+                    pump_freq=pump_freq)
                 if err:
                     return None, err
                 inst[file_key] = clean
@@ -3798,29 +3958,39 @@ class App(object):
                 clean = [d for d in src
                          if isinstance(d, str) and d in known]
                 # [与 modes.devices 同口径] 未知 id 丢弃（前向兼容）；有
-                # 内容但全未知 ⇒ 拒（客户端键形错了要让人看见）。
+                # 内容但全未知 → 拒（客户端键形错了要让人看见）。
                 if src and not clean:
                     return None, ("%s.%s 里没有可识别的设备 id"
                                   % (label, proto_key))
                 inst[file_key] = clean
+        # [时长成对后钳 2026-12-17] 值/单位两键都齐后按实际单位钳上限。
+        proto.clamp_cycle_duration_pairs(inst)
+        # [定时切换支持秒/分钟 2026-12-18] timerValue/timerUnit（新）与
+        # timerMinutes（老）同包都受理，落盘**成对同步**（单一事实源=
+        # 值+单位）：同包给了 timerValue ⇒ 以新键为准、老键派生（四舍五
+        # 入分钟）；只给了老键 ⇒ 老键回写新键（单位 m）——老客户端的
+        # timerMinutes 修改经新键对运行期生效。
+        proto.cycle_inst_timer_sync(
+            inst, proto.CYCLE_INST_TIMER_VALUE in item
+            or "timer_value" in item)
         return inst, ""
 
     def _cfg_set_cycle_write_through(self, cycle_doc):
-        """显式 instances 下 SET 旧键 ⇒ **写穿**到对应实例（不重合成）。
+        """显式 instances 下 SET 旧键 → **写穿**到对应实例（不重合成）。
 
         [为什么要写穿而不是重合成] 重合成会把逐实例的 press1/press2/
         换相策略/转速抹回合成缺省（一次旧客户端写入＝静默丢配置）；只改
-        派生视图则写入静默失效（GET 不反映）⇒ 都违反「不假成功」。写穿
+        派生视图则写入静默失效（GET 不反映）→ 都违反「不假成功」。写穿
         后同步派生视图并记日志（点名被覆盖实例「产水模式#1」）。
         """
         c = self.cfg.auto_cycle
         insts = [i for i in (c.get("instances") or []) if isinstance(i, dict)]
         if not insts:
-            # 显式标志在但实例空（异常态）⇒ 回落合成（防御，不该跑到）。
+            # 显式标志在但实例空（异常态）→ 回落合成（防御，不该跑到）。
             c["instances_explicit"] = False
             self.cfg.sync_auto_cycle()
             return self._cfg_set_auto_cycle(cycle_doc)
-        # 实例标题（现场计数：同 mode 第 N 个 ⇒「产水模式#N」）。
+        # 实例标题（现场计数：同 mode 第 N 个 →「产水模式#N」）。
         titles = proto.cycle_instance_titles(insts)
 
         def first_inst(mid):
@@ -3876,9 +4046,9 @@ class App(object):
                 return "%s 需要整数分钟" % key
             idx = target(mid)
             if idx < 0:
-                # [缺席模式] 该 mode 没进实例 ⇒ 无处写穿 ⇒ 记日志（不拒，
+                # [缺席模式] 该 mode 没进实例 → 无处写穿 → 记日志（不拒，
                 # 旧客户端可能按旧池子发的）。
-                _cfg_cycle_log(self, "远程配置：%s 要写的[%s]不在循环实例里 ⇒ 忽略"
+                _cfg_cycle_log(self, "远程配置：%s 要写的[%s]不在循环实例里 → 忽略"
                           % (key, mid), proto.LOG_CAT_AUTO)
                 continue
             patches.append((idx, "timer_minutes", max(
@@ -3900,7 +4070,7 @@ class App(object):
                     return err
                 idx = target(mid)
                 if idx < 0:
-                    _cfg_cycle_log(self, "远程配置：stageCfg[%s] 不在循环实例里 ⇒ 忽略"
+                    _cfg_cycle_log(self, "远程配置：stageCfg[%s] 不在循环实例里 → 忽略"
                               % mid, proto.LOG_CAT_AUTO)
                     continue
                 for fk, v in entry.items():
@@ -3927,7 +4097,7 @@ class App(object):
                 idx = target(mid)
                 if idx < 0:
                     _cfg_cycle_log(self, "远程配置：stageMinutes[%s] 不在循环实例里"
-                              " ⇒ 忽略" % mid, proto.LOG_CAT_AUTO)
+                              " → 忽略" % mid, proto.LOG_CAT_AUTO)
                     continue
                 patches.append((idx, "timer_minutes", max(
                     proto.AUTO_CYCLE_MINUTES_MIN,
@@ -3944,6 +4114,12 @@ class App(object):
         touched = set()
         for idx, field, value in patches:
             insts[idx][field] = value
+            if field == "timer_minutes":
+                # [定时切换 2026-12-18] 老键写穿后回写 (值,单位) 新键
+                # （单位 m）——运行期/GET 以新键为源，不同步会让这次写入
+                # 静默失效（旧客户端 stageMinutes/backwashMinutes 同批）。
+                insts[idx]["timer_value"] = float(value)
+                insts[idx]["timer_unit"] = proto.AUTO_TIME_UNIT_M
             touched.add(idx)
         # [stirMaxRpm 收口] 实例转速再兜一道上限（写穿不改转速，防御）。
         max_rpm = int(getattr(self.cfg, "stir_max_rpm",
@@ -3968,12 +4144,12 @@ class App(object):
         [逐键校验 · fail-closed] 非法值明确报错、不静默接受：写错一个键
         可能把"压差大于才切"变成"小于才切"（= 流程反了）。
 
-        [2026-11-26 实例化 · 旧键二分] 包里带 `instances` ⇒ **旧键一律
+        [2026-11-26 实例化 · 旧键二分] 包里带 `instances` → **旧键一律
         忽略不报错**（instances 优先，同包不写穿）；不带 instances 时按
         cfg 是否已显式配置 instances 二分：
-          · 未显式 ⇒ 保持既有 overlay+合成链（旧键折进 stage_cfg，再由
+          · 未显式 → 保持既有 overlay+合成链（旧键折进 stage_cfg，再由
             派生链合成实例）——老客户端的旧键写入照常生效；
-          · 已显式 ⇒ **写穿**到实例（六扁平键→首实例、backwash/rinse 分钟
+          · 已显式 → **写穿**到实例（六扁平键→首实例、backwash/rinse 分钟
             →同 mode 首实例、stageCfg/stageMinutes→该 mode 首实例；
             cycleModes 忽略并记日志）——不做重合成（否则一次旧客户端写入
             会把逐实例的 press1/press2/换相策略/转速抹回合成缺省＝静默丢
@@ -3983,17 +4159,17 @@ class App(object):
         c = self.cfg.auto_cycle
         # ---- ⓪-0 顶层循环次数（2026-11-27；三条路径统一生效）----
         # [为什么放最前面] 下面三条路径（带 instances / 显式实例写穿 / 旧键
-        # 合成链）各自会提前 return ⇒ 校验与写入必须在这里统一做一次，三条
+        # 合成链）各自会提前 return → 校验与写入必须在这里统一做一次，三条
         # 路径都生效（放后面会被前两条 return 掉）。topRepeat 不属于实例键
-        # （它是 cycle 子节的顶层配置）⇒ 带 instances 的同包也照常生效。
-        # [口径] 非整数 ⇒ **fail-closed 拒**（文案带键名）；整数越界**钳位**
+        # （它是 cycle 子节的顶层配置）→ 带 instances 的同包也照常生效。
+        # [口径] 非整数 → **fail-closed 拒**（文案带键名）；整数越界**钳位**
         # 到 0..AUTO_CYCLE_TOP_REPEAT_MAX（与 minutes 同口径，不报错）。
-        # 落盘走 cfg 快照回滚 ⇒ 后续键校验失败时这个值一并回滚。
+        # 落盘走 cfg 快照回滚 → 后续键校验失败时这个值一并回滚。
         # [不许静默截断 2026-11-27 复核] 原实现直接 int(raw)：float 3.5 被
-        # 静默截成 3（用户配 3.5、实际跑 3 轮，不报错也不按契约拒）⇒ 契约
+        # 静默截成 3（用户配 3.5、实际跑 3 轮，不报错也不按契约拒）→ 契约
         # 要求整数字段非整数一律拒。现在只认：int（bool 除外）/
         # **值为整数的** float（3.0）/ 能原样解析成整数的字符串（"3"）；
-        # 3.5 / "3.0" / None / 数组 ⇒ 拒。
+        # 3.5 / "3.0" / None / 数组 → 拒。
         if proto.CFG_AUTO_CYCLE_TOP_REPEAT in cycle_doc:
             raw = cycle_doc[proto.CFG_AUTO_CYCLE_TOP_REPEAT]
             _bad = ("%s 需要整数（0=一直循环，N=跑完 N 轮后自动停止）"
@@ -4017,18 +4193,18 @@ class App(object):
                 0, min(proto.AUTO_CYCLE_TOP_REPEAT_MAX, val))
         # ---- ⓪ 实例列表（2026-11-26 实例化；fail-closed ①-⑦）----
         if proto.CFG_AUTO_CYCLE_INSTANCES in cycle_doc:
-            # [instances 优先] 包里带 instances ⇒ 旧键一律忽略不报错
-            # （同包不写穿）；enabled 不是旧键（是 cycle 总开关）⇒ 仍生效。
+            # [instances 优先] 包里带 instances → 旧键一律忽略不报错
+            # （同包不写穿）；enabled 不是旧键（是 cycle 总开关）→ 仍生效。
             return self._cfg_set_cycle_instances(
                 cycle_doc[proto.CFG_AUTO_CYCLE_INSTANCES],
                 cycle_doc.get(proto.CFG_AUTO_CYCLE_ENABLED, _MISSING))
-        # ---- ⓪-b 显式 instances + 不带 instances ⇒ 旧键写穿 ----
+        # ---- ⓪-b 显式 instances + 不带 instances → 旧键写穿 ----
         if c.get("instances_explicit"):
-            # cycleModes 的形状（去重列表）无法映射到可含重复的实例序列 ⇒
+            # cycleModes 的形状（去重列表）无法映射到可含重复的实例序列 →
             # 在写穿路径里忽略并记日志（GET 派生视图本就由实例算出）。
             if proto.CFG_AUTO_CYCLE_MODES in cycle_doc:
                 _cfg_cycle_log(self, "远程配置：cycleModes 已实例化后不可再用"
-                          "（instances 是唯一事实源）⇒ 忽略该键",
+                          "（instances 是唯一事实源）→ 忽略该键",
                           proto.LOG_CAT_AUTO)
             return self._cfg_set_cycle_write_through(cycle_doc)
         # ---- ① 参与循环的模式列表（有序；fail-closed）----
@@ -4050,9 +4226,9 @@ class App(object):
                 clean.append(mid)
             if len(clean) < 2:
                 # [文案对齐行为 2026-11-18] 原来只拦「空」，文案却说
-                # 「至少 2 个模式」⇒ 只勾 1 个模式时**能存进去**（与文案
+                # 「至少 2 个模式」→ 只勾 1 个模式时**能存进去**（与文案
                 # 矛盾；且 1 个模式的"循环"不是循环＝同一阶段反复跑）。
-                # ⇒ 按文案口径真的要求 ≥2，并把**当前个数**说进文案，
+                # → 按文案口径真的要求 ≥2，并把**当前个数**说进文案，
                 # 免得用户在界面上看到「不能为空」却明明勾了 1 个。
                 if not clean:
                     return ("%s 不能为空（至少 2 个模式才能构成循环）"
@@ -4077,14 +4253,14 @@ class App(object):
                 if err:
                     return err
                 stage_entries[mid] = entry
-            # [缺阶段配置 ⇒ 拒] 载荷给了 stageCfg 就必须**覆盖参与循环的
-            # 每一个模式**（漏一个 ⇒ 那个阶段的切换条件说不清 ⇒ 不接受）。
+            # [缺阶段配置 → 拒] 载荷给了 stageCfg 就必须**覆盖参与循环的
+            # 每一个模式**（漏一个 → 那个阶段的切换条件说不清 → 不接受）。
             lack = [m for m in modes if m not in stage_entries]
             if lack:
                 return ("%s 缺少参与循环的阶段配置：%s"
                         % (proto.CFG_AUTO_CYCLE_STAGE_CFG,
                            "、".join(lack)))
-        # ---- ③ 旧键 ⇒ 折进对应阶段（只改值）----
+        # ---- ③ 旧键 → 折进对应阶段（只改值）----
         overlay = {}
 
         def _patch(mid, field, value):
@@ -4127,7 +4303,7 @@ class App(object):
                 _patch(mid, "timer_minutes", max(
                     proto.AUTO_CYCLE_MINUTES_MIN,
                     min(proto.AUTO_CYCLE_MINUTES_MAX, val)))
-        # [兼容视图 stageMinutes] 已上线的旧客户端只发它 ⇒ 折进各阶段的
+        # [兼容视图 stageMinutes] 已上线的旧客户端只发它 → 折进各阶段的
         # timerMinutes（**不动**"启不启用定时"那个开关）。
         if proto.CFG_AUTO_CYCLE_STAGE_MINUTES in cycle_doc:
             raw = cycle_doc[proto.CFG_AUTO_CYCLE_STAGE_MINUTES]
@@ -4186,7 +4362,7 @@ class App(object):
         # ---- ⑥ 落盘（一次写完；出错由调用方整包回滚）----
         if proto.CFG_AUTO_CYCLE_ENABLED in cycle_doc:
             # [严格布尔 2026-11-16 审计] 同 protect：bool("false") 是 True，
-            # 字符串会把开关翻反（定时兜底被静默误开 ⇒ 产水到点强制切反洗）。
+            # 字符串会把开关翻反（定时兜底被静默误开 → 产水到点强制切反洗）。
             try:
                 c["enabled"] = strict_bool(
                     cycle_doc[proto.CFG_AUTO_CYCLE_ENABLED],
@@ -4196,7 +4372,7 @@ class App(object):
         c["cycle_modes"] = modes
         c["stage_cfg"] = stage_cfg
         # [旧键 = stage_cfg 的派生视图] 压差/兜底定时写首元素的值、反洗/
-        # 顺洗分钟写对应模式的值 ⇒ 老读方不受影响，且与新配置永远一致。
+        # 顺洗分钟写对应模式的值 → 老读方不受影响，且与新配置永远一致。
         self.cfg._sync_auto_cycle_legacy()
         return ""
 
@@ -4222,9 +4398,9 @@ class App(object):
         """自动模式配置快照（GET/SET 应答用；键形 = 客户端 _auto_config_values）。"""
         modes = {}
         # [2026-11-18 放水模式] 快照给的是**可配置**的四个模式（含放水）
-        # ⇒ 客户端远端设置的第四块能回显「配了什么」；放水只配不跑。
+        # → 客户端远端设置的第四块能回显「配了什么」；放水只配不跑。
         # [2026-11-26 实例化] 两换相策略键已从 modes 删除（策略逐实例
-        # 配置，见 cycle.instances）⇒ 回显不再带它们。
+        # 配置，见 cycle.instances）→ 回显不再带它们。
         for mid, _name in proto.AUTO_CONFIG_MODES:
             m = self.cfg.auto.get(mid) or {}
             modes[mid] = {
@@ -4271,20 +4447,20 @@ class App(object):
             proto.CFG_AUTO_CYCLE_RINSE_MINUTES: int(
                 c.get("rinse_minutes", proto.AUTO_CYCLE_RINSE_MINUTES_DEF)),
             # [顶层循环次数 2026-11-27] **总是**回这个键（缺省 0 = 一直循环）
-            # ⇒ 客户端不必猜"服务端有没有这功能"；值取自 cfg 的
+            # → 客户端不必猜"服务端有没有这功能"；值取自 cfg 的
             # `top_repeat`（snake_case 内部键），协议面 camelCase。
             proto.CFG_AUTO_CYCLE_TOP_REPEAT: max(
                 0, min(proto.AUTO_CYCLE_TOP_REPEAT_MAX,
                        int(c.get("top_repeat",
                                  proto.AUTO_CYCLE_TOP_REPEAT_DEF) or 0))),
-            # [2026-11-18 配置化] GET **总是**回这两个键（缺省填默认）⇒
+            # [2026-11-18 配置化] GET **总是**回这两个键（缺省填默认）→
             # 客户端不必猜"服务端有没有这功能"，也不必处理"缺键=用缺省"。
             proto.CFG_AUTO_CYCLE_MODES: list(cycle_modes),
             # **各阶段的切换条件**（压差触发 / 定时触发）——camelCase。
             proto.CFG_AUTO_CYCLE_STAGE_CFG:
                 proto.cycle_stage_cfg_to_protocol(c.get("stage_cfg") or {}),
             # [兼容视图] 每阶段分钟数（由 stageCfg 的 timerMinutes 派生）
-            # ⇒ 已经上线的旧客户端界面照常显示时长。
+            # → 已经上线的旧客户端界面照常显示时长。
             proto.CFG_AUTO_CYCLE_STAGE_MINUTES:
                 proto.cycle_stage_minutes_view(c.get("stage_cfg") or {},
                                                cycle_modes),
@@ -4292,7 +4468,7 @@ class App(object):
             # [派生兼容视图 · 有损] 上面的旧键是由这里的 instances 派生的：
             # cycleModes=实例 mode 去重保序；stageCfg/stageMinutes/反洗顺洗
             # 分钟=同 mode 首实例（缺席模式回合成缺省）；六扁平键=首实例。
-            # 老客户端只读不回写（回写走 SET 旧键 ⇒ 写穿到首实例）。
+            # 老客户端只读不回写（回写走 SET 旧键 → 写穿到首实例）。
             proto.CFG_AUTO_CYCLE_INSTANCES: proto.cycle_instances_to_protocol(
                 c.get("instances") or []),
         }
@@ -4311,7 +4487,7 @@ class App(object):
                     dev: dict(proto.clamp_valve_pid(dev, _pid_map.get(dev)))
                     for dev in proto.AUTO_VC_DEVICES},
                 # [自学习 2026-12-10] jumpFlow 阈值（**逐阀**，单位随该阀
-                # 流量量纲：进水 m³/h / 加药 L/min）+ 两台阀样本表（GET 回显）
+                # 流量量纲：进水 m³/h / 加药 L/h）+ 两台阀样本表（GET 回显）
                 proto.AUTO_LEARN_KEY: {
                     "jumpFlow": {
                         dev: float((self.cfg.valve_learn.get("jumpFlow")
@@ -4328,41 +4504,41 @@ class App(object):
         """抓一份 cfg 快照（供"整包失败即回滚"用）。
 
         [为什么需要] 各配置节的 SET 是**逐键写**的：一包里既有合法键又有
-        非法键时，原来会"前面几个已经生效、后面那个报错"⇒ **半截配置**
+        非法键时，原来会"前面几个已经生效、后面那个报错"→ **半截配置**
         （现场最难查的一类：界面说没保存，可时限/开关其实改了）。
-        ⇒ 写之前抓快照，出错整体回滚。
+        → 写之前抓快照，出错整体回滚。
 
         [子对象有 __slots__] SerialConfig / AnalogConfig / StorageConfig 都是
-        `__slots__` 类 ⇒ **没有 __dict__** ⇒ 快照/回滚必须逐槽处理
-        （直接访问 `sub.__dict__` 会抛 AttributeError ⇒ 整个 SET 报
+        `__slots__` 类 → **没有 __dict__** → 快照/回滚必须逐槽处理
+        （直接访问 `sub.__dict__` 会抛 AttributeError → 整个 SET 报
         "服务端处理异常"）。
         """
         import copy
         cfg = self.cfg
         snap = {"cfg": _cfg_obj_snapshot(cfg),
                 "auto": copy.deepcopy(getattr(cfg, "auto", {}) or {}),
-                # auto_cycle 也是**就地改的字典** ⇒ 必须深拷贝，否则回滚时
+                # auto_cycle 也是**就地改的字典** → 必须深拷贝，否则回滚时
                 # 那个字典已经被改过了（浅拷贝的 cfg.__dict__ 里存的是同一
                 # 个对象引用）。
                 "auto_cycle": copy.deepcopy(
                     getattr(cfg, "auto_cycle", {}) or {}),
                 "auto_lights": copy.deepcopy(
                     getattr(cfg, "auto_lights", {}) or {}),
-                # [PID 全局化 2026-12-09] valve_pid 同为就地改的字典 ⇒
+                # [PID 全局化 2026-12-09] valve_pid 同为就地改的字典 →
                 # 回滚必须深拷贝（浅拷贝持同一引用，改了就回不去）。
                 "valve_pid": copy.deepcopy(
                     getattr(cfg, "valve_pid", {}) or {}),
                 # [逐设备连接覆盖 2026-12-04] serial_overrides 与
                 # smart_valves.items[i] 都是**就地改的字典/列表**（浅拷贝
-                # 的 cfg.__dict__ 持有同一引用）⇒ 回滚必须深拷贝。
+                # 的 cfg.__dict__ 持有同一引用）→ 回滚必须深拷贝。
                 "serial_overrides": copy.deepcopy(
                     getattr(cfg, "serial_overrides", {}) or {}),
                 "smart_valves": copy.deepcopy(
                     getattr(cfg, "smart_valves", {}) or {}),
                 # [485 站号 2026-12-04] 加药两台的站号写在 dosing 子字典里
-                # （就地改）⇒ 回滚必须深拷贝，否则冲突整包拒后站号已被改掉。
+                # （就地改）→ 回滚必须深拷贝，否则冲突整包拒后站号已被改掉。
                 "dosing": copy.deepcopy(getattr(cfg, "dosing", {}) or {}),
-                # [加药计量泵 2026-12-12] 同 dosing：就地改的字典 ⇒ 深拷贝。
+                # [加药计量泵 2026-12-12] 同 dosing：就地改的字典 → 深拷贝。
                 "dosing_pump": copy.deepcopy(
                     getattr(cfg, "dosing_pump", {}) or {})}
         for name in ("serial", "serial_b", "analog", "storage"):
@@ -4403,7 +4579,7 @@ class App(object):
         if isinstance(dosing, dict):
             dosing.clear()
             dosing.update(snap.get("dosing", {}))
-        # [加药计量泵 2026-12-12] 就地改的字典 ⇒ 回滚整体换内容。
+        # [加药计量泵 2026-12-12] 就地改的字典 → 回滚整体换内容。
         dp = getattr(cfg, "dosing_pump", None)
         if isinstance(dp, dict):
             dp.clear()
@@ -4447,7 +4623,7 @@ class App(object):
             proto.CFGK_DIGITAL_ENABLED: "enable_digital",
             # [设备禁用补齐 2026-12-03] 阀组/泵组/按钮组/相机此前**关不掉**
             # （装配期建了就一直参与）；现在开关与 485 同口径：装配恒建、
-            # 运行期门控（轮询/控制/健康）。变化同样置 enables_changed ⇒
+            # 运行期门控（轮询/控制/健康）。变化同样置 enables_changed →
             # restart_polling（相机的采集器重启在 handler 里另做）。
             proto.CFGK_VALVES_ENABLED: "enable_valves",
             proto.CFGK_PUMP_ENABLED: "enable_pump",
@@ -4473,12 +4649,12 @@ class App(object):
             # 键：客户端同一条 SET 里先发逐台键、再发共同键（= 任一启用），
             # 在这里扇出会把刚设的逐台值又盖回共同值（实测 B3c 红）。
             # [只有值真变了才重启轮询 2026-11-24 实锅] 远程设置每次「应用」
-            # 都会把全部开关原样回写；原来这里恒返回 True(=影响开关) ⇒ 每次
+            # 都会把全部开关原样回写；原来这里恒返回 True(=影响开关) → 每次
             # 应用都走 restart_polling。板端一次应用后重启轮询卡在等待旧任务
             # 退出（见 restart_polling 修复），全设备数据过期。同值写回不
-            # 需要重启轮询 ⇒ 返回 changed 而不是 True。
+            # 需要重启轮询 → 返回 changed 而不是 True。
             # [加药设备对象同步 2026-12-03 复核实锅] 装配/轮询以 cfg 为准，
-            # 但设备对象的 enabled 参与 health()（「未配置」档）与控制闸 ⇒
+            # 但设备对象的 enabled 参与 health()（「未配置」档）与控制闸 →
             # SET 当场同步（不等 restart_polling，避免中间态三处口径矛盾；
             # start_polling 里还会再按 cfg 重同步一次兜底）。
             if key == proto.CFGK_DOSING_FLOW_ENABLED:
@@ -4533,7 +4709,7 @@ class App(object):
             # [越界必须显式拒 2026-12-03 复核实锅] 原实现 max/min 静默夹到
             # 200：网页验收要求 fail-closed（同批 smart_valves.itemPollMs
             # 也是显式拒），夹取会让界面“输入 100 → 应用后变 200”，用户
-            # 以为设置成功。⇒ 加药两键越界 raise，由 _h_config_set 整包回滚。
+            # 以为设置成功。→ 加药两键越界 raise，由 _h_config_set 整包回滚。
             if key in (proto.CFGK_DOSING_FLOW_POLL_MS,
                        proto.CFGK_DOSING_VALVE_POLL_MS,
                        proto.CFGK_DOSING_PUMP_POLL_MS):
@@ -4569,7 +4745,7 @@ class App(object):
                 pass
             return changed, False         # 周期下一拍自然生效，无需重启
         # [加药计量泵最大流量 2026-12-12] 主写入口是设备参数页（0x0125），
-        # 但 collect 节也回显本键（GET 快照）⇒ 接受同值/显式合法写（整包
+        # 但 collect 节也回显本键（GET 快照）→ 接受同值/显式合法写（整包
         # 仍是管理员闸）；0/非法明确拒（fail-closed，不许除零）。
         if key == proto.CFGK_DOSING_PUMP_MAX_FLOW_LPM:
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -4584,7 +4760,7 @@ class App(object):
             c.dosing_pump_max_flow_lpm = val
             return changed, False
         # [加药计量泵最大频率 2026-12-14] 与 maxFlowLpm 同一扇门：主写入口
-        # 是设备参数页（0x0125），collect 节也回显本键（GET 快照）⇒ 接受
+        # 是设备参数页（0x0125），collect 节也回显本键（GET 快照）→ 接受
         # 同值/显式合法写（整包仍是管理员闸）；bool/非数/非整数值/越界
         # 明确拒（fail-closed，不静默回落缺省）。
         if key == proto.CFGK_DOSING_PUMP_MAX_FREQ:
@@ -4648,7 +4824,7 @@ class App(object):
         # digitalHost/digitalPort；智能执行器逐台 itemSerialPorts/itemBaudrates。
         # [为什么要重建采集栈] 串口/波特率/IP/端口都是 master 构造参数（
         # RtuMaster 在构造时记 (port, baudrate)、TcpMaster 记 (host, port)）
-        # ⇒ 改完必须 stop→build→start。变化标记走 self._collect_conn_dirty，
+        # → 改完必须 stop→build→start。变化标记走 self._collect_conn_dirty，
         # handler 在整包应用后统一触发一次 rebuild_devices()。
         serial_port_keys = {
             proto.CFGK_VFD_SERIAL_PORT: "vfd",
@@ -4703,7 +4879,7 @@ class App(object):
                 c.set_device_serial(dev, baudrate=baud)
                 self._collect_conn_dirty = True
             return changed, False
-        # [485 站号 2026-12-04] 站号是设备对象/健康地址的一部分 ⇒ 改了要
+        # [485 站号 2026-12-04] 站号是设备对象/健康地址的一部分 → 改了要
         # 重建采集栈；同总线重复由 handler 统一校验（fail-closed 回滚）。
         serial_unit_keys = {
             proto.CFGK_VFD_UNIT_ID: "vfd",
@@ -4728,7 +4904,7 @@ class App(object):
                 raise ValueError("%s 需要非空 IP/主机名" % key)
             host = value.strip()
             # [地址合法性 2026-12-04 用户口径「ip 和端口输入后要验证是否
-            # 合法」] 写错 IP 现场只会看到"模块一直离线"⇒ 这里直接拒。
+            # 合法」] 写错 IP 现场只会看到"模块一直离线"→ 这里直接拒。
             if not _valid_host_text(host):
                 raise ValueError("%s 不是合法的 IP/主机名：%r"
                                  % (key, host))
@@ -4821,7 +4997,7 @@ class App(object):
             return changed, False
         # [analogChannels 2026-11-20] GET 便利键（模块路数元数据）——
         # 客户端把 GET 应答**整包回写**（§4 同值写回/界面全量应用）时会带上
-        # 它 ⇒ 精确匹配忽略（不算未知键）；别的拼错键仍然明确拒。
+        # 它 → 精确匹配忽略（不算未知键）；别的拼错键仍然明确拒。
         # [serialPorts 2026-12-04] 同款只读便利键（服务端枚举的本机串口
         # 候选，客户端下拉用）——整包回写时必须被忽略，否则同值写回会
         # 被自己的 GET 应答打红。
@@ -4909,7 +5085,7 @@ class App(object):
             changed = getattr(c.analog, attr) != fv
             setattr(c.analog, attr, fv)
             # [下限 < 上限 交叉校验] 单键 SET 看不到同包里的另一个新值——
-            # UI 恒成对下发 ⇒ 这里按「另一侧**当前值**」校验：不满足时明确
+            # UI 恒成对下发 → 这里按「另一侧**当前值**」校验：不满足时明确
             # 报错（fail-closed），提示把两侧一起改。
             if "low" in attr:
                 peer = {"press_low_mpa": "press_high_mpa",
@@ -5136,7 +5312,7 @@ class App(object):
         """配置快照（无需角色：设置页只读回显不涉密）。
 
         [超单帧兜底 2026-11-27 工作流] 32 实例（AUTO_CYCLE_INSTANCES_MAX）
-        的 auto 节 + 其余各节实测 16810B > XLINK_MAX_PAYLOAD(16384) ⇒ 原
+        的 auto 节 + 其余各节实测 16810B > XLINK_MAX_PAYLOAD(16384) → 原
         实现直接 _reply 会发出巨帧、客户端 decode_header 返回 None 断链
         （远程设置在"合法"配置下不可用）。改走 _reply_checked：超限回短
         失败包让界面提示，不断链。
@@ -5151,7 +5327,7 @@ class App(object):
                 proto.CFG_SECTION_PROTECT: self._config_protect_doc(),
                 proto.CFG_SECTION_CAMERA: self._config_camera_doc(),
                 # [智能执行器 2026-12-03] faultStop 可写 + items 只读回显
-                # （PY 三端先行，C 端暂无此节 ⇒ 对照测试按条件键口径放行）。
+                # （PY 三端先行，C 端暂无此节 → 对照测试按条件键口径放行）。
                 proto.CFG_SECTION_SMART_VALVES:
                     self._config_smart_valve_doc(),
                 # [设备掉线保护 2026-12-03] 逐设备 {stop, block} 整节回显。
@@ -5198,7 +5374,7 @@ class App(object):
                 # （单键写时看不到同包里另一个新值，逐键校验会误拒平移）。
                 self._cfg_validate_display_ranges()
                 # [串口波特率冲突 2026-12-04] 同一个口出现两种波特率 =
-                # 两个主站抢同一 COM 口（第二个 open 必失败）⇒ 整包拒。
+                # 两个主站抢同一 COM 口（第二个 open 必失败）→ 整包拒。
                 # 只在本包里出现连接键时才验（同值写回不打扰）。
                 if self._collect_conn_dirty:
                     _conf = self.cfg.serial_baud_conflicts()
@@ -5207,15 +5383,15 @@ class App(object):
                             "串口波特率冲突：%s（同一串口只能有一种波特率）"
                             % "；".join(_conf))
                     # [同总线站号唯一 2026-12-04 用户口径「站号在同一个总线
-                    # 上不允许重复」] 同串口两从站同站号 ⇒ 一问答两/互抢答，
-                    # 现场表现为两台都时好时坏 ⇒ 整包拒 + 回滚。
+                    # 上不允许重复」] 同串口两从站同站号 → 一问答两/互抢答，
+                    # 现场表现为两台都时好时坏 → 整包拒 + 回滚。
                     _uconf = self.cfg.serial_unit_conflicts()
                     if _uconf:
                         raise ValueError(
                             "站号冲突：%s（同一串口/总线上站号不允许重复）"
                             % "；".join(_uconf))
                 # [旧共同键只在不带逐台键时扇出 2026-11-10] 旧客户端只有
-                # turbidityEnabled ⇒ 视作"两台一起"；新客户端同一条 SET 里
+                # turbidityEnabled → 视作"两台一起"；新客户端同一条 SET 里
                 # 也带它（= 任一启用，兼容旧服务端），此时**以逐台键为准**，
                 # 否则会把单独停用的那台又打开。
                 if (proto.CFGK_TURBIDITY_ENABLED in doc
@@ -5235,7 +5411,7 @@ class App(object):
             self.cfg.save()
             if self._collect_conn_dirty:
                 # [连接参数变了就重建采集栈 2026-12-04] 串口/波特率/IP/端口
-                # 是 master 构造参数 ⇒ 只重启轮询任务不够（仍走旧口），
+                # 是 master 构造参数 → 只重启轮询任务不够（仍走旧口），
                 # 必须关掉旧连接、按新配置重装配。它内含 start_polling，
                 # 所以不再叠加 restart_polling（否则白跑一轮）。
                 await self.rebuild_devices()
@@ -5243,10 +5419,10 @@ class App(object):
             elif enables_changed:
                 await self.restart_polling()
             # [cameraEnabled 经 collect 节改 2026-12-03] 相机不是轮询设备，
-            # restart_polling 管不到它 ⇒ 显式起/停采集器（start_camera 按
+            # restart_polling 管不到它 → 显式起/停采集器（start_camera 按
             # cfg.camera_enabled 决定开还是关），否则勾选框撒谎。
             # [键名 2026-12-03 自检实锅] 载荷里是 wire 键 "cameraEnabled"
-            # ⇒ 用 CFGK_CAMERA_COLLECT_ENABLED 判在不在（CFGK_CAMERA_
+            # → 用 CFGK_CAMERA_COLLECT_ENABLED 判在不在（CFGK_CAMERA_
             # ENABLED 求值是 "enabled"，判它永远不中）。
             if proto.CFGK_CAMERA_COLLECT_ENABLED in doc:
                 self.start_camera()
@@ -5318,6 +5494,9 @@ class App(object):
             pid_doc = doc.get(proto.AUTO_PID_KEY)
             # [自学习 2026-12-10] jumpFlow 阈值 / 两台阀样本表（可单独下发）
             learn_doc = doc.get(proto.AUTO_LEARN_KEY)
+            # [2026-12-17 主界面过滤卡] 运行中热改调节阀控制参数（只作用于
+            # 运行对象、不写启动配置；单模式/组合循环均立即生效）。
+            rvc_doc = doc.get("runtimeValveControl")
             # [modes / cycle / lights / stirMaxRpm 至少给一个] 客户端可以只改
             # 循环配置、只改按钮灯、只改最高转速，或一起下发。
             has_modes = isinstance(modes_doc, dict) and bool(modes_doc)
@@ -5326,24 +5505,71 @@ class App(object):
             has_max = max_doc is not None
             has_pid = isinstance(pid_doc, dict) and bool(pid_doc)
             has_learn = isinstance(learn_doc, dict) and bool(learn_doc)
+            has_rvc = "runtimeValveControl" in doc
             if not has_modes and not has_cycle and not has_lights \
-                    and not has_max and not has_pid and not has_learn:
+                    and not has_max and not has_pid and not has_learn \
+                    and not has_rvc:
                 await self._reply(session, request_id, msg_code, False,
                                   "载荷里没有 modes / cycle / lights / "
-                                  "stirMaxRpm / valvePid / valveLearn 配置")
+                                  "stirMaxRpm / valvePid / valveLearn / "
+                                  "runtimeValveControl 配置")
                 return
             known = set(proto.AUTO_DEVICE_IDS)
             # [整包失败即回滚 2026-11-15 审计] 这一节是**边校验边写**（每个
-            # 模式写完再校验下一个）⇒ 一个包里前一个模式合法、后一个非法
-            # 时 ⇒ **前一个已经写进去了**（界面说没保存，可设备清单已改）。
-            # ⇒ 出错路径统一先回滚再回否定应答。
+            # 模式写完再校验下一个）→ 一个包里前一个模式合法、后一个非法
+            # 时 → **前一个已经写进去了**（界面说没保存，可设备清单已改）。
+            # → 出错路径统一先回滚再回否定应答。
             snap = self._cfg_take_snapshot()
 
             async def _fail(text):
                 self._cfg_restore_snapshot(snap)
                 await self._reply(session, request_id, msg_code, False, text)
 
-            # [搅拌最高转速 2026-11-25] 先写上限，再写各模式转速 ⇒ 同包里
+            # [运行对象热改独立通路 2026-12-17] runtimeValveControl 单独处理：
+            # 复用 _validate_valve_control 的单阀校验口径（坏值 fail-closed
+            # 整包拒），调 ctl.apply_runtime_valve_control 改运行对象；**不**
+            # 走下面的 modes/cycle/... 写盘逻辑（不写 cfg.auto 启动配置）。
+            # 放在 snap/_fail 之后，坏值走同一条回滚+否定应答路径。
+            if has_rvc:
+                ctl = getattr(self, "auto_controller", None)
+                if ctl is None:
+                    await _fail("自动控制未装配，无法热改调节阀")
+                    return
+                if not isinstance(rvc_doc, dict):
+                    await _fail("runtimeValveControl 必须是对象")
+                    return
+                # 形状校验：rid 合法 + 每阀子对象/字段走同款口径；整包拒。
+                for _rid in rvc_doc:
+                    if _rid not in proto.AUTO_VC_DEVICES:
+                        await _fail("未知的调节阀：%s" % _rid)
+                        return
+                _clean_rvc, _rvc_err = App._validate_valve_control(
+                    rvc_doc, "runtimeValveControl",
+                    pump_freq=self._dosing_pump_freq_mode())
+                if _rvc_err:
+                    await _fail(_rvc_err)
+                    return
+                ok, err, echo = ctl.apply_runtime_valve_control(rvc_doc)
+                if not ok:
+                    await _fail(err)
+                    return
+                # 只改运行对象：单模式写的是 cfg.auto[mode]（此处提前返回，
+                # 不走通用收尾 save ⇒ 这里显式落盘）；组合循环方法内已
+                # 自行 save（cfg.auto_cycle）。再 save 一次幂等无害。
+                try:
+                    self.cfg.save()
+                except Exception:                       # noqa: BLE001
+                    pass
+                self._log("远程配置：运行中调节阀控制已热改（%s）"
+                          % ",".join(sorted(rvc_doc)))
+                await self._reply(session, request_id, msg_code, True,
+                                  "运行中调节阀控制已热改（立即生效）", extra={
+                                      proto.CFG_SECTION_AUTO: (
+                                          self._config_auto_doc()),
+                                      "runtimeValveControl": echo or {}})
+                return
+
+            # [搅拌最高转速 2026-11-25] 先写上限，再写各模式转速 → 同包里
             # 模式的 stirRpm 也按**新上限**夹取（顺序反了会先按旧上限写）。
             if has_max:
                 try:
@@ -5358,7 +5584,7 @@ class App(object):
                 target = self.cfg.auto.get(mid)
                 if target is None:
                     # [文案逐字对齐 C 2026-11-13] C 端 snprintf「未知自动模式：%s」
-                    # 无引号 ⇒ %r（repr 带引号）改 %s，两端同一句。
+                    # 无引号 → %r（repr 带引号）改 %s，两端同一句。
                     await _fail("未知自动模式：%s" % mid)
                     return
                 if not isinstance(m, dict):
@@ -5369,7 +5595,7 @@ class App(object):
                     if not isinstance(devs, list):
                         await _fail("模式 %s 的 devices 必须是数组" % mid)
                         return
-                    # 未知 id 丢弃（前向兼容），但全未知且有内容 ⇒ 拒绝
+                    # 未知 id 丢弃（前向兼容），但全未知且有内容 → 拒绝
                     # （客户端键形错了要让人看见，不能静默存一份空的）。
                     clean = [d for d in devs
                              if isinstance(d, str) and d in known]
@@ -5391,7 +5617,7 @@ class App(object):
                 rev = m.get("stirReverse", None)
                 if rev is not None:
                     # [严格布尔 2026-11-15 审计] 原 `bool(rev)`：字符串
-                    # "false" ⇒ True（方向反了）。失败要让人看见。
+                    # "false" → True（方向反了）。失败要让人看见。
                     try:
                         target["stir_reverse"] = strict_bool(
                             rev, "模式 %s 的 stirReverse" % mid)
@@ -5427,20 +5653,21 @@ class App(object):
                 if _vc_in is not None:
                     _clean, _err = App._validate_valve_control(
                         _vc_in, "模式 %s" % mid,
-                        target.get(proto.AUTO_VC_KEY))
+                        target.get(proto.AUTO_VC_KEY),
+                        pump_freq=self._dosing_pump_freq_mode())
                     if _err:
                         await _fail(_err)
                         return
                     target[proto.AUTO_VC_KEY] = _clean
                 # [换相策略 2026-11-26 实例化] 单模式 modes 的两策略键已删
-                # （策略逐实例配置，走 cycle.instances）⇒ SET 收到这两个
+                # （策略逐实例配置，走 cycle.instances）→ SET 收到这两个
                 # 旧键**忽略不报错**（继续处理包内其它键——与未知键现状
                 # 一致，_cfg_set_auto_cycle 从不拒未知键）。
             # [限速收口] 只改 stirMaxRpm（没带 modes）时，已有模式转速也要
-            # 夹到新上限 ⇒ GET/运行期看到的是有效值，不留"配置 1440、实际
+            # 夹到新上限 → GET/运行期看到的是有效值，不留"配置 1440、实际
             # 按 600 跑"的暗账。循环实例的 stirRpm 同款夹取（2026-11-26
             # 实例化：instances 自带转速）——**注意顺序**：本段在
-            # cycle_doc 写入之前跑 ⇒ 同包「stirMaxRpm + instances」时实例
+            # cycle_doc 写入之前跑 → 同包「stirMaxRpm + instances」时实例
             # 是按新上限写入的（_cfg_set_cycle_instances 里也兜一道），这
             # 里再夹一遍无害。
             for _m in self.cfg.auto.values():
@@ -5502,7 +5729,7 @@ class App(object):
             # [先校验后写入] 必须是 dict、每键只认两台调节阀、每阀
             # kp/ki/kd 数字（非数字明确拒，文案同「%s 的 %s.%s 需要数字」
             # 口径）、越界钳位 [AUTO_VC_GAIN_MIN, AUTO_VC_GAIN_MAX]；
-            # 全部通过才落 cfg ⇒ 半截 PID 不存在（与 modes 同一套整包口径，
+            # 全部通过才落 cfg → 半截 PID 不存在（与 modes 同一套整包口径，
             # 出错走 _fail 按快照整体回滚）。
             if pid_doc is not None:
                 if not isinstance(pid_doc, dict):
@@ -5622,7 +5849,7 @@ class App(object):
             self.cfg.save()
             mode_names = dict(proto.AUTO_CONFIG_MODES)
             # [modes_doc 可能是 None] 只改 cycle 时（不动子模式清单）它是
-            # None ⇒ 迭代会炸（'NoneType' object is not iterable）。
+            # None → 迭代会炸（'NoneType' object is not iterable）。
             self._log("远程配置：自动模式配置已更新（%s）"
                       % "、".join([k for k in
                                   (["modes", "cycle", "lights", "stirMaxRpm",
@@ -5644,8 +5871,8 @@ class App(object):
                                   "载荷里没有配置键")
                 return
             # [先校验后写入 2026-11-15 审计] 原来是一个键一个键地"边校验
-            # 边写"⇒ 一包里前几个键合法、后一个非法时 ⇒ **前半截已经生效**
-            # （现场最难查：报错说没保存，但时限其实改了）。⇒ 整包走
+            # 边写"→ 一包里前几个键合法、后一个非法时 → **前半截已经生效**
+            # （现场最难查：报错说没保存，但时限其实改了）。→ 整包走
             # `_cfg_apply_batch`：出错**整体回滚**（一个键都不留）。
             try:
                 self._cfg_apply_batch(keys, doc, self._cfg_set_protect_key)
@@ -5675,7 +5902,7 @@ class App(object):
                                   str(exc))
                 return
             self.cfg.save()
-            # [运行期生效] 改了连接参数/帧率/画质 ⇒ 采集器要重启（连接参数
+            # [运行期生效] 改了连接参数/帧率/画质 → 采集器要重启（连接参数
             # 变了必须重连；帧率/画质变了要重建解码管道）。
             self.start_camera()
             self._log("远程配置：相机已更新（%s）" % ",".join(keys))
@@ -5689,11 +5916,11 @@ class App(object):
             # + **逐台** 485 轮询周期（itemPollMs 数组，2026-12-03 逐台化
             # ——原全组 pollMs 键已撤，载荷里出现按未知键拒）。
             # 写入**立即生效**（faultStop：故障边沿 watcher 每拍读 cfg；
-            # itemsEnabled：写完 restart_polling ⇒ 轮询按新开关立即跑；
+            # itemsEnabled：写完 restart_polling → 轮询按新开关立即跑；
             # itemPollMs：逐台写 cfg + 同步设备对象 poll_ms，轮询循环按
-            # 对象属性每拍重读 ⇒ 新周期下拍生效，不必重启任务）+ 落盘 cfg。
+            # 对象属性每拍重读 → 新周期下拍生效，不必重启任务）+ 落盘 cfg。
             # [items 本体只读] 条目清单（name/bus/unit）由配置文件维护
-            # （装配按它建设备对象），远程设置只回显 ⇒ SET 载荷里出现
+            # （装配按它建设备对象），远程设置只回显 → SET 载荷里出现
             # items 一律按未知键拒；逐台开关/周期走 itemsEnabled /
             # itemPollMs（与 items 等长的数组）。
             keys = [k for k in doc if k != "section"]
@@ -5748,7 +5975,7 @@ class App(object):
                 if item_polls is not None:
                     # [逐台周期] 长度必须等于条目数（按台一一对位）；逐项
                     # int（bool 不算）、范围 200~60000。isinstance(True, int)
-                    # 恒真 ⇒ 先排布尔；浮点/字符串这类坏类型同样明确拒——
+                    # 恒真 → 先排布尔；浮点/字符串这类坏类型同样明确拒——
                     # 轮询周期给猜错了会把总线打满或把采集拖死，宁可报错
                     # 让人看见。文案含 itemPollMs（客户端按键名提示）。
                     if not isinstance(item_polls, list):
@@ -5845,7 +6072,7 @@ class App(object):
                 # 控制"要不要停设备"、itemsEnabled 控制设备参不参与、
                 # itemPollMs 控制各台总线占用节拍，静默猜都是安全语义。
                 # [整节回滚 2026-12-04] 连接数组与本节的开关同包时，半截
-                # 生效同样不允许 ⇒ 恢复到本节之前的快照。
+                # 生效同样不允许 → 恢复到本节之前的快照。
                 self._cfg_restore_snapshot(snap)
                 await self._reply(session, request_id, msg_code, False,
                                   str(exc))
@@ -5855,7 +6082,7 @@ class App(object):
                 self.cfg.smart_valves["fault_stop"] = bool(fault_stop)
             if item_polls is not None:
                 # [逐台写 + 对象同步] cfg 条目是单一事实源；已存在的设备
-                # 对象同步 poll_ms（轮询循环 period_dev_attr 每拍重读 ⇒
+                # 对象同步 poll_ms（轮询循环 period_dev_attr 每拍重读 →
                 # 改完下拍生效，不依赖重启）。
                 sv_devs = getattr(self, "smart_valves", None) or []
                 for i, ms in enumerate(item_polls):
@@ -5905,7 +6132,7 @@ class App(object):
                     return
             self.cfg.save()
             if self._collect_conn_dirty:
-                # 连接参数是主站构造参数 ⇒ 关旧连接重新装配（内含
+                # 连接参数是主站构造参数 → 关旧连接重新装配（内含
                 # start_polling，不再叠加 restart_polling）。
                 await self.rebuild_devices()
                 self._log("远程配置：执行器连接参数已变更，采集栈已重建")
@@ -5921,7 +6148,7 @@ class App(object):
         elif section == proto.CFG_SECTION_DEVICE_GUARD:
             # 设备掉线保护节（2026-12-03）：逐设备 {stop, block}。整节校验
             # （未知设备键/动作键拒、值必须 bool）后写回 + save；保护判定
-            # 每拍读 cfg ⇒ 运行期立即生效。
+            # 每拍读 cfg → 运行期立即生效。
             body = {k: v for k, v in doc.items() if k != "section"}
             try:
                 self._cfg_set_device_guard_doc(body)
@@ -5950,21 +6177,21 @@ class App(object):
 
         [**每一步各自 try** —— 2026-11-15 实锅] 原来这些步骤是**一串 await**
         没有各自的护栏：`_publish_telemetry`（排最前、自身无兜底 try）一抛
-        异常 ⇒ 后面**全部**不执行 ⇒ `_auto_step`（= **现场停止按钮 + 急停
+        异常 → 后面**全部**不执行 → `_auto_step`（= **现场停止按钮 + 急停
         受理**）、运行保护、故障看门狗、健康推送**这一拍全死**；同一个异常
-        每 100ms 复现 ⇒ 这些安全路径**永久死**，而进程看起来正常（异常只
+        每 100ms 复现 → 这些安全路径**永久死**，而进程看起来正常（异常只
         进终端日志，不进 logs 表、客户端无感）。
-        ⇒ 每步独立护栏：一步坏只坏它自己（并限频入库），其余照跑。
+        → 每步独立护栏：一步坏只坏它自己（并限频入库），其余照跑。
         """
         async def _guard(name, coro):
             """跑一步；异常隔离（一步坏只坏它自己），并记下**是哪一步**。
 
             [同步步骤也支持 2026-11-15] 有的步骤本来就是**同步函数**
-            （例：`_jog_watchdog`）⇒ 传进来的是它的返回值（None）⇒ 直接
+            （例：`_jog_watchdog`）→ 传进来的是它的返回值（None）→ 直接
             `await coro` 会抛 "object NoneType can't be used in 'await'
-            expression" ⇒ **整拍从这一步起全废**（实测：服务端启动后每秒
+            expression" → **整拍从这一步起全废**（实测：服务端启动后每秒
             报一次"自动控制异常"，而点动看门狗其实一直没跑）。
-            ⇒ 用 `inspect.isawaitable` 判：可等待才 await。
+            → 用 `inspect.isawaitable` 判：可等待才 await。
             """
             try:
                 if inspect.isawaitable(coro):
@@ -5983,7 +6210,7 @@ class App(object):
 
         await _guard("遥测推送", self._publish_telemetry(now_ms))
         await _guard("点动看门狗", self._jog_watchdog(now_ms))
-        # [运行保护与流量计告警 2026-11-15] 排在自动控制之后 ⇒ 保护动作
+        # [运行保护与流量计告警 2026-11-15] 排在自动控制之后 → 保护动作
         # 停设备时，控制器状态已是本拍的最新值。
         await _guard("自动控制", self._auto_step(now_ms))
         await _guard("流量计告警", self._flowmeter_alarm_step(now_ms))
@@ -5995,20 +6222,116 @@ class App(object):
                      self._protect_press_channel_step(now_ms, 1))
         await _guard("出水压力过高保护",
                      self._protect_press_channel_step(now_ms, 2))
-        # [设备故障边沿 2026-11-15] 变频器故障 ⇒ 报警（进报警历史表）+
+        # [设备故障边沿 2026-11-15] 变频器故障 → 报警（进报警历史表）+
         # 锁存 + 自动停设备。
         await _guard("设备故障", self._watch_vfd_fault(now_ms))
         # [调节阀故障边沿 2026-12-03/2026-12-05] 进水调节阀（智能执行器）
-        # 与加药调节阀（RS485 比例阀）故障 ⇒ 报警（带 dev 键）+ 始终锁存；
+        # 与加药调节阀（RS485 比例阀）故障 → 报警（带 dev 键）+ 始终锁存；
         # 是否顺带停设备由 smart_valves.faultStop 配置（两台共用一份策略）。
         await _guard("进水调节阀故障", self._watch_smart_valve_faults(now_ms))
         await _guard("加药调节阀故障", self._watch_dosing_valve_fault(now_ms))
-        # [设备掉线保护 2026-12-03] 掉线边沿 ⇒ 告警（kind=13 进报警表）；
-        # 自动模式且配了「掉线停机」的设备 ⇒ 锁存 + 停设备（需人工复位）。
+        # [加药量锚定 2026-12-14] 主界面加药卡显示值的每拍推进（启动沿
+        # 锚定 / 负差值守卫），纯内存状态机，异常只坏显示不影响控制。
+        await _guard("加药量锚定", self._dose_display_step(now_ms))
+        # [设备掉线保护 2026-12-03] 掉线边沿 → 告警（kind=13 进报警表）；
+        # 自动模式且配了「掉线停机」的设备 → 锁存 + 停设备（需人工复位）。
         await _guard("设备掉线保护", self._watch_device_offline(now_ms))
         if now_ms >= self._health_next_ms:
             self._health_next_ms = now_ms + self.HEALTH_TICK_MS
             await _guard("设备健康", self._health_tick(now_ms))
+
+    # ==================================================================
+    #       加药量显示锚定（主界面加药卡；2026-12-14 用户定案）
+    # ==================================================================
+
+    async def _dose_display_step(self, now_ms):
+        """主界面加药量显示的每拍推进（喂 dosedisp.DoseDisplayTracker）。
+
+        [口径] 有加药流量计：计量泵启动沿锚定 H0+(M_now-M0)，不逐拍查
+        历史（历史在并发写入会重复计数）；停用/未装配：估算积分在**本
+        tick 拍推进**（约 100ms 一拍，与主界面推送同频，与 history_trigger
+        无关——2026-12-15 根修：旧版挂在历史采样拍，板端 history_trigger=
+        auto + 手动模式 → 采样闸恒关 → 加药量冻结在锚定值）；启用但掉
+        线：显示冻结在最后有效差值/退纯历史（不估算——估算会与仪表实
+        测双重计数）。总累被清（0x0122 op=7）或换表时负差值守卫重锚，
+        记一条日志（重锚沿只记一次，不刷屏）。历史快照只**读**本拍已
+        推进的估算结果，不驱动积分。
+        """
+        dp = getattr(self, "dosing_pump", None)
+        running = bool(dp is not None and getattr(dp, "running", False)
+                       and bool(getattr(self.cfg, "enable_dosing_pump", True)))
+        df = getattr(self, "dosing_flow", None)
+        meter_enabled = (df is not None
+                         and bool(getattr(df, "enabled", True)))
+        meter_ok = meter_enabled and bool(getattr(df, "online", False))
+        if not meter_enabled:
+            # 停用/未装配：按 tick 节拍积分，不再依赖 history_trigger/
+            # history 采样拍（那道闸在板端 auto+手动模式下恒关）。启用但
+            # 掉线（meter_enabled 真、meter_ok 假）**不喂估算**——那是
+            # 通信故障，维持既有冻结口径，防与仪表恢复后双重计数。
+            self._dose_tracker.estimate_tick(
+                now_ms, self._dose_est_flow(), "L")
+        m_now = (float(getattr(df, "grand_total", 0.0) or 0.0)) if meter_ok \
+            else None
+        was = self._dose_tracker.reanchored
+        was_running = bool(getattr(self, "_dose_prev_running", False))
+        self._dose_tracker.step(running, m_now)
+        if self._dose_tracker.reanchored and not was:
+            self._log("加药量：总累回退（清零/换表），锚点已重置")
+        self._dose_prev_running = running
+        # [加药量 cfg 持久化 2026-12-15 用户口径] 估算/锚定推进期间每 10s
+        # 节流把显示值写 cfg runtime 节（`dose_total_l`）；停泵沿强制落盘
+        # （不等节流）。清零沿在 0x0125 op=2 里另写 0。
+        self._persist_dose_throttled(now_ms, force=(was_running and not running))
+
+    def _dose_display_value(self):
+        """主界面加药量显示的当前值（L；无数据 None 不编 0）。
+
+        [单一取数入口] 遥测两键（_dose_amount_doc_keys）与 cfg 持久化
+        （_persist_dose_throttled）共用本方法——两处各写一份取数口径会
+        出现"界面显示 X、落盘 Y"（与 2026-12-15 _dose_est_flow 收拢同款）。
+        """
+        df = getattr(self, "dosing_flow", None)
+        meter_ok = (df is not None and bool(getattr(df, "enabled", True))
+                    and bool(getattr(df, "online", False)))
+        m_now = (float(getattr(df, "grand_total", 0.0) or 0.0)) if meter_ok \
+            else None
+        return self._dose_tracker.display(m_now)
+
+    def _persist_dose_throttled(self, now_ms=None, force=False):
+        """把加药量显示值写 cfg runtime 节（10s 节流；force=True 立即写）。
+
+        [为什么节流] 估算/锚定每 tick（约 100ms）都在推进——不能每拍写
+        整份 cfg JSON。10s 一盘；停泵沿/清零沿/退出路径强制写。
+        [无数据不写] display() 返回 None（还没见过有效值）就不写——不编 0
+        （0 是"清零后真的为 0"，与"没数据"不能混）。
+        """
+        try:
+            now = int(now_ms) if now_ms is not None else self._now_ms()
+        except Exception:                           # noqa: BLE001
+            now = 0
+        if not force:
+            last = int(getattr(self, "_dose_last_persist_ms", 0) or 0)
+            if last and (now - last) < int(self.DOSE_PERSIST_MS):
+                return False
+        self._dose_last_persist_ms = now or 1
+        disp = self._dose_display_value()
+        if disp is None:
+            return False
+        try:
+            self.cfg.save_dose_total_l(float(disp))
+        except Exception as exc:                    # noqa: BLE001
+            self._log_with_store("加药量落盘失败：%s" % exc,
+                                 proto.LOG_CAT_CTRL)
+        return True
+
+    def settle_totals_on_exit(self):
+        """进程退出收尾：三个长期累计强制落盘（对齐正常退出路径）。"""
+        ctl = getattr(self, "auto_controller", None)
+        if ctl is not None and hasattr(ctl, "settle_on_exit"):
+            ctl.settle_on_exit()
+        self._persist_dose_throttled(self._now_ms(), force=True)
+
 
     # ==================================================================
     #            运行保护 + 流量计告警（2026-11-15 用户定案）
@@ -6019,8 +6342,8 @@ class App(object):
         """推一条告警事件（TOPIC_AUTO_ALARM）+ 落 alarms 表。
 
         [为什么自己推而不是塞进自动控制的告警队列] 流量计告警是**设备层**
-        事件，与自动控制无关（手动模式也会发生）⇒ 走独立通道；但帧形
-        {kind,atMs,text(,dev)} 与自动告警一致 ⇒ 客户端只有一套落表逻辑。
+        事件，与自动控制无关（手动模式也会发生）→ 走独立通道；但帧形
+        {kind,atMs,text(,dev)} 与自动告警一致 → 客户端只有一套落表逻辑。
 
         [dev 键] 告警的**设备类别**（proto.KIND_*）——缺它的话客户端只能
         把类型列写成"自动运行"，流量计告警会显示成"自动运行 | 流量计"。
@@ -6044,15 +6367,15 @@ class App(object):
             # 变频器故障分列（表里的"来源"要能一眼看出是哪台设备的事）。
             #
             # [2026-11-15 审计] 原判据只有"是不是流量计"，**其余一律落成
-            # "device / 变频器"** ⇒ 压差过高（dev=模拟量）进库后来源写着
-            # "变频器"（张冠李戴；运维照着查表会找错设备）。⇒ 按 dev 类别
+            # "device / 变频器"** → 压差过高（dev=模拟量）进库后来源写着
+            # "变频器"（张冠李戴；运维照着查表会找错设备）。→ 按 dev 类别
             # 逐个映射，认不出来的落"自动运行/其它"。
             db_kind, db_source = self._alarm_db_kind_source(dev_kind)
-            # [dev 落库 2026-11-19] 原来只映射 kind/source、dev 丢掉 ⇒ 保护
-            # 类告警（压差过高/空管超时）进报警表后 dev 列是 NULL ⇒ 报警页
-            # 的「类型」列只能按"自动运行"显示（帧里有 dev、表里没有 ⇒ 两
+            # [dev 落库 2026-11-19] 原来只映射 kind/source、dev 丢掉 → 保护
+            # 类告警（压差过高/空管超时）进报警表后 dev 列是 NULL → 报警页
+            # 的「类型」列只能按"自动运行"显示（帧里有 dev、表里没有 → 两
             # 个口径打架）。健康边沿那条路一直带 dev（见 collect_health 的
-            # insert_alarm 调用）⇒ 这里对齐。
+            # insert_alarm 调用）→ 这里对齐。
             self.store.insert_alarm(db_kind, db_source, str(text),
                                     dev=dev_kind)
         except Exception as exc:                        # noqa: BLE001
@@ -6101,27 +6424,27 @@ class App(object):
         return "流量计报警：%s" % "、".join(names)
 
     async def _flowmeter_alarm_step(self, now_ms):
-        """流量计报警位**变化** ⇒ 推一条告警 + 落 alarms 表。
+        """流量计报警位**变化** → 推一条告警 + 落 alarms 表。
 
         [为什么要边沿] 报警位是**状态**（现场实测可能长期挂着"空管"），
-        每拍推一次会把报警页刷爆 ⇒ 只在"出现/消失"时各推一条
+        每拍推一次会把报警页刷爆 → 只在"出现/消失"时各推一条
         （与阀告警的 issued/cleared 同款）。
 
         [第一次只记基线、不报] 服务端启动时流量计可能**已经**挂着空管
-        （现场如此）——那不是"新发生的报警"，只是一直如此 ⇒ 首帧只把
+        （现场如此）——那不是"新发生的报警"，只是一直如此 → 首帧只把
         当前位图记成基线（不推、不入库）。否则每次重启都会多一条
         "流量计报警：空管"（把真事件淹掉）。之后再有变化才报。
 
-        [离线不算"恢复"] 流量计离线时报警位保持上一次的值 ⇒ 不参与
+        [离线不算"恢复"] 流量计离线时报警位保持上一次的值 → 不参与
         边沿判定，否则一掉线就报一条"已恢复"（假消息比没消息更坏）。
 
         [去抖 2026-11-30 用户「第三项可以做下」] 报警位图（非零）**连续**
         挂满 `protect.flowmeterAlarmDebounceMs`（缺省 5000ms）才上报；
-        期间回落 ⇒ 静默清计时（毛刺不进报警页）。**恢复仍立即上报**——
+        期间回落 → 静默清计时（毛刺不进报警页）。**恢复仍立即上报**——
         真报警一旦成立（已报过），回落要让操作员马上看到；成立后的位
         组成变化（空管→上限）也立即推（真报警的演变不再等一个去抖窗）。
         0 = 立即上报（兼容旧口径）。挂起计时**不能跨离线**：离线时观察
-        断了 ⇒ 未成立的挂起作废，恢复在线重新计满（proto 注释同款口径）。
+        断了 → 未成立的挂起作废，恢复在线重新计满（proto 注释同款口径）。
         """
         fm = getattr(self, "flowmeter", None)
         if fm is None or not getattr(fm, "online", False):
@@ -6136,8 +6459,8 @@ class App(object):
             return
         if self._fm_alarm_mask < 0:
             # [首帧只记基线] 见上面的说明。基线非零（启动时已挂着报警）
-            # ⇒ 该 episode 视为"已报"（不报恢复——没报过哪来的恢复）；
-            # 基线零 ⇒ 未报，之后挂起走去抖。
+            # → 该 episode 视为"已报"（不报恢复——没报过哪来的恢复）；
+            # 基线零 → 未报，之后挂起走去抖。
             self._fm_alarm_mask = mask
             self._fm_alarm_reported = bool(mask)
             self._fm_alarm_pending_since = -1
@@ -6147,8 +6470,8 @@ class App(object):
             proto.PROTECT_FLOWMETER_ALARM_DEBOUNCE_MS_DEF))
         if mask == self._fm_alarm_mask:
             # 位不变：未成立的挂起在这里计满上报。计时不存在（离线作废/
-            # 首见）⇒ 从本拍重新起计（"连续成立"从能观察的那一刻起算；
-            # 2026-11-30 F6 实锅：离线作废后不变分支不再起计时 ⇒ 永不报）。
+            # 首见）→ 从本拍重新起计（"连续成立"从能观察的那一刻起算；
+            # 2026-11-30 F6 实锅：离线作废后不变分支不再起计时 → 永不报）。
             if mask != 0 and not self._fm_alarm_reported:
                 if self._fm_alarm_pending_since < 0:
                     self._fm_alarm_pending_since = now_ms
@@ -6163,8 +6486,8 @@ class App(object):
             return
         self._fm_alarm_mask = mask
         if mask == 0:
-            # 消失边沿：真实上报过的 ⇒ 立即「已恢复」；只是挂起没报、或
-            # 基线挂着从没报过的（本进程 ever=False）⇒ 静默清状态（毛刺
+            # 消失边沿：真实上报过的 → 立即「已恢复」；只是挂起没报、或
+            # 基线挂着从没报过的（本进程 ever=False）→ 静默清状态（毛刺
             # 不进报警页；没报过哪来的恢复——假消息比没消息更坏）。
             if self._fm_alarm_reported and self._fm_alarm_ever_reported:
                 await self._publish_alarm_event(
@@ -6175,7 +6498,7 @@ class App(object):
             self._fm_alarm_pending_since = -1
             return
         if self._fm_alarm_reported:
-            # 成立中的报警位组成变化（空管→上限 / 组合变化）⇒ 立即推新
+            # 成立中的报警位组成变化（空管→上限 / 组合变化）→ 立即推新
             # 组成（真报警的演变不该再等一个去抖窗）。
             await self._publish_alarm_event(
                 proto.AUTO_ALARM_FLOWMETER,
@@ -6183,7 +6506,7 @@ class App(object):
                 proto.KIND_FLOWMETER, now_ms)
             self._fm_alarm_ever_reported = True
             return
-        # 新 episode 挂起：起计时；计满（或去抖=0）⇒ 上报。
+        # 新 episode 挂起：起计时；计满（或去抖=0）→ 上报。
         if self._fm_alarm_pending_since < 0:
             self._fm_alarm_pending_since = now_ms
         if debounce <= 0 or now_ms - self._fm_alarm_pending_since >= debounce:
@@ -6198,8 +6521,8 @@ class App(object):
     def _inlet_pump_on(self):
         """进水泵是否在开（DO 回显；泵无反馈点，输出即状态）。
 
-        [数字量模块不在线/数据不新鲜 ⇒ 判"没开"] 泵的实际状态此时**未知**
-        ⇒ 不能拿它当"泵开着"的证据（否则会拿一个猜出来的状态去停设备）。
+        [数字量模块不在线/数据不新鲜 → 判"没开"] 泵的实际状态此时**未知**
+        → 不能拿它当"泵开着"的证据（否则会拿一个猜出来的状态去停设备）。
 
         [只认 index 0 2026-12-07] 加药搅拌泵（index 1，DO10）入组后 bank
         有两台：本判定是空管保护的"进水泵在开"闸（AGENTS 口径 DO6 回显）
@@ -6221,9 +6544,9 @@ class App(object):
             return False
 
     def _flowmeter_empty_alarm(self, now_ms):
-        """流量计是否**有效**地报空管（离线/数据陈旧 ⇒ False）。
+        """流量计是否**有效**地报空管（离线/数据陈旧 → False）。
 
-        [读不到 ≠ 空管] 拿"没数据"当"空管"会把整条线停掉 ⇒ 读不到就
+        [读不到 ≠ 空管] 拿"没数据"当"空管"会把整条线停掉 → 读不到就
         不判定（保护不动作）。
         """
         fm = getattr(self, "flowmeter", None)
@@ -6239,28 +6562,28 @@ class App(object):
             return False
 
     async def _protect_press_step(self, now_ms):
-        """压差过大保护：压差连续超上限达去抖时长 ⇒ 报警 +（按配置）停机。
+        """压差过大保护：压差连续超上限达去抖时长 → 报警 +（按配置）停机。
 
-        [读不到 ≠ 压差过大] 模拟量通道离线/未标定 ⇒ **不判定**（不动作）
+        [读不到 ≠ 压差过大] 模拟量通道离线/未标定 → **不判定**（不动作）
         —— 拿"没数据"当"压差过大"会把正在生产的线停掉。
 
         [为什么要去抖 2 秒] 滤芯堵塞是分钟级过程，但启泵水锤/流量突变会
-        造成瞬时尖峰 ⇒ 要求**连续**超过上限 2 秒才动作。
+        造成瞬时尖峰 → 要求**连续**超过上限 2 秒才动作。
 
-        [动作后锁存] 告警进报警表 ⇒ 走**故障锁存**（与设备故障同款）：
+        [动作后锁存] 告警进报警表 → 走**故障锁存**（与设备故障同款）：
         压力回落后**不自动恢复**，必须人工复位才能再启动设备（这正是
         保护的意义：让人确认滤芯/水路处理好了再开）。
 
         [压差取数同源] 走 ctx.press_mpa()（与界面压差卡、历史 press_mpa、
-        自动循环切相阈值同一条换算链）⇒ 三处不会漂移。
+        自动循环切相阈值同一条换算链）→ 三处不会漂移。
         """
         cfg = self.cfg
         if not getattr(cfg, "protect_press_high_enabled", False):
             self._press_high_since_ms = 0
             return
-        # [锁存已在 ⇒ 不再重复动作] 压差还高着时若每 2 秒报一次，报警表
-        # 会被刷爆（实测：一次超压 ⇒ 连续两条告警 + 两次全停）。锁存未解
-        # 说明"人还没确认过" ⇒ 不重复动作，等人工复位后才有下一次机会。
+        # [锁存已在 → 不再重复动作] 压差还高着时若每 2 秒报一次，报警表
+        # 会被刷爆（实测：一次超压 → 连续两条告警 + 两次全停）。锁存未解
+        # 说明"人还没确认过" → 不重复动作，等人工复位后才有下一次机会。
         if self._fault_latched():
             self._press_high_since_ms = 0
             return
@@ -6294,7 +6617,7 @@ class App(object):
         if ctl is None:
             return
         try:
-            # [锁存 2026-11-15] 压差过大进了报警表 ⇒ 锁存：必须人工复位
+            # [锁存 2026-11-15] 压差过大进了报警表 → 锁存：必须人工复位
             # 才能再启动设备（停机与否由配置决定）。
             ctl.raise_fault(proto.AUTO_ALARM_PRESS_HIGH, text, now_ms,
                             stop_devices=stop_devices,
@@ -6304,13 +6627,13 @@ class App(object):
 
     async def _protect_motor_over_temp_step(self, now_ms):
         """电机超温保护：温度传感器（模拟量 CH1，通道远端可配）连续超
-        阈值达去抖时长 ⇒ 报警（kind=电机超温）+（按配置）停机。
+        阈值达去抖时长 → 报警（kind=电机超温）+（按配置）停机。
 
-        [读不到 ≠ 超温] 传感器离线/未标定 ⇒ **不判定**（同压差保护口径：
+        [读不到 ≠ 超温] 传感器离线/未标定 → **不判定**（同压差保护口径：
         拿"没数据"当"超温"会把正在生产的线停掉）。
         [自动模式保护] 与压差保护同款——**手动/自动模式都判**（运行保护
         不分模式；自动模式跑起来时同样会把线停下来）。
-        [锁存] 告警进报警表 ⇒ 故障锁存，温度回落**不自动恢复**，人工复位
+        [锁存] 告警进报警表 → 故障锁存，温度回落**不自动恢复**，人工复位
         后才能再启动。
         [禁用] enabled=false 时完全不判定（用户口径「可禁用」）。
         """
@@ -6363,7 +6686,7 @@ class App(object):
             self._log_auto_error(exc)
 
     async def _protect_box_over_temp_step(self, now_ms):
-        """电箱超温保护：温湿度变送器的电箱温度连续超阈值 ⇒ 报警 + 停机。
+        """电箱超温保护：温湿度变送器的电箱温度连续超阈值 → 报警 + 停机。
 
         判据、去抖（2s）、锁存、读不到不判定、可禁用——全部与
         `_protect_motor_over_temp_step` 同口径，只是**取数源**不同：
@@ -6371,7 +6694,7 @@ class App(object):
         （TOPIC_TEMPHUM 那一台，`TempHum.temp_tenths()`）。
 
         [为什么要新鲜度闸] 变送器偶发读失败时 `temp_valid` 仍为 True、值
-        还是上一次的读数（见 TempHum.poll：连续 3 次失败才判离线）⇒ 拿
+        还是上一次的读数（见 TempHum.poll：连续 3 次失败才判离线）→ 拿
         陈旧的高温值一直"超温"会把线停掉。用 `temphum_stale_ms` 判新鲜
         （与首页温湿度卡片同一条阈值），不新鲜就不判定。
         """
@@ -6419,7 +6742,7 @@ class App(object):
             self._log_auto_error(exc)
 
     def _box_temp_c(self, now_ms):
-        """电箱温度（℃）；变送器不在线/无有效值/数据不新鲜 ⇒ None。"""
+        """电箱温度（℃）；变送器不在线/无有效值/数据不新鲜 → None。"""
         th = getattr(self, "temphum", None)
         if th is None or not getattr(th, "online", False) \
                 or not getattr(th, "temp_valid", False):
@@ -6438,11 +6761,11 @@ class App(object):
 
         判据 = 该路压力（MPa，`_history_analog_by_name("压力N")` —— 与
         历史 press1_mpa/press2_mpa、首页压力卡同一条换算链）**连续**超过
-        上限达 2 秒 ⇒ 报警（kind=11/12）+（按配置）停设备 + 锁存。
+        上限达 2 秒 → 报警（kind=11/12）+（按配置）停设备 + 锁存。
 
-        [读不到 ≠ 超压] 通道离线/未标定/本拍没读到 ⇒ None ⇒ 不判定。
+        [读不到 ≠ 超压] 通道离线/未标定/本拍没读到 → None → 不判定。
         [缺省不启用] 阈值与工艺强相关（进水/出水/滤前滤后各不相同）。
-        [锁存未解 ⇒ 不重复动作] 同压差/电机/电箱保护：一次事件只报一条。
+        [锁存未解 → 不重复动作] 同压差/电机/电箱保护：一次事件只报一条。
         """
         cfg = self.cfg
         idx = int(index)
@@ -6495,15 +6818,15 @@ class App(object):
             self._log_auto_error(exc)
 
     async def _protect_step(self, now_ms):
-        """运行保护一拍：进水泵开着、流量计仍报空管，持续超时限 ⇒ 动作。
+        """运行保护一拍：进水泵开着、流量计仍报空管，持续超时限 → 动作。
 
         [判据] ① 进水泵在开（DO 回显为开）；② 流量计在线且数据新鲜、并报
         **空管**；③ ①∧② **连续**成立 ≥ `inletNoFlowTimeoutMs`（0 = 关闭
         该保护）。
 
         [为什么算"连续成立"的时长而不是"泵开了多久"] 泵已经开着很久、
-        流量计此刻才闪一次空管位 ⇒ 若按"泵开时长"判会**立刻**停线（把一
-        次瞬时误报当保护事件）⇒ 按"空管持续时长"判更稳：必须**连续**空管
+        流量计此刻才闪一次空管位 → 若按"泵开时长"判会**立刻**停线（把一
+        次瞬时误报当保护事件）→ 按"空管持续时长"判更稳：必须**连续**空管
         满一个时限才动作。
 
         [动作] 报一条告警（kind=流量计）+ 按配置**停止设备**
@@ -6511,7 +6834,7 @@ class App(object):
         停止走**与现场停止按钮同款**的通路（自动模式按逐模式配置复位阀、
         手动模式一律关阀）——见 autocontrol.stop 的 reset_valves 口径。
 
-        [只动作一次] 动作后清零计时；泵已停 ⇒ 条件自然不成立 ⇒ 不会每拍
+        [只动作一次] 动作后清零计时；泵已停 → 条件自然不成立 → 不会每拍
         重复动作。
         """
         timeout_ms = int(getattr(self.cfg, "protect_inlet_noflow_timeout_ms",
@@ -6519,8 +6842,8 @@ class App(object):
         if timeout_ms <= 0:
             self._protect_since_ms = 0
             return
-        # [锁存已在 ⇒ 不再重复动作] 同压差保护：条件还成立时每超时周期
-        # 报一次会把报警表刷爆 ⇒ 锁存未解（人没确认）就不重复动作。
+        # [锁存已在 → 不再重复动作] 同压差保护：条件还成立时每超时周期
+        # 报一次会把报警表刷爆 → 锁存未解（人没确认）就不重复动作。
         if self._fault_latched():
             self._protect_since_ms = 0
             return
@@ -6547,7 +6870,7 @@ class App(object):
         if ctl is None:
             return
         try:
-            # [锁存 2026-11-15] 保护动作进了报警表 ⇒ 锁存：必须人工复位
+            # [锁存 2026-11-15] 保护动作进了报警表 → 锁存：必须人工复位
             # 才能再启动设备（stop_devices=False —— 停机与否由配置决定，
             # 但"要不要人工确认"由锁存保证）。
             ctl.raise_fault(proto.AUTO_ALARM_FLOWMETER, text, now_ms,
@@ -6573,8 +6896,8 @@ class App(object):
         [告警抽取与模式/运行态无关] 对齐 C 侧 HsfServerApp.c
         hsfAppPushAutoAlarms：停机状态下也可能有在队报警要清（全停失败的
         ActionFailed 在控制器已停后才入队）。[抽取时点 2026-11-13·对齐 C]
-        C 端在 tick 末尾（step 之后）抽取 ⇒ step 内产生的报警（阀超时中止
-        等）**当拍**推送；Python 原先在 step 之前抽取 ⇒ 同一条报警要等下一
+        C 端在 tick 末尾（step 之后）抽取 → step 内产生的报警（阀超时中止
+        等）**当拍**推送；Python 原先在 step 之前抽取 → 同一条报警要等下一
         拍（一拍之差）。现把抽取挪到 step 之后；停机时跳过 step 但仍执行
         末尾抽取（停机清队路径不丢）。
         """
@@ -6591,7 +6914,7 @@ class App(object):
                 ctl.step(now_ms)
             except Exception as exc:                    # noqa: BLE001
                 self._log_auto_error(exc)
-        # ---- 每拍：抽取在队报警（step 之后 ⇒ step 内产生的报警当拍可见）----
+        # ---- 每拍：抽取在队报警（step 之后 → step 内产生的报警当拍可见）----
         await self._drain_auto_alarms(ctl)
 
     async def _drain_auto_alarms(self, ctl):
@@ -6640,8 +6963,8 @@ class App(object):
     def _log_auto_error(self, exc, step=""):
         """自动层异常限频记日志（同一类错误 1 分钟一条）。
 
-        [带调用栈 2026-11-15] 光有"TypeError: xxx"**定位不到地方** ⇒
-        追加异常栈（最后 6 帧）⇒ 现场从 journald 一眼看出是哪条路径炸的。
+        [带调用栈 2026-11-15] 光有"TypeError: xxx"**定位不到地方** →
+        追加异常栈（最后 6 帧）→ 现场从 journald 一眼看出是哪条路径炸的。
 
         :param step: 出错的步骤名（tick 的分步护栏传进来；空 = 不分步）。
         """
@@ -6675,7 +6998,7 @@ class App(object):
 
     async def _publish_telemetry(self, now_ms):
         # [相机线程自愈 2026-11-20 板端实锅] 采集线程可能因未捕获异常静默
-        # 死掉（实测：进程活着、健康照推、相机线程不见了、零日志）⇒
+        # 死掉（实测：进程活着、健康照推、相机线程不见了、零日志）→
         # 每拍看一眼，线程不在且已启用就拉起来（ensure_alive 内部幂等）。
         cam = getattr(self, "camera", None)
         if cam is not None:
@@ -6775,7 +7098,7 @@ class App(object):
         # ---- 电磁阀（6 路一帧）----
         # [排在按钮组之前 2026-11-15] 手动模式的启动灯要反映"设备在动"
         # （含电动球阀在开位），而阀的到位反馈是 valve_bank.poll() 刷新的
-        # ⇒ 按钮组必须排在阀轮询之后，否则灯用的是上一拍的阀状态。
+        # → 按钮组必须排在阀轮询之后，否则灯用的是上一拍的阀状态。
         if self.valve_bank is not None:
             # 反馈来自数字量模块缓存，故先刷新再推送（同一拍数据自洽）
             alarms = self.valve_bank.poll(now_ms)
@@ -6791,7 +7114,7 @@ class App(object):
         # 刚推完，此刻的缓存就是本拍最新状态。灯的写入是异步投递，下一拍
         # 由回读校准，不影响本拍推送出去的数据自洽性。
         # [禁用=不参与 2026-12-03] enable_buttons=false 时整块跳过（旧口径
-        # 不建对象 ⇒ 按键/灯全无；装配解耦后对象恒建，门控移到这里）。
+        # 不建对象 → 按键/灯全无；装配解耦后对象恒建，门控移到这里）。
         if self._active_button_station() is not None:
             try:
                 # [手动模式也写灯 2026-11-15] 启动灯在手动模式反映"现场还有
@@ -6799,7 +7122,7 @@ class App(object):
                 # 运行态。详见 buttons.ButtonStation.poll。
                 self.button_station.set_manual_running(self._manual_running())
                 # [复位灯闪烁 2026-11-24 用户口径] 有报警锁存或急停锁存时，
-                # 复位灯**闪烁**（不是常亮）⇒ 现场一眼看出「需要按复位」，
+                # 复位灯**闪烁**（不是常亮）→ 现场一眼看出「需要按复位」，
                 # 亮/灭时长由远端 auto.lights.resetOnMs/resetOffMs 配置。
                 _ctl = getattr(self, "auto_controller", None)
                 _need_reset = bool(_ctl) and (
@@ -6807,7 +7130,7 @@ class App(object):
                     or bool(getattr(_ctl, "estop_latched", False)))
                 self.button_station.set_need_reset(_need_reset)
                 # [按钮灯闪烁 2026-11-24 用户追加口径] 自动模式停稳后也要
-                # 让启动灯闪 ⇒ 启动提示不是"刚切进来"的一次性窗口，而是
+                # 让启动灯闪 → 启动提示不是"刚切进来"的一次性窗口，而是
                 # 「自动 + 未运行」持续成立；运行/手动时自然不亮。
                 _auto_now = self.is_auto()
                 self._button_start_prompt = bool(
@@ -6825,14 +7148,14 @@ class App(object):
                 # [停止灯 2026-11-24 用户追加] 除了 VFD 减速，**阀门没关完
                 # 也要继续闪**。只统计"本次停止确实发了关阀"的阀；现场
                 # 1~6 阀全部接线、都有到位反馈（2026-11-25 用户订正，此前
-                # “只有阀1”作废）⇒ 直接按反馈判是否到关位；
+                # “只有阀1”作废）→ 直接按反馈判是否到关位；
                 # resetValvesOnStop=False 的停止不会置 pending。
                 _stopping = bool(self.vfd is not None
                                  and self.vfd.is_stopping())
                 if _ctl is not None and getattr(
                         _ctl, "_stop_close_pending", False):
                     # [停止灯离线兜底 2026-12-08] pending 首次观察到时
-                    # 记起点；超过 60s 仍未等到全部阀关到位 ⇒ 强制作废。
+                    # 记起点；超过 60s 仍未等到全部阀关到位 → 强制作废。
                     # 真机阀行程 ~9s、动作超时 20s，60s 足够；数字量模块
                     # 持续无数据时不再让停止灯永久闪。
                     _since = getattr(self, "_stop_close_pending_since_ms",
@@ -6850,7 +7173,7 @@ class App(object):
                     if _bank is not None:
                         for _it in _bank.items:
                             # [2026-11-25 用户订正] 现场 1~6 阀全部接线/有
-                            # 到位反馈 ⇒ 不再按 ever_feedback 过滤；只要本轮
+                            # 到位反馈 → 不再按 ever_feedback 过滤；只要本轮
                             # 发了关阀且还没到关位就继续闪。
                             if not getattr(_it, "ready", False):
                                 continue
@@ -6873,7 +7196,7 @@ class App(object):
                 self._log("按钮组：本拍处理失败 %s: %s"
                           % (type(exc).__name__, exc))
         # ---- 相机画面（分片推；只推新帧）----
-        # [不进推送闸] 相机帧有自己的节拍（采集器按配置的 fps 出帧）⇒ 用
+        # [不进推送闸] 相机帧有自己的节拍（采集器按配置的 fps 出帧）→ 用
         # 「帧序号变了才推」判重，而不是固定 ms 闸（闸会把 1fps 的相机按
         # 100ms 闸推成同一帧重复推）。
         if self.camera is not None:
@@ -6930,7 +7253,7 @@ class App(object):
 
         [为什么抽出来 2026-11-24 实锅] `encode_vfd`（周期推送）与
         `_h_vfd_snapshot`（0x0102 应答）是两段并行拼包的代码；只在
-        encode_vfd 里加键 ⇒ 快照应答漏键 ⇒ 客户端首次连上要等下一拍
+        encode_vfd 里加键 → 快照应答漏键 → 客户端首次连上要等下一拍
         推送才拿到范围（首屏混色）。两处调用同一个 helper。
         """
         c = self.cfg
@@ -6950,7 +7273,7 @@ class App(object):
             getattr(c, "vfd_speed_gradient_enabled", True))
         doc[proto.KEY_VFD_MOTOR_TEMP_GRADIENT] = bool(
             getattr(c, "vfd_motor_temp_gradient_enabled", True))
-        # [搅拌最高转速 2026-11-25] 随 VFD 快照/遥测下发 ⇒ 客户端手动调速页
+        # [搅拌最高转速 2026-11-25] 随 VFD 快照/遥测下发 → 客户端手动调速页
         # 把输入上限同步压到该值（服务端仍会钳位，客户端只是不让人白填）。
         doc[proto.AUTO_STIR_MAX_RPM] = int(round(float(
             getattr(c, "stir_max_rpm", proto.AUTO_STIR_MAX_RPM_DEF))))
@@ -6978,7 +7301,7 @@ class App(object):
         self._vfd_display_ranges(doc)
         # [电机温度 2026-11-20 用户口径「搅拌泵卡片可以增加温度显示」]
         # 模拟量温度传感器（通道远端可配 tempChannel）的工程量 ℃。
-        # 读不到/未配置 ⇒ **不上键**（缺键=无温度，不是 0℃——与浊度仪
+        # 读不到/未配置 → **不上键**（缺键=无温度，不是 0℃——与浊度仪
         # v*i_temp 同口径）；编码失败不拦（不为一格温度丢整帧遥测）。
         temp = self._motor_temp_c()
         if temp is not None:
@@ -6990,7 +7313,7 @@ class App(object):
             return None
 
     def _motor_temp_c(self):
-        """模拟量温度传感器的工程量 ℃；未配置/无读数 ⇒ None。
+        """模拟量温度传感器的工程量 ℃；未配置/无读数 → None。
 
         [同一换算链] 走 cfg.analog.temp_c（与超温保护/模拟量页同一条），
         别处再写一份换算必然漂移。
@@ -7056,8 +7379,8 @@ class App(object):
 
         [滤速 2026-11-25 用户口径「瞬时流量/面积」] 过滤面积来自 collect 节
         `filterAreaM2`（m²，0=未设置）；在线且有面积时随帧下发
-        `filterVelocityMh = flow / area`（m/h）⇒ 客户端只显示、不自己换算，
-        与网页/桌面同一份值。面积未设置 ⇒ 缺键（界面 "--"），不写 0。
+        `filterVelocityMh = flow / area`（m/h）→ 客户端只显示、不自己换算，
+        与网页/桌面同一份值。面积未设置 → 缺键（界面 "--"），不写 0。
         """
         doc = {proto.KEY_SIDE: 0}
         area = float(getattr(self.cfg, "filter_area_m2",
@@ -7078,8 +7401,8 @@ class App(object):
                     # m³/h ÷ m² = m/h；保留 3 位（现场看两位足够，多留一位
                     # 便于小流量段判断）。
                     # [负号 2026-11-25 用户实报「显示 -0.00」] 流量计零点
-                    # 可能报 -0.0/极小负值（或反向流动）⇒ 滤速是**过滤方向
-                    # 的速率**，负向不产生滤速 ⇒ 先夹到 0，避免界面出现
+                    # 可能报 -0.0/极小负值（或反向流动）→ 滤速是**过滤方向
+                    # 的速率**，负向不产生滤速 → 先夹到 0，避免界面出现
                     # "-0.00" 让人以为传感器坏了。
                     _fwd_flow = max(0.0, float(fm.flow))
                     doc["filterVelocityMh"] = round(
@@ -7089,7 +7412,7 @@ class App(object):
             doc[proto.KEY_STALE_MS] = self.cfg.flowmeter_stale_ms
         # [产水量/清洗量累计 2026-12-01] 控制器按模式归属统计的**长期**
         # 累计（与「正累计」是两回事：正累计是流量计自己的表读数）。单位
-        # 同 totalUnit（m³）；无控制器 ⇒ 0.0。流量计离线时照发（累计是
+        # 同 totalUnit（m³）；无控制器 → 0.0。流量计离线时照发（累计是
         # 服务端状态，不该因为本拍没读数就消失）。
         ctl = getattr(self, "auto_controller", None)
         if ctl is not None and hasattr(ctl, "stat_totals"):
@@ -7141,7 +7464,7 @@ class App(object):
                proto.KEY_SIDE: 0}
         # [浊度仪水温渐变范围 2026-12-09 用户「用自己的，新增下」] 水温
         # 显示渐变范围随帧下发（℃×100，与 v{i}_temp 同口径）；两台共用
-        # 一档 ⇒ 逐台带同值（走既有 v{i}_ 前缀复制通道，桌面/网页零解析
+        # 一档 → 逐台带同值（走既有 v{i}_ 前缀复制通道，桌面/网页零解析
         # 新增）。配置非法（下限>=上限）回缺省 0~50。
         _tmin = float(getattr(self.cfg, "turb_temp_range_min",
                               proto.TURB_TEMP_RANGE_MIN_DEF))
@@ -7268,8 +7591,8 @@ class App(object):
                     if note:
                         doc["ew%d" % i] = note
                 elif note:
-                    # [断线 2026-11-20 用户实报] 电流 0mA ⇒ engineering()
-                    # 返回 None（断线）⇒ 没有换算值。但**说明必须发下去**：
+                    # [断线 2026-11-20 用户实报] 电流 0mA → engineering()
+                    # 返回 None（断线）→ 没有换算值。但**说明必须发下去**：
                     # 界面上要显示「断线」而不是光 "--"（现场分不清
                     # "没标定"还是"线断了"）。
                     doc["ew%d" % i] = note
@@ -7300,7 +7623,7 @@ class App(object):
 
         di/do 是位图 int（bit n = 通道 n），count 取该模块实际点数
         （单模块 16；聚合后 32 —— 客户端按 count 显示，不写死）。
-        本现场 2026-11-06 起只剩 .13 一台 ⇒ count=16。
+        本现场 2026-11-06 起只剩 .13 一台 → count=16。
 
         [通道名由服务端推导] 被电磁阀占用的口，名字按**阀门点位映射**
         自动生成（"阀1 开到位"这种）。客户端因此不需要知道哪路阀接在哪个
@@ -7520,7 +7843,7 @@ class App(object):
             seen.add(item.module)
             if 0 <= item.module < len(self.digital):
                 if force:
-                    # 节流阈值给 0 ⇒ 无条件现读（命令后必须看到真实反馈）。
+                    # 节流阈值给 0 → 无条件现读（命令后必须看到真实反馈）。
                     await devices.read_fresh(self.digital[item.module],
                                              self._now_ms(),
                                              min_interval_ms=0)
@@ -7596,11 +7919,16 @@ class App(object):
 
         键面见 proto 加药节（DF_KEY_*；规格 §4：online/ready/instant/avg/
         dose/shift/total/unit/unitText/timeUnit/price/coefficient/pulse/
-        timestamp/product/hardware/software/bus/unitId/text）。
+        timestamp/product/hardware/software/bus/unitId/text/doseAmount/
+        doseAmountUnit）。
         [停用/未装配也占位] ready=false、text=已停用——客户端要能区分
         "有这功能、当前关着"和"压根没有这台"（与智能执行器同口径）。
-        [在线才有值键] 未在线不写值键：客户端据此显示 "--" 而不是 0
-        （0 是"真的没流量"，与 encode_flowmeter 同口径）。
+        [在线才有值键] 未在线不写 K24 读数键：客户端据此显示 "--" 而不是
+        0（0 是"真的没流量"，与 encode_flowmeter 同口径）。**例外
+        （2026-12-14 用户口径）**：三个分支都发 doseAmount/doseAmountUnit
+        （主界面加药量的历史锚定显示值，见 dosedisp.DoseDisplayTracker），
+        且停用分支补 instant=计量泵换算流量——停用流量计时加药卡不再整卡
+        "--"，瞬时流量与加药量照常显示。
         """
         doc = {}
         dev = getattr(self, "dosing_flow", None)
@@ -7615,11 +7943,37 @@ class App(object):
             # 与「离线」；缺键会让停用徽标显示成"离线"。
             doc[proto.DF_KEY_DISABLED] = True
             doc[proto.DF_KEY_TEXT] = "已停用"
+            # [停用分支的泵换算瞬时流量 2026-12-14] 瞬时 = 频率寄存器值
+            # → 流量（与自动模式 dosing_pump_freq_raw 互逆；泵停 = 0.0
+            # 是真实语义，不是编造）。[2026-12-15 单一事实源] 换算走
+            # _dose_est_flow（与历史快照、估算积分同一入口，禁止再内联
+            # 一份）。单位恒 L/min：K24 码表反查体积单位码，查得到发
+            # UNIT+UNIT_TEXT（客户端照常拼 "L/min"），查不到只发完整
+            # 单位文本（fail-safe，码表缺 "L" 才会走到）。
+            flow = self._dose_est_flow()
+            doc[proto.DF_KEY_INSTANT] = round(flow, 3)
+            _speed_text = "L/min"
+            _vol_code = None
+            for _c, _t in proto.DOSING_FLOW_UNIT_TEXT.items():
+                if "%s/min" % _t == _speed_text:
+                    _vol_code = int(_c)
+                    break
+            if _vol_code is not None:
+                doc[proto.DF_KEY_UNIT] = _vol_code
+                doc[proto.DF_KEY_UNIT_TEXT] = \
+                    _speed_text[:-len("/min")]
+            else:
+                doc[proto.DF_KEY_UNIT_TEXT] = _speed_text
+            doc[proto.DF_KEY_TIME_UNIT] = 0          # 分钟
+            self._dose_amount_doc_keys(doc)
             return doc
         doc[proto.DF_KEY_ONLINE] = bool(dev.online)
         doc[proto.DF_KEY_READY] = True
         doc[proto.DF_KEY_DISABLED] = False
         if not dev.online:
+            # [离线也发加药量显示 2026-12-14] 加药量走锚定器（纯历史
+            # 口径/已锚定值），与流量计通不通无关。
+            self._dose_amount_doc_keys(doc)
             return doc
         doc[proto.DF_KEY_INSTANT] = round(float(dev.instant), 3)
         doc[proto.DF_KEY_AVG] = round(float(dev.avg), 3)
@@ -7641,7 +7995,41 @@ class App(object):
             doc[proto.DF_KEY_HARDWARE] = dev.hardware
         if dev.software:
             doc[proto.DF_KEY_SOFTWARE] = dev.software
+        # [加药量显示 2026-12-14] 正常分支同样带历史锚定显示值。
+        self._dose_amount_doc_keys(doc)
         return doc
+
+    def _dose_est_flow(self):
+        """停用流量计时的估算瞬时流速（L/min）：计量泵频率换算，泵停=0。
+
+        [单位 2026-12-15] dosing_pump_flow_of_raw 返回 **L/h**（flowSet 改
+        L/h 后与 maxFlow 同量纲互逆）；本估算链用 L/min（与 doseAmount 积分
+        L/min×分钟、历史写列前口径一致）→ 调用点 **除 60** 转回 L/min。
+        写历史瞬时列时再 ×60 成 L/h（见 _history_snapshot）。
+
+        [单一事实源 2026-12-15] 换算口径与遥测帧停用分支、历史快照共用本
+        方法（此前两处各写一份 dp/raw/freq_raw 内联代码）。泵未运行/未装
+        配 → raw=0 → 换算 0（真实语义，不虚增）；换算公式本身由
+        autocontrol.dosing_pump_flow_of_raw fail-closed 兜底。
+        """
+        dp = getattr(self, "dosing_pump", None)
+        raw = int(getattr(dp, "freq_raw", 0) or 0) \
+            if (dp is not None and getattr(dp, "running", False)) else 0
+        return autocontrol.dosing_pump_flow_of_raw(
+            raw, self.cfg.dosing_pump_max_flow_lpm,
+            self.cfg.dosing_pump_max_freq) / 60.0
+
+    def _dose_amount_doc_keys(self, doc):
+        """主界面加药量显示两键（doseAmount/doseAmountUnit；2026-12-14）。
+
+        [口径] 取数走 _dose_display_value（与 cfg 持久化同源）；返回 None
+        （还没见过有效值）就不发键，客户端显示 "--"（不编 0）。
+        """
+        disp = self._dose_display_value()
+        if disp is not None:
+            doc[proto.DF_KEY_DOSE_AMOUNT] = round(disp, 3)
+            doc[proto.DF_KEY_DOSE_AMOUNT_UNIT] = \
+                self._dose_tracker.hist_unit or "L"
 
     def _dosing_valve_doc(self):
         """加药调节阀快照字典（键面 proto.DV_KEY_*；规格 §4）。
@@ -7769,7 +8157,7 @@ class App(object):
             # 汇总类条目发一个空字符串占位）
             if e.addr:
                 doc["d%d_addr" % i] = e.addr
-            # [停用标志 2026-12-03] 仅停用条目发 ⇒ 老客户端（不认这个键）
+            # [停用标志 2026-12-03] 仅停用条目发 → 老客户端（不认这个键）
             # 照旧按 health 档显示「离线」，不受影响；新客户端据它显示
             # 「禁用」并把该台排除出离线计数。
             if e.disabled:
@@ -7847,7 +8235,7 @@ class App(object):
     def _manual_running(self):
         """手动模式的「在动」判定（按钮组启动灯的口径；2026-11-15 用户口径）。
 
-        [口径] 现场还有设备在动 ⇒ 启动灯亮：
+        [口径] 现场还有设备在动 → 启动灯亮：
             · 搅拌泵（变频器）在转
             · 进水泵在开
             · 任意一路电动球阀在开位（或正在开到位途中）
@@ -7888,14 +8276,14 @@ class App(object):
         return st
 
     def _addr_rtu_safe(self, unit_attr, bus="a", dev=None):
-        """485 地址文案（半初始化实例的假 cfg 缺字段 ⇒ getattr 兜底）。
+        """485 地址文案（半初始化实例的假 cfg 缺字段 → getattr 兜底）。
 
         [为什么] collect_health 会被 object.__new__ + 假 cfg 的单测桩调用
         （只布置它用到的属性）——「已停用」分支在真 cfg 下与 `_addr_rtu`
         逐字同文；假 cfg 缺串口字段时降级为只报站号（条目照出，不炸）。
 
         [逐设备覆盖 2026-12-04] dev 非空且 cfg 有 device_serial 时按生效值
-        报；半初始化桩没有该方法 ⇒ 回落总线缺省（getattr 兜底）。
+        报；半初始化桩没有该方法 → 回落总线缺省（getattr 兜底）。
         """
         unit = getattr(self.cfg, unit_attr, "?")
         c = getattr(self.cfg, "serial_b" if bus == "b" else "serial", None)
@@ -7983,7 +8371,7 @@ class App(object):
         elif lamps.get("start"):
             # [按灯判 2026-11-15] 与 C 侧同口径（HsfServerApp.c：按启动灯
             # 的回读给"运行中/停止"）。手动模式下启动灯 = 现场还有设备在动
-            # ⇒ 这里显示"运行中"是对的；按 state（自动运行位）判会在手动
+            # → 这里显示"运行中"是对的；按 state（自动运行位）判会在手动
             # 模式永远显示"停止"，与灯、与现场实际都不符。
             text = "运行中（启动灯亮、停止灯灭）"
             health = proto.HEALTH_OK
@@ -8015,12 +8403,12 @@ class App(object):
         """模拟量**逐通道传感器**的健康条目（压差计 / 温度传感器 …）。
 
         [判据分层]
-          ① 模块离线/过期 ⇒ 通道条目随模块（同一个原因，文案「模块失联」/
+          ① 模块离线/过期 → 通道条目随模块（同一个原因，文案「模块失联」/
              「无有效数据」）—— 传感器读数不可信不是它自己的问题；
-          ② 模块正常但该通道无有效位 ⇒ 「数据过期 / 无有效数据」；
-          ③ 模块正常且通道有效，但回路电流 ≤ 断线阈值 ⇒ **故障** +
+          ② 模块正常但该通道无有效位 → 「数据过期 / 无有效数据」；
+          ③ 模块正常且通道有效，但回路电流 ≤ 断线阈值 → **故障** +
              「断线（x.xxmA 回路无电流）」；
-          ④ 其余（含欠量程/超量程）⇒ 正常 —— 量程问题在模拟量页有 note，
+          ④ 其余（含欠量程/超量程）→ 正常 —— 量程问题在模拟量页有 note，
              不当作设备故障（否则 3.9mA 的零点漂移会天天报故障）。
         [断线阈值同源] 用 `AnalogChannelScale.BROKEN_MA`（engineering() 判
         断线用的同一个常量）—— 两处各写一个魔数必然漂。
@@ -8142,7 +8530,7 @@ class App(object):
                     if idx < len(self.cfg.turbidity_unit_ids) else "?")
             if not turbidity_enabled(self.cfg, idx):
                 # [逐台开关 2026-11-10] 停采的台明确报"已停用"，别伪装成
-                # 掉线（会误导现场去查接线）。disabled=True ⇒ 状态列显示
+                # 掉线（会误导现场去查接线）。disabled=True → 状态列显示
                 # 「禁用」、健康边沿不写离线/恢复告警（2026-12-03）。
                 entries.append(HealthEntry(("进水浊度仪" if (idx + 1) == 1 else "出水浊度仪"),
                                            proto.KIND_WATER, 0,
@@ -8174,7 +8562,7 @@ class App(object):
         elif self.pump_bank is not None:
             health, online, text = self.pump_bank.health_summary(
                 now_ms, self.cfg.pump_stale_ms)
-            # 泵没有独立通讯口，是数字量模块上的一路 DO ⇒ 报模块地址 + 口
+            # 泵没有独立通讯口，是数字量模块上的一路 DO → 报模块地址 + 口
             for item in self.pump_bank.items:
                 entries.append(HealthEntry(item.name, proto.KIND_DIGITAL_IO, 0,
                                            health, 0, online, 0, text,
@@ -8216,8 +8604,8 @@ class App(object):
                 # [逐通道传感器 2026-11-23 用户口径「设备健康是不是漏了
                 #  模拟量的温度传感器了，现在他有故障报警吗，比如断线故障」]
                 # 模块级 health 只反映 Modbus 通不通；传感器自身断线（0mA
-                # 回路无电流）时模块照样在线 ⇒ 健康表全绿，现场看不出
-                # 「电机温度 --」是断线还是没配。⇒ 配了换算的通道各出一条。
+                # 回路无电流）时模块照样在线 → 健康表全绿，现场看不出
+                # 「电机温度 --」是断线还是没配。→ 配了换算的通道各出一条。
                 entries.extend(self._analog_channel_health(
                     now_ms, health, online))
         # ---- 数字量（逐模块）----
@@ -8372,7 +8760,7 @@ class App(object):
             if online:
                 health = proto.HEALTH_OK
                 # [不得把"已收 N 帧"写进健康 text 2026-11-25] 帧数是**单调
-                # 计数器**：5fps 的相机让健康快照 key 每拍都变 ⇒ "变化才推"
+                # 计数器**：5fps 的相机让健康快照 key 每拍都变 → "变化才推"
                 # 退化成每秒推一帧 + 每秒落一条运行日志（板端 3 小时 3000+
                 # 条"设备健康变化"，全是同一句）。帧数在「远端设置 → 相机」
                 # 卡（encode_camera 的 frames）与相机页都能看，健康条目只需
@@ -8413,10 +8801,10 @@ class App(object):
             # [边沿基线 2026-11-17] 首拍只建基线：此刻就异常算不算"新发生
             # 的异常"？网页端的口径是**算**（首见即异常就记一行）；但服务端
             # 这份记录是给两端共用的历史，首拍就把"开机前就异常的老状态"记
-            # 成事件会误导 ⇒ 首拍只留基线，不记行（与客户端 track_health_
-            # alarms 的首拍口径一致：prev is None ⇒ 不记）。
+            # 成事件会误导 → 首拍只留基线，不记行（与客户端 track_health_
+            # alarms 的首拍口径一致：prev is None → 不记）。
             # [停用排除 2026-12-03] disabled 条目不进基线 —— 重新启用时
-            # prev.get(name) 是 None ⇒ 不写「已恢复正常」假告警。
+            # prev.get(name) 是 None → 不写「已恢复正常」假告警。
             self._health_prev = {e.name: e.health for e in entries
                                  if not e.disabled}
             return
@@ -8426,11 +8814,11 @@ class App(object):
         self._health_last = keys
         # [日志只记"健康档"变化 2026-11-25 板端实锅] 快照 key 变化还包括
         # 说明文字/运行态（VFD 相位、按钮组灯文案）与**单调计数器**——相机
-        # 条目曾把"已收 N 帧"写进 text ⇒ 5fps 的相机让快照**每拍都变** ⇒
+        # 条目曾把"已收 N 帧"写进 text → 5fps 的相机让快照**每拍都变** →
         # 每秒两条"设备健康变化"、还顺带往运行日志表里灌一行（板端实测
         # 3 小时 3000+ 条同一句无用信息）。推送照旧（客户端要靠文字/运行态
         # 刷新），但**日志只在健康档真的变了**时记，并带上台位与新旧档位
-        # ⇒ 翻日志能直接看出"哪台设备什么时候掉线/恢复"。
+        # → 翻日志能直接看出"哪台设备什么时候掉线/恢复"。
         prev = getattr(self, "_health_prev", None) or {}
         # [停用排除 2026-12-03] 停用/启用切换不算"健康档变化"（不写
         # 「设备健康变化」日志；边沿告警在 _record_health_edges 里跳过）。
@@ -8441,7 +8829,7 @@ class App(object):
             and int(prev[e.name]) != int(e.health)
         ]
         # [健康边沿入库 2026-11-17] 边沿（正常→异常 / 异常→正常）写 alarms 表
-        # ⇒ 客户端与网页端按 0x011A 取**同一份**历史（客户端重启不丢）。
+        # → 客户端与网页端按 0x011A 取**同一份**历史（客户端重启不丢）。
         self._record_health_edges(entries, now_ms)
         payload = self.encode_health(entries)
         await self.server.publish(proto.TOPIC_DEVICE_HEALTH, payload)
@@ -8458,10 +8846,10 @@ class App(object):
         """设备健康**边沿**入 alarms 表（异常一条、恢复一条）。
 
         [为什么要服务端记] 网页端的报警表是**网页进程自己**算的边沿（hub
-        .feed_health）⇒ 记录只在该进程活着期间存在；桌面客户端也是自己算
-        ⇒ **客户端一重启历史全丢**（用户实报「web 端报警有数据，客户端报警
-        视图没数据」）。⇒ 边沿由服务端记进 alarms 表，两端都按 0x011A 取
-        同一份 ⇒ 单一数据源、客户端重启不丢。
+        .feed_health）→ 记录只在该进程活着期间存在；桌面客户端也是自己算
+        → **客户端一重启历史全丢**（用户实报「web 端报警有数据，客户端报警
+        视图没数据」）。→ 边沿由服务端记进 alarms 表，两端都按 0x011A 取
+        同一份 → 单一数据源、客户端重启不丢。
 
         [边沿口径与网页端一致]
           · 正常 → 异常（health >= HEALTH_STALE）：记一条，状态 = 异常文案；
@@ -8471,7 +8859,7 @@ class App(object):
         离线」] disabled 条目不写任何 alarm 行（含"恢复"）：它压根不参与
         采集，"离线"是配置态不是故障态。**末尾更新 _health_prev 时同样
         排除 disabled 条目** —— 这样重新启用（回到正常/异常档）时
-        prev.get(name) 是 None ⇒ 不写「已恢复正常」假告警，只按"首见"建
+        prev.get(name) 是 None → 不写「已恢复正常」假告警，只按"首见"建
         基线（下拍起才有边沿）。
         """
         prev = getattr(self, "_health_prev", None) or {}
@@ -8489,9 +8877,9 @@ class App(object):
                 if int(old) >= proto.HEALTH_STALE:
                     continue
                 # [状态列只放健康档 2026-11-17] 与网页端 `.table` 的「状态」
-                # 列同口径（数据过期/离线/故障）；设备名在 source 列 ⇒ 两端
+                # 列同口径（数据过期/离线/故障）；设备名在 source 列 → 两端
                 # 渲染出来的行**逐字一致**（客户端的本地边沿行也用同一套
-                # 文案 ⇒ 去重时能对上）。
+                # 文案 → 去重时能对上）。
                 text = proto.HEALTH_TEXT.get(cur, "数据异常")
                 kind = proto.ALARM_KIND_HEALTH
             elif int(old) >= proto.HEALTH_STALE:
@@ -8501,13 +8889,13 @@ class App(object):
                 continue
             try:
                 # [ts 用墙钟] alarms 表的 ts 必须是**墙钟**（与既有自动/流量计
-                # 告警入库同口径）⇒ 不传 now_ms，让 insert_alarm 自己取。
+                # 告警入库同口径）→ 不传 now_ms，让 insert_alarm 自己取。
                 self.store.insert_alarm(kind, e.name, text, dev=e.kind)
             except Exception as exc:                    # noqa: BLE001
                 self._log_with_store("健康边沿入库失败：%s: %s"
                                      % (type(exc).__name__, exc),
                                      proto.LOG_CAT_ALARM)
-        # [停用排除 2026-12-03] disabled 条目不更新基线 ⇒ 重新启用时按
+        # [停用排除 2026-12-03] disabled 条目不更新基线 → 重新启用时按
         # "首见"建基线，不写「已恢复正常」假告警。
         self._health_prev = {e.name: int(e.health) for e in entries
                              if not e.disabled}
@@ -8578,12 +8966,12 @@ class App(object):
         if topic == proto.TOPIC_CAMERA_FRAME:
             # [相机画面订阅补发] 订阅即把**当前这一帧**的分片补发过去，
             # 免得客户端打开相机页要等下一帧（1fps 时就是等 1 秒）。
-            # [返回列表而不是二元组] 一帧有多片 ⇒ 这里返回 [(payload, type),
+            # [返回列表而不是二元组] 一帧有多片 → 这里返回 [(payload, type),
             # ...]（xlink.publish_topic_now 支持列表，逐片发）。
             # [ES 直传 2026-11-19] 补发 = **整个最近 GOP**（参数集+IDR…）：
             # 新订阅者的解码器需要参数集+IDR 自举，补一帧 VCL 没有意义。
             # （发布协程那边的 0→正 沿也会发 GOP——两处都发是幂等的吗？
-            # 不幂等（重复 GOP 会冲乱解码器）⇒ 沿判据在 `_camera_subs_last`
+            # 不幂等（重复 GOP 会冲乱解码器）→ 沿判据在 `_camera_subs_last`
             # 由本补发顺手置位，发布协程当拍就不再补。）
             if self._camera_es_mode():
                 if self.camera is None:
@@ -8630,13 +9018,13 @@ class App(object):
         """认证通过后：补发健康快照（首连时可能还在认证中，发不出去）。
 
         [数字量逐模块全量帧补发 2026-11-16 审计] 通道名只随「名字脏帧」
-        （启动后第一拍）发过一次——那会儿通常还没有任何订阅者 ⇒ 之后再
+        （启动后第一拍）发过一次——那会儿通常还没有任何订阅者 → 之后再
         连上/订阅的客户端**永远收不到模块 1+ 的通道名**（周期帧不带名字、
-        订阅补发只回模块 0 的全量帧）⇒ 数字量页模块 1 显示裸 CH 号。
-        ⇒ 认证一通过就把**所有模块**的全量帧直接发给这条会话（定向发送，
+        订阅补发只回模块 0 的全量帧）→ 数字量页模块 1 显示裸 CH 号。
+        → 认证一通过就把**所有模块**的全量帧直接发给这条会话（定向发送，
         不经订阅闸）。
-        [形状必须是全量帧 2026-11-16] 第一版发的是"只含名字"的脏帧 ⇒
-        双端对照测试抓第一帧当形状样本 ⇒ C/PY 键集对不上（PY 缺
+        [形状必须是全量帧 2026-11-16] 第一版发的是"只含名字"的脏帧 →
+        双端对照测试抓第一帧当形状样本 → C/PY 键集对不上（PY 缺
         di/do/valid/staleMs）。全量帧（encode_digital 缺省 full=True）
         名字与状态都有，与 C 端订阅补发同形。
         """
@@ -8746,6 +9134,8 @@ class App(object):
             proto.CMD_DOSING_PUMP_PARAMS: self._h_dosing_pump_params,
             # [2026-12-13] 手动控制（频率滑块/启停；首页弹卡）。
             proto.CMD_DOSING_PUMP_CONTROL: self._h_dosing_pump_control,
+            # [长期累计 cfg 持久化 2026-12-15] 0x0127 读/清零三值。
+            proto.CMD_STAT_TOTALS: self._h_stat_totals,
             proto.CMD_AUTO_CONTROL: self._h_auto_control,
             proto.CMD_CONFIG_GET: self._h_config_get,
             proto.CMD_CONFIG_SET: self._h_config_set,
@@ -8782,10 +9172,10 @@ class App(object):
         """带「载荷超单帧上限」兜底的应答（分页类命令用）。
 
         [为什么需要 2026-11-17] 客户端 `decode_header` 对超过
-        `XLINK_MAX_PAYLOAD`（16KB）的帧返回 None ⇒ `_pump` 判"帧头非法"
-        ⇒ **整个会话断链重连**（表现：一翻历史页就掉线，反复重连）。
+        `XLINK_MAX_PAYLOAD`（16KB）的帧返回 None → `_pump` 判"帧头非法"
+        → **整个会话断链重连**（表现：一翻历史页就掉线，反复重连）。
         当前 19 列 × 50 行实测 11.9KB（余量 27%），但文本列（press_note）
-        变长或将来加列就会把余量吃完。⇒ 组帧前先量一次编码后大小，
+        变长或将来加列就会把余量吃完。→ 组帧前先量一次编码后大小，
         超限就回一条**短失败包**让界面提示，绝不发那个会踢掉会话的巨帧。
         """
         doc = {proto.KEY_OK: True}
@@ -8809,13 +9199,13 @@ class App(object):
     # ---- 报警锁存闸（2026-11-15 用户定案）----
 
     def _fault_gate_text(self):
-        """报警锁存闸的拒绝文案（无锁存 ⇒ None = 放行）。
+        """报警锁存闸的拒绝文案（无锁存 → None = 放行）。
 
         [用户口径]「进了报警表的报警要锁存，并自动停止设备，必须手动复位
          才可以启动设备」——锁存未解时，**手动模式**的远程控制（启泵/开阀/
          启变频器）也要被拒：保护动作已经把设备停了，人没按复位就再把它
          开起来，保护就白做了。
-        [为什么放行停止类] 人总得能把设备停下 ⇒ 停止/自由停车/故障复位
+        [为什么放行停止类] 人总得能把设备停下 → 停止/自由停车/故障复位
          一律放行（闸门按调用点判定：只有"让设备动起来"的命令才查本闸）。
         """
         ctl = getattr(self, "auto_controller", None)
@@ -8841,11 +9231,11 @@ class App(object):
     def _device_do_channels(self, module_index=0):
         """某台数字量模块上属于**设备**的 DO 通道（电动球阀 + 泵组两台）。
 
-        [为什么要它] 数字量页能直接写 DO ⇒ 那些位也是"启动设备"的途径；
+        [为什么要它] 数字量页能直接写 DO → 那些位也是"启动设备"的途径；
         报警锁存时必须一起拦住（否则闸门形同虚设）。
         [只含设备位] 按钮灯（DO7..9）等非设备位不受影响（现场仍可点灯/检修）。
         [2026-12-07] 泵组两台（进水泵 DO6 / 加药搅拌泵 DO10）都是设备位，
-        遍历全 bank ⇒ DO10 的置 1 写在锁存期同样被拦。
+        遍历全 bank → DO10 的置 1 写在锁存期同样被拦。
         """
         out = []
         for bank in (getattr(self, "valve_bank", None),
@@ -8864,14 +9254,14 @@ class App(object):
         return out
 
     async def _watch_vfd_fault(self, now_ms):
-        """变频器故障**边沿** ⇒ 报警（进报警历史表）+ 锁存 + 自动停设备。
+        """变频器故障**边沿** → 报警（进报警历史表）+ 锁存 + 自动停设备。
 
         [为什么放 app 层] 故障来自设备层（遥测解码），但"要不要停机/锁存"
-         是业务决策（自动控制层）⇒ app 把边沿转成控制层的 raise_fault。
-        [为什么只认边沿] 故障状态会一直挂着（设备没复位就一直报）⇒ 每拍
+         是业务决策（自动控制层）→ app 把边沿转成控制层的 raise_fault。
+        [为什么只认边沿] 故障状态会一直挂着（设备没复位就一直报）→ 每拍
          报一次会把报警表刷爆；只报"新发生的故障"这一条 ✓。
         [为什么启动就带着故障也要报] 那是**真故障**（设备带着故障上线），
-         必须让人看见 ⇒ 直接报 + 锁存（此刻设备还没跑，锁存只是把"不许
+         必须让人看见 → 直接报 + 锁存（此刻设备还没跑，锁存只是把"不许
          再启动"这件事提前说清）。
         """
         vfd = getattr(self, "vfd", None)
@@ -8899,9 +9289,9 @@ class App(object):
             return
         full = "变频器故障：%s（已停止设备，需复位）" % text
         try:
-            # [自己发这条告警 2026-11-15] 走 app 的事件通道（带 dev 键 ⇒
+            # [自己发这条告警 2026-11-15] 走 app 的事件通道（带 dev 键 →
             # 报警表的"类型"列显示"变频器"而不是"自动运行"）；控制器那边
-            # 只负责**锁存 + 停设备**（enqueue_alarm=False ⇒ 别再排一条）。
+            # 只负责**锁存 + 停设备**（enqueue_alarm=False → 别再排一条）。
             await self._publish_alarm_event(proto.AUTO_ALARM_DEVICE_FAULT,
                                             full, proto.KIND_VFD, now_ms)
             ctl.raise_fault(proto.AUTO_ALARM_DEVICE_FAULT, full, now_ms,
@@ -8910,19 +9300,21 @@ class App(object):
             self._log_auto_error(exc)
 
     async def _watch_smart_valve_faults(self, now_ms):
-        """智能执行器故障**边沿** ⇒ 报警（具体 E 码，带 dev=9）+ 始终锁存；
-        是否顺带停设备由 smart_valves.faultStop 配置（2026-12-03）。
+        """智能执行器故障**边沿** → 一条报警（E 码，带 dev=9）；
+        持续超过 VALVE_FAULT_LATCH_MS(30s) 未恢复才锁存，期间自愈不锁存
+        且不影响自动运行（2026-12-17 用户口径：阀自恢复类故障只报警）。
 
-        [与 _watch_vfd_fault 同构] 故障来自设备层（FC02 故障位 / 动作超时
-        解码成 state=Fault），"要不要停机/锁存"是业务决策 ⇒ app 把边沿转成
-        控制层的 raise_fault。
-        [为什么只认边沿] 故障挂着不动时每拍报一次会把报警表刷爆 ⇒ 只报
-        "新发生的故障"。逐台各自记基线（`_sv_faulted[index]`），首拍记基线
-        但**启动就带着故障也要报**（同 VFD 口径：设备带着故障上线必须让人
-        看见，否则"打开软件那一刻就已经故障"的设备永远没人知道）。
-        [锁存语义] faultStop=false 也调用 raise_fault（stop_devices=False）
-        ⇒ 只锁存 + 报警，不停设备；故障自己消失**不解锁**，必须人工复位
-        （op=4 / 设备故障复位）。stop=true 时停设备与现场停止按钮同款。
+        [自愈类不锁存] 阀通信故障恢复后能自恢复（现场进水阀卡 99% 不回
+        50%），若边沿即 raise_fault 会锁存、停机、拦启动，影响自动运行。
+        现改为边沿只报警让人知道；**单调时钟**计时，30s 内恢复只清计时，
+        不碰控制器锁存；满 30s 仍故障才 raise_fault（对齐旧口径的锁存/
+        停机效果），按 smart_valves.faultStop 决定是否停设备。
+        [只认边沿] 报警只在故障发生边沿发一条，不刷屏；30s 到点锁存时
+        不再重复报警（只做锁存动作）。逐台各自记基线/_since/_latched
+        （`_sv_faulted[index]` / `_sv_fault_since[index]` /
+        `_sv_fault_latched[index]`），首拍记基线但**启动就带故障也要报**
+        （同 VFD 口径：上线即故障必须让人看见）。
+        [变频器故障不走本门] `_watch_vfd_fault` 仍边沿即锁存，完全不动。
         """
         ctl = getattr(self, "auto_controller", None)
         devs = getattr(self, "smart_valves", None) or []
@@ -8931,61 +9323,97 @@ class App(object):
             return
         stop = bool((self.cfg.smart_valves or {}).get(
             "fault_stop", proto.SMART_VALVE_FAULT_STOP_DEF))
+        tmono = self._now_ms()
         for index, dev in enumerate(devs):
             if dev is None:                     # 停用项占位（不建模）
                 continue
-            # [逐台停用 2026-12-03] 停用的台不再轮询 ⇒ 数据停更，不能拿
+            # [逐台停用 2026-12-03] 停用的台不再轮询 → 数据停更，不能拿
             # 冻结的旧状态判故障边沿（也不该给停用台报故障）。
             if (index < len(sv_items)
                     and not bool(sv_items[index].get("enabled", True))):
                 continue
             faulted = (getattr(dev, "state", None)
                        == proto.HsfValveState.Fault)
+            name = getattr(dev, "name", None) or "进水调节阀"
             if index not in self._sv_faulted:
                 # 首拍：记基线；faulted=True 也要报（同 VFD 口径）。
                 self._sv_faulted[index] = faulted
+                self._sv_fault_since[index] = tmono if faulted else -1
+                self._sv_fault_latched[index] = False
                 if not faulted:
                     continue
+                edge = True
             elif faulted == self._sv_faulted[index]:
-                continue
+                edge = False
             else:
                 self._sv_faulted[index] = faulted
+                edge = True
             if not faulted:
-                # 故障消失**不解锁**（必须人工复位）——只留个日志。
-                self._log_with_store(
-                    "%s 故障已消失（报警仍锁存，需手动复位）"
-                    % (getattr(dev, "name", None) or "进水调节阀"),
-                    proto.LOG_CAT_ALARM)
+                # 恢复边沿：清计时 + 已锁存标志（下次故障重新计时）；
+                # 不报警、不解锁控制器（30s 已锁存的仍需人工复位）。
+                since = self._sv_fault_since.get(index, -1)
+                self._sv_fault_since[index] = -1
+                if edge:
+                    dur = (tmono - since) if since >= 0 else 0
+                    self._log_with_store(
+                        "%s 故障已消失（%d 秒内自愈，未锁存）"
+                        % (name, max(0, dur) // 1000),
+                        proto.LOG_CAT_ALARM)
+                self._sv_fault_latched[index] = False
                 continue
             detail = str(getattr(dev, "fault_text", "") or "") \
                 or "执行器故障"
-            full = "%s故障：%s（%s）" % (
-                getattr(dev, "name", None) or "进水调节阀", detail,
-                "已停止设备，需复位" if stop else "仅报警锁存，需复位")
+            full = "%s故障：%s（%s）" % (name, detail, "已报警")
+            if edge:
+                # 边沿：记故障起始（单调毫秒），只发一条报警，不锁存。
+                self._sv_fault_since[index] = tmono
+                self._sv_fault_latched[index] = False
+                try:
+                    # [自己发这条告警] 带 dev=9 → 报警表"类型"列显示
+                    # "智能执行器"；30s 内不锁存，不碰控制器。
+                    await self._publish_alarm_event(
+                        proto.AUTO_ALARM_DEVICE_FAULT, full,
+                        proto.KIND_SMART_VALVE, now_ms)
+                except Exception as exc:            # noqa: BLE001
+                    self._log_auto_error(exc)
+                continue
+            # 持续故障：满 30s 仍未恢复才锁存（一次，不重复报警）。
+            if self._sv_fault_latched.get(index):
+                continue
+            since = self._sv_fault_since.get(index, -1)
+            if since < 0:
+                self._sv_fault_since[index] = tmono
+                continue
+            if (tmono - since) < self.VALVE_FAULT_LATCH_MS:
+                continue
+            if ctl is None:
+                continue
+            self._sv_fault_latched[index] = True
+            self._log_with_store(
+                "%s 故障持续超过 %ds，已锁存（按配置%s停设备）"
+                % (name, self.VALVE_FAULT_LATCH_MS // 1000,
+                   "" if stop else "不"),
+                proto.LOG_CAT_ALARM)
             try:
-                # [自己发这条告警] 带 dev=9 ⇒ 报警表"类型"列显示
-                # "智能执行器"；控制器只负责锁存 + （按配置）停设备
-                # （enqueue_alarm=False ⇒ 别再排一条）。
-                await self._publish_alarm_event(
-                    proto.AUTO_ALARM_DEVICE_FAULT, full,
-                    proto.KIND_SMART_VALVE, now_ms)
-                if ctl is not None:
-                    ctl.raise_fault(proto.AUTO_ALARM_DEVICE_FAULT, full,
-                                    now_ms, stop_devices=stop,
-                                    enqueue_alarm=False)
-            except Exception as exc:                    # noqa: BLE001
+                ctl.raise_fault(proto.AUTO_ALARM_DEVICE_FAULT, full,
+                                now_ms, stop_devices=stop,
+                                enqueue_alarm=False)
+            except Exception as exc:                # noqa: BLE001
                 self._log_auto_error(exc)
 
     async def _watch_dosing_valve_fault(self, now_ms):
-        """加药调节阀（RS485 比例阀）故障边沿 ⇒ 报警 + 始终锁存。
+        """加药调节阀（RS485 比例阀）故障边沿 → 一条报警；
+        持续超过 VALVE_FAULT_LATCH_MS(30s) 未恢复才锁存，期间自愈不锁存
+        （2026-12-17 用户口径，与进水调节阀同款）。
 
-        [与智能执行器同口径 2026-12-05] 两台调节阀牌子不同、设备类不同
-        （KIND_SMART_VALVE=9 / KIND_DOSING_VALVE=11），但故障保护语义一致：
-        动作超时等设备层故障 ⇒ 一条 kind=7「设备故障」告警（带 dev 键，
-        报警表类型列显示「加药调节阀」）+ 报警锁存；是否顺带停设备与进水
-        调节阀共用 smart_valves.faultStop（一个开关管两台调节阀）。
-        [首拍带故障也报] 同 VFD/智能执行器：设备带着故障上线必须让人看见。
-        [故障消失不解锁] 只留日志，必须人工复位（op=4 / 设备故障复位）。
+        [与智能执行器同口径] 两台调节阀设备类不同
+        （KIND_SMART_VALVE=9 / KIND_DOSING_VALVE=11），故障保护语义一致：
+        动作超时 → 一条 kind=7「设备故障」告警（带 dev 键，报警表类型列
+        显示「加药调节阀」）；边沿不锁存，满 30s 未恢复才锁存；是否停设备
+        与进水调节阀共用 smart_valves.faultStop（一个开关管两台）。
+        [首拍带故障也报] 同 VFD/智能执行器：上线即故障必须让人看见。
+        [恢复] 30s 内自愈只清计时不锁存；已锁存仍需人工复位（op=4）。
+        [变频器故障不走本门] `_watch_vfd_fault` 仍边沿即锁存，完全不动。
         """
         ctl = getattr(self, "auto_controller", None)
         dev = getattr(self, "dosing_valve", None)
@@ -8993,34 +9421,67 @@ class App(object):
             return
         faulted = (getattr(dev, "state", None)
                    == proto.HsfValveState.Fault)
+        tmono = self._now_ms()
         if self._dv_faulted is None:
             self._dv_faulted = faulted
+            self._dv_fault_since = tmono if faulted else -1
+            self._dv_fault_latched = False
             if not faulted:
                 return
+            edge = True
         elif faulted == self._dv_faulted:
-            return
+            edge = False
         else:
             self._dv_faulted = faulted
+            edge = True
         if not faulted:
-            self._log_with_store(
-                "加药调节阀故障已消失（报警仍锁存，需手动复位）",
-                proto.LOG_CAT_ALARM)
+            # 恢复边沿：清计时 + 已锁存标志；不报警、不解锁控制器。
+            since = self._dv_fault_since
+            self._dv_fault_since = -1
+            if edge:
+                dur = (tmono - since) if since >= 0 else 0
+                self._log_with_store(
+                    "加药调节阀故障已消失（%d 秒内自愈，未锁存）"
+                    % (max(0, dur) // 1000), proto.LOG_CAT_ALARM)
+            self._dv_fault_latched = False
             return
         stop = bool((self.cfg.smart_valves or {}).get(
             "fault_stop", proto.SMART_VALVE_FAULT_STOP_DEF))
         detail = str(getattr(dev, "fault_text", "") or "") or "调节阀故障"
-        full = "加药调节阀故障：%s（%s）" % (
-            detail, "已停止设备，需复位" if stop else "仅报警锁存，需复位")
+        full = "加药调节阀故障：%s（已报警）" % detail
+        if edge:
+            # 边沿：记故障起始（单调毫秒），只发一条报警，不锁存。
+            self._dv_fault_since = tmono
+            self._dv_fault_latched = False
+            try:
+                # [自己发这条告警] 带 dev=KIND_DOSING_VALVE → 报警表“类型”列
+                # 显示「加药调节阀」；30s 内不锁存，不碰控制器。
+                await self._publish_alarm_event(
+                    proto.AUTO_ALARM_DEVICE_FAULT, full,
+                    proto.KIND_DOSING_VALVE, now_ms)
+            except Exception as exc:                # noqa: BLE001
+                self._log_auto_error(exc)
+            return
+        # 持续故障：满 30s 仍未恢复才锁存（一次，不重复报警）。
+        if self._dv_fault_latched:
+            return
+        since = self._dv_fault_since
+        if since < 0:
+            self._dv_fault_since = tmono
+            return
+        if (tmono - since) < self.VALVE_FAULT_LATCH_MS:
+            return
+        if ctl is None:
+            return
+        self._dv_fault_latched = True
+        self._log_with_store(
+            "加药调节阀故障持续超过 %ds，已锁存（按配置%s停设备）"
+            % (self.VALVE_FAULT_LATCH_MS // 1000, "" if stop else "不"),
+            proto.LOG_CAT_ALARM)
         try:
-            # [自己发这条告警] 带 dev=KIND_DOSING_VALVE ⇒ 报警表“类型”列
-            # 显示「加药调节阀」；控制器只负责锁存 + 按配置停设备。
-            await self._publish_alarm_event(
-                proto.AUTO_ALARM_DEVICE_FAULT, full,
-                proto.KIND_DOSING_VALVE, now_ms)
-            if ctl is not None:
-                ctl.raise_fault(proto.AUTO_ALARM_DEVICE_FAULT, full,
-                                now_ms, stop_devices=stop,
-                                enqueue_alarm=False)
+            ctl.raise_fault(proto.AUTO_ALARM_DEVICE_FAULT, full,
+                            now_ms, stop_devices=stop,
+                            enqueue_alarm=False)
         except Exception as exc:                        # noqa: BLE001
             self._log_auto_error(exc)
 
@@ -9051,7 +9512,7 @@ class App(object):
 
     @staticmethod
     def _dg_health_is_disconnected(health):
-        """health() 的四元组首元 ∈ {HEALTH_STALE, HEALTH_OFFLINE} ⇒ 掉线。
+        """health() 的四元组首元 ∈ {HEALTH_STALE, HEALTH_OFFLINE} → 掉线。
 
         [为什么不是 >= HEALTH_STALE 2026-12-03 复核实锅] HEALTH 档位
         OK=0/WARNING=1/STALE=2/OFFLINE=3/**FAULT=4**——数值判会把
@@ -9061,7 +9522,7 @@ class App(object):
         「有设备离线」（实际是故障）。掉线的语义是**采不到数据**（离线
         或数据过期）；FAULT 档的 online/valid 都是 True——是有数据、
         只是故障。与 autocontrol._vfd_telemetry_valid 的既有口径对齐
-        （health in (OK, FAULT) = 遥测新鲜有效）⇒ 故障走**设备故障链**
+        （health in (OK, FAULT) = 遥测新鲜有效）→ 故障走**设备故障链**
         （_watch_vfd_fault / _watch_smart_valve_faults，kind=7），掉线
         保护只管**采不到数据**，两链不重复报警/停机。
         """
@@ -9081,7 +9542,7 @@ class App(object):
 
         [只同拍命中，不自行填充] 缓存戳必须与传入 ``now_ms`` **精确相等**
         才复用；否则现算。绝不跨拍/跨 tick 沿用（跨拍会让掉线边沿看到旧
-        状态）。协议 handler 或被测试直接调用时没有本拍缓存 ⇒ 自然现算，
+        状态）。协议 handler 或被测试直接调用时没有本拍缓存 → 自然现算，
         不存在"改了设备状态却读到旧缓存"的问题（250ms TTL 口径曾导致
         test_device_guard 的掉线边沿 11 连红，已废弃）。
         """
@@ -9223,11 +9684,11 @@ class App(object):
         return out
 
     async def _watch_device_offline(self, now_ms):
-        """设备掉线保护一拍：掉线**边沿**（正常→掉线）⇒ 动作。
+        """设备掉线保护一拍：掉线**边沿**（正常→掉线）→ 动作。
 
         [判据] `_dg_offline_now`（只读缓存不发 IO；被禁用的设备不判）。
         [首拍只记基线] 服务端刚起时设备普遍还没上报第一帧（health 恒
-        STALE/OFFLINE）⇒ 第一拍只建基线、不发告警（与 _health_tick /
+        STALE/OFFLINE）→ 第一拍只建基线、不发告警（与 _health_tick /
         _flowmeter_alarm_step 同口径：启动时就在的老状态不是"新事件"）。
         [边沿] 掉线挂着时**不重发**（报警页不该被同一件事刷爆）；
         恢复也不重报——只留日志。
@@ -9254,7 +9715,7 @@ class App(object):
             return
         if not getattr(self, "_dg_primed", False):
             # [首拍只记基线] 见 __init__._dg_primed 的注释：启动时设备普遍
-            # 还没上报，全表"数据过期"不是新发生的掉线 ⇒ 只建基线不告警。
+            # 还没上报，全表"数据过期"不是新发生的掉线 → 只建基线不告警。
             self._dg_primed = True
             for key, _name, _kind in self._DG_DEVICES:
                 prev[key] = bool(now_offline.get(key))
@@ -9280,7 +9741,7 @@ class App(object):
                 if stop and ctl is not None:
                     try:
                         # [=锁存+停设备] 与设备故障同款：stop_devices=True、
-                        # 自己已发过告警 ⇒ enqueue_alarm=False 别再排一条。
+                        # 自己已发过告警 → enqueue_alarm=False 别再排一条。
                         ctl.raise_fault(proto.AUTO_ALARM_DEVICE_OFFLINE,
                                         full, now_ms, stop_devices=True,
                                         enqueue_alarm=False)
@@ -9297,7 +9758,7 @@ class App(object):
         """启动闸文本：block=True 且当前掉线的设备清单（"" = 放行）。
 
         [三处同源] 远程 op=1、现场启动按钮、启动灯 ready 都走
-        start_preconditions ⇒ 本回调一处注入全覆盖。只读缓存，不发 IO。
+        start_preconditions → 本回调一处注入全覆盖。只读缓存，不发 IO。
         """
         guard_cfg = getattr(self.cfg, "device_guard", None) or {}
         names = []
@@ -9365,7 +9826,7 @@ class App(object):
                               "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
             return
         # 1a-2) **设备禁用闸**（2026-12-03 设备禁用补齐）：搅拌泵被禁用
-        # （collect 节 vfdEnabled=false）⇒ 不参与远程控制（轮询与健康表
+        # （collect 节 vfdEnabled=false）→ 不参与远程控制（轮询与健康表
         # 已由开关另行门控）。放在自动模式闸之后、任何 IO 之前。
         if not bool(getattr(self.cfg, "enable_vfd", True)):
             self._log_with_store(
@@ -9391,7 +9852,7 @@ class App(object):
         # 调速全被拒，报"急停状态未知"——设备明明好好的却动不了。
         # 判据改成：**先看有没有配急停回路**。没配 = 没有这道安全件，
         # 不该被它拦住（此时安全性由其它手段保证：远程控制本身的权限闸、
-        # 现场硬接线急停）。配了但读不到（模块离线）= None ⇒ 仍然禁止，
+        # 现场硬接线急停）。配了但读不到（模块离线）= None → 仍然禁止，
         # 因为"配了却读不到"说明回路可能断了，这正是要拦的情形。
         try:
             _op_for_gate = bson.decode(payload).get(proto.KEY_OP) \
@@ -9408,7 +9869,7 @@ class App(object):
                     if estop is False
                     else "急停状态未知（数字量模块离线）：禁止启动/调速")
                 return
-        # 1c) **报警锁存闸**（2026-11-15 用户定案）：有未复位的报警 ⇒
+        # 1c) **报警锁存闸**（2026-11-15 用户定案）：有未复位的报警 →
         #     禁止"让设备动起来"的命令（与急停闸同一组 op）。
         #     [为什么手动模式也拦] 用户口径「必须手动复位才可以启动设备」——
         #     保护动作（故障/空管超时）已经把设备停了；人没按复位之前再把
@@ -9470,7 +9931,7 @@ class App(object):
                     "变频器处于停机状态，不能下发给定（请先启动后再调速）")
                 return
         # 5c) **运行中禁止点动**（2026-11-06 口径）：电机在正常启停语义下
-        # 运行时，点动会瞬间换向/抢命令字，物理上不成立 ⇒ 拒绝。例外：
+        # 运行时，点动会瞬间换向/抢命令字，物理上不成立 → 拒绝。例外：
         # **点动保持中**（watch.active）放行——点动手持每 200ms 重发心跳，
         # 此时设备必然"运行中"，把心跳拦掉会被 600ms 看门狗误停机。
         # 与 C 服务端 hsfAppHandleVfdControl 同口径同文案。
@@ -9487,7 +9948,7 @@ class App(object):
         value = float(doc.get(proto.KEY_VAL, 0.0) or 0.0)
         index = int(doc.get(proto.KEY_IDX, 0) or 0)
         # [搅拌最高转速 2026-11-25] 服务端统一钳位：自动、手动调速、点动/
-        # 启动捎带的给定全走这里 ⇒ 一个上限管住所有入口。变频器自身参数
+        # 启动捎带的给定全走这里 → 一个上限管住所有入口。变频器自身参数
         # （最高频率）不动（见 proto.AUTO_STIR_MAX_RPM 注释）。
         try:
             _max_rpm = float(getattr(self.cfg, "stir_max_rpm",
@@ -9509,7 +9970,7 @@ class App(object):
         except Exception:                               # noqa: BLE001
             pass
         # [手动加速度 2026-11-26 用户「搅拌机界面 手动也支持下加速度」]
-        # 载荷带 accelRpmS（rpm/s，>0）⇒ 命令字之前先写满量程加速时间
+        # 载荷带 accelRpmS（rpm/s，>0）→ 命令字之前先写满量程加速时间
         # （额定转速 ÷ 加速度），与自动模式 _start_stir 同一条数学。
         # 写失败只留痕不拦（按变频器原加速时间跑）；0/缺省 = 不碰参数。
         accel = float(doc.get(proto.VFD_ACCEL_RPM_S, 0.0) or 0.0)
@@ -9552,8 +10013,8 @@ class App(object):
         # 6) 点动手持心跳
         if op == proto.OP_JOG and ok:
             self._jog_touch(reverse)
-        # [故障复位 = 人工复位 2026-11-15] 人在界面上按了「复位故障」⇒
-        # 设备侧故障已清 ⇒ 服务端的**报警锁存**也一并解除（否则设备都好了，
+        # [故障复位 = 人工复位 2026-11-15] 人在界面上按了「复位故障」→
+        # 设备侧故障已清 → 服务端的**报警锁存**也一并解除（否则设备都好了，
         # 服务端还拦着不让启动，人会以为"复位了也没用"）。
         # [只清报警锁存，不清急停锁存] 急停只能由现场物理复位解除。
         if ok and op == proto.OP_RESET_FAULT:
@@ -9618,12 +10079,12 @@ class App(object):
                 "writable": bool(d["writable"]),
                 "runLocked": bool(d["runLocked"]),
             }
-            # [枚举型参数 2026-11-18] 选项随应答下发 ⇒ 客户端/网页端**不必
+            # [枚举型参数 2026-11-18] 选项随应答下发 → 客户端/网页端**不必
             # 各写一份**选项表（少一处漂移源）；本地表只当老服务端兜底。
             if d.get("options"):
                 item["options"] = [{"value": int(v), "label": str(t)}
                                    for v, t in d["options"]]
-                # 回读值对应的中文名（**不在表里就不给** ⇒ 不编）。
+                # 回读值对应的中文名（**不在表里就不给** → 不编）。
                 _name = proto.param_option_label(d, int(raw))
                 if _name:
                     item["valueText"] = _name
@@ -9677,7 +10138,7 @@ class App(object):
 
         [画面本体走分片主题] 本命令只回**元信息**（宽/高/字节/时间戳/序号），
         真正的画面由 TOPIC_CAMERA_FRAME **分片推**给请求方（同一帧、同一
-        格式）⇒ 客户端拿元信息确认"这一帧到了/多大/什么时候的"，画面走
+        格式）→ 客户端拿元信息确认"这一帧到了/多大/什么时候的"，画面走
         常规组帧路径（三端同一套组帧器）。
         [为什么要有这个命令] ① 客户端打开相机页时可**立刻**要一帧（不等下个
         周期帧）；② 存证场景可"按需拍一张"（先把画质调到最高再取）。
@@ -9936,7 +10397,7 @@ class App(object):
             await self._reply(session, request_id, msg_code, False,
                               "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
             return
-        # [设备禁用闸 2026-12-03] 数字量被禁用（digitalEnabled=false）⇒
+        # [设备禁用闸 2026-12-03] 数字量被禁用（digitalEnabled=false）→
         # 整组写与单点写**都拒**（DO 是执行器输出；DO7~9 按钮灯也一并停——
         # 禁用语义就是"这台设备不参与"）。
         if not bool(getattr(self.cfg, "enable_digital", True)):
@@ -9965,7 +10426,7 @@ class App(object):
             return
         dev = self.digital[index]
         # [报警锁存闸 2026-11-15] 数字量页的**原始 DO 写**也是"启动设备"的
-        # 途径（阀 DO0..5 / 泵 DO6）⇒ 锁存未解时，把这些位**置 1** 的写要拒；
+        # 途径（阀 DO0..5 / 泵 DO6）→ 锁存未解时，把这些位**置 1** 的写要拒；
         # 清 0（关阀/停泵）一律放行（否则人连停都停不了）。
         why = self._fault_gate_text()
         if why:
@@ -10046,7 +10507,7 @@ class App(object):
             await self._reply(session, request_id, msg_code, False,
                               "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
             return
-        # [设备禁用闸 2026-12-03] 阀组被禁用（valvesEnabled=false）⇒ 拒。
+        # [设备禁用闸 2026-12-03] 阀组被禁用（valvesEnabled=false）→ 拒。
         # 自动序列（autocontrol）驱动阀不受本开关影响——那是现场工艺。
         if not bool(getattr(self.cfg, "enable_valves", True)):
             self._log_with_store(
@@ -10076,7 +10537,7 @@ class App(object):
             await self._reply(session, request_id, msg_code, False,
                               "控制载荷缺 on 字段（true=开 / false=关）")
             return
-        # [报警锁存闸 2026-11-15] **开阀**属于"让设备动起来" ⇒ 锁存未解
+        # [报警锁存闸 2026-11-15] **开阀**属于"让设备动起来" → 锁存未解
         # 时拒绝；关阀放行（否则人连"把阀关上"都做不了）。
         if on:
             why = self._fault_gate_text()
@@ -10092,7 +10553,7 @@ class App(object):
         # [实锅 2026-11-05：第一下点击"没反应"] 原来这里只调
         # `valve_bank.poll()`，而它读的是**数字量模块的缓存**（由后台
         # 轮询刷新）。命令刚写完 DO，缓存还是命令**之前**那一拍的反馈
-        # ⇒ 应答里 state 仍是旧值 ⇒ 客户端拿这份"最新状态"刷新卡片，
+        # → 应答里 state 仍是旧值 → 客户端拿这份"最新状态"刷新卡片，
         # 界面毫无变化。用户再点一次时恰好赶上下一轮轮询，才看到变化。
         #
         # 故这里必须：
@@ -10175,7 +10636,7 @@ class App(object):
             await self._reply(session, request_id, msg_code, False,
                               "自动运行中：远程控制已被禁用（现场切换到手动后可用）")
             return
-        # [设备禁用闸 2026-12-03] 泵组被禁用（pumpEnabled=false）⇒ 拒。
+        # [设备禁用闸 2026-12-03] 泵组被禁用（pumpEnabled=false）→ 拒。
         if not bool(getattr(self.cfg, "enable_pump", True)):
             self._log_with_store(
                 "控制命令 0x%04X 被拒（进水泵已停用：pumpEnabled=false）"
@@ -10204,7 +10665,7 @@ class App(object):
             await self._reply(session, request_id, msg_code, False,
                               "控制载荷缺 on 字段（true=启动 / false=停止）")
             return
-        # [报警锁存闸 2026-11-15] **启泵**属于"让设备动起来" ⇒ 锁存未解
+        # [报警锁存闸 2026-11-15] **启泵**属于"让设备动起来" → 锁存未解
         # 时拒绝；停泵放行（否则人连"把泵停了"都做不了）。
         if on:
             why = self._fault_gate_text()
@@ -10276,7 +10737,7 @@ class App(object):
 
         [锁存只拦"开度增大"] 与既有阀「开阀被闸、关阀放行」同一精神：
         报警/保护停了设备之后，人得能把执行器关小/停住（安全侧动作不许
-        被闸卡死）；开度增大=让它重新做功 ⇒ 锁存未解时拒绝。
+        被闸卡死）；开度增大=让它重新做功 → 锁存未解时拒绝。
         ±0.5% 以内视为保持，放行（proto.SV_POS_EPS）。
         """
         if not self.cfg.smart_valve_items:
@@ -10317,7 +10778,7 @@ class App(object):
             await self._reply(session, request_id, msg_code, False,
                               "执行器号越界（0~%d）" % (len(items) - 1))
             return
-        # [逐台停用 2026-12-03] 目标台 items[index].enabled=false ⇒ 拒
+        # [逐台停用 2026-12-03] 目标台 items[index].enabled=false → 拒
         # （沿用停用拒文案；装配恒建对象，停用只断轮询与控制）。
         if not bool(items[index].get("enabled", True)):
             self._log_with_store(
@@ -10405,11 +10866,13 @@ class App(object):
         """加药计量泵设备参数（读=登录即可；写=管理员）。
 
         op=0 读 / op=1 写（{"op":1,"maxFlowLpm":...,"pctFactor":...,
-        "maxFreq":...}，三键至少一个；缺键沿用现值）。最大流量/最大频率是
-        **服务端配置**（不是泵寄存器）⇒ 写路径走 cfg + save() 落盘，写后回
+        "maxFreq":...}，三键至少一个；缺键沿用现值）/ op=2 清加药量
+        （锚定态复位 + cfg runtime dose_total_l=0，**不写历史 0 基准行**；
+        不动 K24 仪表）。最大流量/最大频率是
+        **服务端配置**（不是泵寄存器）→ 写路径走 cfg + save() 落盘，写后回
         全量快照键面（客户端拿到即可刷新）。
         """
-        # [空载荷 = 读] 客户端读参数时发空载荷（b""）⇒ bson.decode 会抛
+        # [空载荷 = 读] 客户端读参数时发空载荷（b""）→ bson.decode 会抛
         # ValueError；按缺省 op=读处理，不当解析失败。
         try:
             doc = bson.decode(payload) or {} if payload else {}
@@ -10445,13 +10908,13 @@ class App(object):
                 if isinstance(value, bool) or not isinstance(
                         value, (int, float)):
                     await self._reply(session, request_id, msg_code, False,
-                                      "maxFlowLpm 需要数字（L/min）")
+                                      "maxFlowLpm 需要数字（L/h）")
                     return
                 val = float(value)
                 if not proto.DOSING_PUMP_MAX_FLOW_LPM_MIN <= val \
                         <= proto.DOSING_PUMP_MAX_FLOW_LPM_MAX:
                     await self._reply(session, request_id, msg_code, False,
-                                      "maxFlowLpm 超出范围（%s~%s L/min）"
+                                      "maxFlowLpm 超出范围（%s~%s L/h）"
                                       % (proto.DOSING_PUMP_MAX_FLOW_LPM_MIN,
                                          proto.DOSING_PUMP_MAX_FLOW_LPM_MAX))
                     return
@@ -10472,13 +10935,14 @@ class App(object):
                                          proto.DOSING_PUMP_PCT_FACTOR_MAX))
                     return
                 self.cfg.dosing_pump_pct_factor = fval
-                # 写后同步设备实例 ⇒ 运行期立即生效，不等重启。
+                # 写后同步设备实例 → 运行期立即生效，不等重启。
                 _dp = getattr(self, "dosing_pump", None)
                 if _dp is not None:
                     _dp.pct_factor = fval
             if _has_freq:
                 # [最大频率 2026-12-14] 满标频率原始值（int 1~180，缺省
-                # 180）；自动模式公式 flowSet / maxFlowLpm × maxFreq。
+                # 180）；自动模式公式 flowSet(L/h) / maxFlow(L/h) × maxFreq
+                # （2026-12-15 同量纲，60 倍取消）。
                 fval = doc.get(proto.DP_KEY_MAX_FREQ)
                 if isinstance(fval, bool) or not isinstance(
                         fval, (int, float)):
@@ -10498,7 +10962,7 @@ class App(object):
                 self.cfg.dosing_pump_max_freq = freq
             self.cfg.save()
             if _has_flow:
-                self._log("加药计量泵：最大流量已设为 %.3f L/min（落盘）"
+                self._log("加药计量泵：最大流量已设为 %.3f L/h（落盘）"
                           % float(doc[proto.DP_KEY_MAX_FLOW_LPM]))
             if _has_factor:
                 self._log("加药计量泵：百分比换算系数已设为 %.3f（落盘）"
@@ -10506,15 +10970,48 @@ class App(object):
             if _has_freq:
                 self._log("加药计量泵：最大频率已设为 %d（落盘）"
                           % int(doc[proto.DP_KEY_MAX_FREQ]))
-            # [写应答}] 客户端写路径按 {"ok":true, err, 快照键} 消费 ⇒
+            # [写应答}] 客户端写路径按 {"ok":true, err, 快照键} 消费 →
             # 用 _reply 带 ok + 全量快照键面（含 maxFlowLpm/pctFactor）。
             await self._reply(session, request_id, msg_code, True,
                               "加药计量泵参数已保存",
                               extra=self._dosing_pump_doc())
             return
+        if op == proto.DOSING_PUMP_OP_RESET_DOSE:
+            # [加药量清零 2026-12-15 用户「板端之前累计的加药量能清零吗」]
+            # 清零 = 显示锚定态复位 + cfg runtime `dose_total_l=0` 落盘
+            # （2026-12-15 用户口径：**不插历史 0 基准行**——与产水/清洗量
+            # 清零同款，历史页由采样循环照常写、下一行自然反映清零后的值）；
+            # **不动 K24 仪表**（总累/班累/计量值保持原样，现场可查账）。
+            if not permissions.can(session, proto.PERM_ACCOUNT_ADMIN):
+                await self._reply(session, request_id, msg_code, False,
+                                  permissions.denied_text(
+                                      proto.PERM_ACCOUNT_ADMIN))
+                return
+            user = getattr(session, "auth_user", None) or "?"
+            # tracker 同步：镜像置 0 + 锚定态复位 → 主界面立即 0.000；
+            # 启用时下次启动沿从 0 重锚，停用估算时首拍从 0 起涨。
+            self._dose_tracker.note_history(0.0, "L")
+            self._dose_tracker.reset_anchor()
+            # [cfg 持久化 2026-12-15 用户口径] 清零沿写 runtime
+            # `dose_total_l=0` 落盘（重启后从 cfg=0 恢复）；不依赖下一个
+            # 10s 节流拍。
+            try:
+                self.cfg.save_dose_total_l(0.0)
+                self._dose_last_persist_ms = self._now_ms() or 1
+            except Exception as exc:                # noqa: BLE001
+                self._log_with_store("加药量清零落盘失败：%s" % exc,
+                                     proto.LOG_CAT_CTRL)
+            self._log_with_store(
+                "加药量已清零（cfg runtime 已写 0，用户 %s）" % user,
+                proto.LOG_CAT_CTRL)
+            # 应答 ok + 全量快照键面（客户端拿到即可刷新）。
+            await self._reply(session, request_id, msg_code, True,
+                              "加药量已清零",
+                              extra=self._dosing_pump_doc())
+            return
         elif op != proto.DOSING_PUMP_OP_READ:
             await self._reply(session, request_id, msg_code, False,
-                              "非法 op（0=读/1=写）")
+                              "非法 op（0=读/1=写/2=清加药量）")
             return
         # [读应答}] 纯设备文档（无 ok 键），与 0x0124 同款。
         await session.send_response(request_id, msg_code,
@@ -10592,13 +11089,100 @@ class App(object):
         await self._reply(session, request_id, msg_code, True, None,
                           extra=self._dosing_pump_doc())
 
+    # ---- 长期累计量（0x0127；2026-12-15 用户定案）----
+    def _stat_totals_doc(self):
+        """三个长期累计的当前值（0x0127 应答 / 清零后回包共用）。
+
+        键名复用遥测（produceTotal/cleanTotal/doseAmount/doseAmountUnit）：
+        产水量/清洗量取控制器 stat_totals（含运行中实时增量）；加药量取
+        _dose_display_value（与遥测/落盘同源）；无数据显示 None（不编 0）。
+        """
+        ctl = getattr(self, "auto_controller", None)
+        if ctl is not None and hasattr(ctl, "stat_totals"):
+            produce, clean = ctl.stat_totals()
+        else:
+            produce, clean = 0.0, 0.0
+        doc = {
+            proto.STAT_KEY_PRODUCE_TOTAL: round(float(produce), 3),
+            proto.STAT_KEY_CLEAN_TOTAL: round(float(clean), 3),
+        }
+        disp = self._dose_display_value()
+        doc[proto.STAT_KEY_DOSE_AMOUNT] = (
+            round(float(disp), 3) if disp is not None else None)
+        doc[proto.STAT_KEY_DOSE_AMOUNT_UNIT] = (
+            self._dose_tracker.hist_unit or "L")
+        return doc
+
+    async def _h_stat_totals(self, session, request_id, msg_code, payload):
+        """长期累计读写与清零（0x0127）。
+
+        op=0（缺省）读三个累计（登录即可 PERM_VIEW）；op=1 清产水量 /
+        op=2 清清洗量（管理员 PERM_ACCOUNT_ADMIN）。清零只动目标项，另两
+        项不变；cfg runtime 对应键立即写 0 落盘；不插历史 0 基准行（历史
+        行按采样继续写、下一行自然反映清零后的值）。应答 ok + 当前三值。
+        """
+        try:
+            doc = bson.decode(payload) or {} if payload else {}
+        except ValueError as exc:
+            await self._reply(session, request_id, msg_code, False,
+                              "参数载荷解析失败：%s" % exc)
+            return
+        op = doc.get("op", proto.STAT_TOTALS_OP_READ)
+        try:
+            op = int(op)
+        except (TypeError, ValueError):
+            op = -1
+        if op == proto.STAT_TOTALS_OP_READ:
+            if not permissions.can(session, proto.PERM_VIEW):
+                await self._reply(session, request_id, msg_code, False,
+                                  permissions.denied_text(
+                                      proto.PERM_VIEW))
+                return
+            await self._reply(session, request_id, msg_code, True, None,
+                              extra=self._stat_totals_doc())
+            return
+        if op not in (proto.STAT_TOTALS_OP_CLEAR_PRODUCE,
+                      proto.STAT_TOTALS_OP_CLEAR_CLEAN):
+            await self._reply(session, request_id, msg_code, False,
+                              "非法 op（0=读/1=清产水量/2=清清洗量）")
+            return
+        if not permissions.can(session, proto.PERM_ACCOUNT_ADMIN):
+            await self._reply(session, request_id, msg_code, False,
+                              permissions.denied_text(
+                                  proto.PERM_ACCOUNT_ADMIN))
+            return
+        ctl = getattr(self, "auto_controller", None)
+        if ctl is None:
+            await self._reply(session, request_id, msg_code, False,
+                              "自动控制器未装配")
+            return
+        user = getattr(session, "auth_user", None) or "?"
+        # [清零前结算] 先把当前段已走的增量并进对应累计（否则运行中清零后
+        # 下一拍 _stat_delta 会把清零前的差值补回来）——clear_* 里已对齐
+        # committed/zero，这里直接调即可。
+        if op == proto.STAT_TOTALS_OP_CLEAR_PRODUCE:
+            ctl.clear_produce_total()
+            what = "产水量"
+        else:
+            ctl.clear_clean_total()
+            what = "清洗量"
+        # [2026-12-15 用户口径] 产水/清洗量清零**不插历史 0 基准行**（与
+        # 加药量清零不同）：历史页由采样循环照常写，下一行自然反映清零后
+        # 的值。cfg runtime 对应键已由 clear_* 立即写 0。
+        self._log_with_store(
+            "%s已清零（cfg runtime 已写 0，用户 %s）" % (what, user),
+            proto.LOG_CAT_CTRL)
+        await self._reply(session, request_id, msg_code, True,
+                          "%s已清零" % what,
+                          extra=self._stat_totals_doc())
+
     async def _h_valve_autotune(self, session, request_id, msg_code,
                                 payload):
         """调节阀 PID 自动整定（启动/查询两步；后台任务执行）。
 
         [为什么拆两步 2026-12-05] 整定要 10~15 秒（阶跃 + 等流量稳定），
         超过 XLINK 的 6s 静默阈值；同步等会把会话挂死（客户端自己也会
-        判静默断链）。⇒ 启动立即回包，客户端 1s 一次用 action=status
+        判静默断链）。→ 启动立即回包，客户端 1s 一次用 action=status
         轮询（轮询本身保活），完成后回 Kp/Ki/Kd。
         载荷：{"device":..., "action":"start"|"status"}（缺省 start）。
         """
@@ -10667,7 +11251,7 @@ class App(object):
         def measure_reason():
             """测不到闭环量时给**具体**原因（用户能照着修，别只说"不可用"）。"""
             if is_inlet:
-                # [2026-12-07] 闭环改稳瞬时流量（m³/h）⇒ 整定测量与运行
+                # [2026-12-07] 闭环改稳瞬时流量（m³/h）→ 整定测量与运行
                 # 口径一致（原按滤速=流量÷面积，与运行增益量纲不匹配）；
                 # 面积只服务滤速显示，不再是整定前置。
                 fm = getattr(self, "flowmeter", None)
@@ -10740,7 +11324,7 @@ class App(object):
             kp = max(0.05, min(50.0, 0.5 / g))
             ki = max(0.001, min(20.0, kp / 15.0))
             self._log("调节阀[%s] 自动整定：u %.1f→%.1f%%，测量 %.3f→%.3f，"
-                      "增益 %.4f ⇒ Kp=%.2f Ki=%.2f"
+                      "增益 %.4f → Kp=%.2f Ki=%.2f"
                       % (dev_id, u0, u1, y0, y1, g, kp, ki))
             self._autotune_result[dev_id] = {
                 "ok": True, "device": dev_id,
@@ -10791,7 +11375,7 @@ class App(object):
 
         [锁存只拦"开度增大"] 与既有阀「开阀被闸、关阀放行」同一精神：
         报警/保护停了设备之后，人得能把调节阀关小/停住（安全侧动作不许
-        被闸卡死）；开度增大=让它重新做功 ⇒ 锁存未解时拒绝。
+        被闸卡死）；开度增大=让它重新做功 → 锁存未解时拒绝。
         ±0.5% 以内视为保持，放行（proto.SV_POS_EPS）。
         """
         dev = getattr(self, "dosing_valve", None)
@@ -11070,14 +11654,14 @@ class App(object):
                 return
             # 3b) 模式判定：载荷带 mode 用载荷的；没带沿用控制器里粘性的
             #     上次模式。配置不可跑（未配置设备/阀点位缺失/组合模式未
-            #     实现）⇒ 明确回错因。
+            #     实现）→ 明确回错因。
             want_mode = doc.get(proto.KEY_AUTO_MODE)
             if not want_mode:
                 # [粘性分账 2026-11-18 审计] 回落顺序：
                 #   selected_mode = **用户选中的模式**（C 端 s_mode）
                 #   mode          = 运行中模式 / 组合循环子阶段
-                # 原先只回落 ctl.mode ⇒ 与现场物理启动按钮（用
-                # selected_mode）可能按**不同模式**跑 ⇒ 正是「物理 ≡
+                # 原先只回落 ctl.mode → 与现场物理启动按钮（用
+                # selected_mode）可能按**不同模式**跑 → 正是「物理 ≡
                 # 屏幕」要消灭的现象。空串也回落粘性（C 端即回落
                 # stickyMode）。
                 want_mode = (getattr(ctl, "selected_mode", "") or
@@ -11100,17 +11684,17 @@ class App(object):
             #
             # [运行中也受理 2026-11-18 板端实锅] 老口径「运行中不可改选」
             # 的理由是 Python 端把**粘性**与**组合循环当前子阶段**挤在
-            # 同一个 ctl.mode ⇒ 运行中一条 op=5 会把正在跑的生产阶段
-            # 整个改写（产水跑到一半被按"顺洗时限"判到期 ⇒ 换相、停泵、
+            # 同一个 ctl.mode → 运行中一条 op=5 会把正在跑的生产阶段
+            # 整个改写（产水跑到一半被按"顺洗时限"判到期 → 换相、停泵、
             # 重建阀目标）。
             #
             # 现在**粘性已分账**（ctl.selected_mode 记「用户的选择」，
-            # ctl.mode 只管运行中）⇒ 运行中改选**不再碰运行中的子阶段**，
-            # 只是记下「下次启动按这个模式」⇒ 可以受理。
+            # ctl.mode 只管运行中）→ 运行中改选**不再碰运行中的子阶段**，
+            # 只是记下「下次启动按这个模式」→ 可以受理。
             # [用户口径 2026-11-18]「物理的启动和停止接入屏幕上的启动和
             # 停止」——两者要同效，粘性就得跟得住下拉；客户端在**运行中**
             # 已把模式下拉置灰（用户口径），但服务端不能假设客户端永远
-            # 守着 ⇒ 这里按「只记选择、不动运行态」受理。
+            # 守着 → 这里按「只记选择、不动运行态」受理。
             want_mode = str(doc.get(proto.KEY_AUTO_MODE) or "")
             # 合法 id = 三子模式 + 组合循环「auto」（mode_config_error 对
             # auto 的循环配置校验留到启动时刻，选模式只记粘性）。
@@ -11128,29 +11712,29 @@ class App(object):
             want_mode = None
         # 4) 执行（幂等）
         now = self._now_ms()
-        # [应答值先置缺省 2026-11-18] op=1/2/3/5 不产生 note ⇒ ok=True、
+        # [应答值先置缺省 2026-11-18] op=1/2/3/5 不产生 note → ok=True、
         # err=None；只有 op=4 的复位分支会改写（含「运行中不可复位」拒绝）。
-        # [教训] A3 改造时把 ok_r/note_r 的赋值只放在 op=4 分支 ⇒ 其余 op
-        # 走到应答行 UnboundLocalError ⇒ **全部自动控制命令 500**（webui_check
+        # [教训] A3 改造时把 ok_r/note_r 的赋值只放在 op=4 分支 → 其余 op
+        # 走到应答行 UnboundLocalError → **全部自动控制命令 500**（webui_check
         # 11 条红当场抓的）。
         ok_r, note_r = True, None
         if op == proto.AUTO_OP_SELECT:
-            # [粘性分账 2026-11-18] 只记「用户选中的模式」⇒ 运行中的
+            # [粘性分账 2026-11-18] 只记「用户选中的模式」→ 运行中的
             # 模式/循环子阶段不受影响（运行中改选不改写正在跑的工序）。
             ctl.selected_mode = want_mode
             ctl.ctx.persist_mode(want_mode)
             if not getattr(ctl, "running", False):
-                # 未在运行时 self.mode 就是「下次启动按哪个模式跑」⇒ 同步
+                # 未在运行时 self.mode 就是「下次启动按哪个模式跑」→ 同步
                 # 跟上（状态回显 autoMode 与粘性一致）。
                 ctl.mode = want_mode
         elif op == proto.AUTO_OP_START:
             ctl.start(now, mode=want_mode)
         elif op == proto.AUTO_OP_STOP:
-            # 人按"停止自动运行"⇒ 停控制器**并停全部设备**：
+            # 人按"停止自动运行"→ 停控制器**并停全部设备**：
             # 只停控制器会让设备继续按上一条命令动着，现场看到的是
             # "我按了停止，泵还在转"。
             # [阀是否复位按模式配置 2026-11-12] stop() 缺省 reset_valves=None
-            # ⇒ 读当前模式配置（逐模式可设「停止时是否关阀复位」）。
+            # → 读当前模式配置（逐模式可设「停止时是否关阀复位」）。
             ctl.stop(now, stop_devices=True, reason="远程停止自动运行")
         elif op == proto.AUTO_OP_ESTOP:
             # 急停：阀是否复位同样按模式配置（缺省 False＝保持现状）。
@@ -11166,15 +11750,15 @@ class App(object):
                                  **self._auto_state_extra()})
 
     async def _auto_reset_and_vfd(self):
-        """op=4「复位」：清两把锁；**变频器在故障中 ⇒ 顺带给它发故障复位**。
+        """op=4「复位」：清两把锁；**变频器在故障中 → 顺带给它发故障复位**。
 
         [为什么 2026-11-17 用户口径] 「变频器报警后，我需要按下复位后可以
         对变频器复位报警信息，比如过载报警，不向变频器发送复位，变频器他
         不让启动」——原来 op=4 只清服务端锁存，变频器自己（M512）锁在故障
-        里 ⇒ 再按启动会被变频器拒绝。⇒ 复位时若变频器正处于故障
+        里 → 再按启动会被变频器拒绝。→ 复位时若变频器正处于故障
         （faulted / fault_code 非 0），写 0x2000=7（M512 故障复位，与变频器
         页「故障复位」按钮同一条命令；真机实测"复位后故障码=0"）。
-        [无故障不写] 变频器没在故障（如阀超时类报警）⇒ 不发命令、不多写
+        [无故障不写] 变频器没在故障（如阀超时类报警）→ 不发命令、不多写
         总线；附注返回空串。
         [失败不拦] 总线写失败只记日志（返回附注），复位的"清锁存"部分
         照常生效——人已经确认过现场，不能因为总线抖动把锁存留在锁着的状态。
@@ -11182,7 +11766,7 @@ class App(object):
         """
         ctl = self.auto_controller
         # [运行中拒绝 2026-11-18 联调深检] 复位在自动序列运行中会架空序列
-        # （见 autocontrol.reset 的守卫注释）⇒ 明确拒而不是静默架空。
+        # （见 autocontrol.reset 的守卫注释）→ 明确拒而不是静默架空。
         if ctl._running:
             self._log_with_store("自动复位被拒：自动运行中不可复位（请先停止）",
                                  proto.LOG_CAT_CTRL)
@@ -11198,12 +11782,12 @@ class App(object):
         ① 界面/远程 op=4（`_auto_reset_and_vfd`，先清锁存再调本函数）；
         ② **现场复位按钮 DI15**（autocontrol 的 reset_edge，锁存由
         `ctl.reset()` 清，`on_reset` 回调经本函数下发故障复位）。
-        原实现把"清锁存 + 下发故障复位"揉在 `_auto_reset_and_vfd` 里 ⇒
-        现场按钮那条路只清了服务端锁存、**没碰变频器** ⇒ 变频器自己还锁在
+        原实现把"清锁存 + 下发故障复位"揉在 `_auto_reset_and_vfd` 里 →
+        现场按钮那条路只清了服务端锁存、**没碰变频器** → 变频器自己还锁在
         电机过载里，再按启动被驱动器拒绝（现场"复位了还是起不来"）。
         抽成本函数后两条路共用同一条 0x2000=7 命令，行为一致。
 
-        [无故障不写] 变频器没在故障（如阀超时类报警）⇒ 不发命令、不多写
+        [无故障不写] 变频器没在故障（如阀超时类报警）→ 不发命令、不多写
         总线；附注返回空串。
         [失败不拦] 总线写失败只记日志（返回附注），复位的"清锁存"部分
         照常生效——人已经确认过现场，不能因为总线抖动把锁存留在锁着的状态。
@@ -11225,11 +11809,11 @@ class App(object):
             note = "变频器故障复位下发失败（%s）" % (err or "设备写入失败")
         self._log_with_store("自动复位：" + note, proto.LOG_CAT_CTRL)
         # [基线跟随实际读值 2026-11-25 实锅] 复位下发成功后：
-        #  · FakeVfd/立即清故障的型号：`vfd.faulted` 当场变 False ⇒ 基线 False；
+        #  · FakeVfd/立即清故障的型号：`vfd.faulted` 当场变 False → 基线 False；
         #  · **真机 M512：故障要到下一次 poll 才反映**，此刻 `vfd.faulted`
-        #    仍是 True ⇒ 基线必须继续留 True。
-        # 原来无条件写死 False ⇒ 真机在 poll→tick 窗口里仍读到 True，与基线
-        # False 一比又成"新故障边沿" ⇒ 同一条"电机过载"重报一次（现场报警表
+        #    仍是 True → 基线必须继续留 True。
+        # 原来无条件写死 False → 真机在 poll→tick 窗口里仍读到 True，与基线
+        # False 一比又成"新故障边沿" → 同一条"电机过载"重报一次（现场报警表
         # 两条）。改成跟随当前实际读值后：真机下一次 poll 读到 False 时走
         # "故障已消失"分支（benign，不重报/不重复锁存），之后再真故障照样报。
         # [不会回到 2026-11-18「首次复位被吞」] 那个问题的锁存由 reset() 清，
@@ -11244,7 +11828,7 @@ class App(object):
         """现场复位按钮（DI15）沿的同步回调：投递变频器故障复位。
 
         [为什么 async] poll_idle 在 tick 里同步调用，不能 await；vfd 故障
-        复位是异步设备写 ⇒ 走 ensure_future 投递，与 `_jog_watchdog` 的兜底
+        复位是异步设备写 → 走 ensure_future 投递，与 `_jog_watchdog` 的兜底
         停机同款（强引用集合防 GC，事件循环对任务只持弱引用）。
         [与界面 op=4 同源] 两条路都调 `_reset_vfd_fault()`（0x2000=7），
         现场按钮这条路不碰锁存（锁存由 ctl.reset() 清）。
@@ -11331,7 +11915,7 @@ class App(object):
 
         # 页大小夹取：客户端说了算，但不得突破**单帧装得下**的行数。
         # [2026-12-05] 协议硬上限仍是 50，但 28 列 × 50 行 BSON 已超 16KB
-        # （`_reply_checked` 会把整页改成失败包）⇒ 历史页只给 40 行。
+        # （`_reply_checked` 会把整页改成失败包）→ 历史页只给 40 行。
         limit = max(proto.HISTORY_PAGE_MIN,
                     min(proto.HISTORY_PAGE_FIT, int(raw_limit or 0)))
         # [窗口锚点用**墙钟**] 库里的 ts 是 epoch 毫秒（见 _history_snapshot），
@@ -11343,18 +11927,18 @@ class App(object):
         effective_hi = window_end if hi_ts is None else min(hi_ts, window_end)
 
         # [查询挪出事件循环 2026-11-14] 历史分页是**库里筛**（时间/关键字/
-        # 列同一条 WHERE）⇒ 关键字条件要把 19 个显示表达式在**每一行**上拼
-        # 一遍做 LIKE ⇒ 12MB 库（4 万行）实测**单次 397ms**。这段同步 SQL
-        # 跑在事件循环线程上 ⇒ 期间**所有**帧（含 0x0115 自动控制）都得不到
-        # 处理 ⇒ 自动控制应答被顶掉几百毫秒。改为丢到工作线程
-        # （asyncio.to_thread）⇒ 事件循环照常收帧/应答。
+        # 列同一条 WHERE）→ 关键字条件要把 19 个显示表达式在**每一行**上拼
+        # 一遍做 LIKE → 12MB 库（4 万行）实测**单次 397ms**。这段同步 SQL
+        # 跑在事件循环线程上 → 期间**所有**帧（含 0x0115 自动控制）都得不到
+        # 处理 → 自动控制应答被顶掉几百毫秒。改为丢到工作线程
+        # （asyncio.to_thread）→ 事件循环照常收帧/应答。
         # [导出模式只取行 2026-11-17 性能优化] 导出每批只需要 rows：
         #   · `COUNT(*)`：关键字查询是全表扫（20 万行 / 16 个显示表达式
         #     实测 **747ms**，占单批 790ms 的绝大部分）；
         #   · `history_bounds()`：MIN/MAX 两趟索引；
         #   · `row_count()`：写连接再来一次 COUNT。
         # 三者界面翻页都要（算页数 / 默认起始时间 / 库内共 N 条），导出
-        # **一样都用不到**（终止靠短批，total 只用于写"命中 N 条"）⇒
+        # **一样都用不到**（终止靠短批，total 只用于写"命中 N 条"）→
         # 导出模式全部跳过，total 回 -1（未知）。
         rows, window_total = await asyncio.to_thread(
             self.store.query_history_page,
@@ -11372,7 +11956,7 @@ class App(object):
                 self.store.history_bounds)
             # [行数留在循环线程 2026-11-14] row_count 走**写连接**（轻量
             # PRAGMA/COUNT，1~3ms）；若挪到工作线程，它会去抢读连接那把锁
-            # ⇒ 与长查询互等 ⇒ 又把事件循环堵住（实测首条自动控制被顶
+            # → 与长查询互等 → 又把事件循环堵住（实测首条自动控制被顶
             # 233ms）。
             db_rows = self.store.row_count("history")
 
@@ -11402,7 +11986,7 @@ class App(object):
         "category"?,"kw"?}。
 
         [为什么补这个命令 2026-11-09] C 客户端的「日志」页走 0x0119；本
-        服务端原先**没有实现** ⇒ C 客户端日志页永远停在"读取中"、一条都
+        服务端原先**没有实现** → C 客户端日志页永远停在"读取中"、一条都
         看不到（跨端缺陷）。
 
         [口径] 与 C 侧逐字对齐：应答 {"ok","err"?,"total","offset","limit",
@@ -11415,7 +11999,7 @@ class App(object):
         全是空白、按类别筛选恒空（跨端缺陷）。
         """
         # [落盘未启用要明确说 2026-11-17] 原来无此闸：store 未开时 SQL 层
-        # 直接回空表 ⇒ 客户端日志页显示「共 0 条」（像"日志真的一条没有"），
+        # 直接回空表 → 客户端日志页显示「共 0 条」（像"日志真的一条没有"），
         # 而不是"没开落盘"。历史页早就有这道闸，两页口径统一。
         if self.store.db_path is None:
             await self._reply(session, request_id, msg_code, False,
@@ -11449,10 +12033,10 @@ class App(object):
         # 空串/缺省 = 全部类别（不过滤）。
         category = str(doc.get(proto.LOG_KEY_CATEGORY) or "")[:32]
         # [查询挪出事件循环 2026-11-14] 同历史页：日志分页的同步 SQL 丢到
-        # 工作线程 ⇒ 慢查询不阻塞自动控制等命令的应答。
+        # 工作线程 → 慢查询不阻塞自动控制等命令的应答。
         # [导出模式不数总数 2026-11-17] 同历史页：日志导出每批一次 COUNT
         # 纯属浪费（无关键字时很便宜，有关键字同样是全表扫）。客户端导出
-        # 带 HIST_KEY_EXPORT（与历史页同键，日志页沿用）⇒ total 回 -1。
+        # 带 HIST_KEY_EXPORT（与历史页同键，日志页沿用）→ total 回 -1。
         _log_export = bool(doc.get(proto.HIST_KEY_EXPORT))
         rows, window_total = await asyncio.to_thread(
             self.store.query_logs_page,
@@ -11472,7 +12056,7 @@ class App(object):
                 proto.HIST_KEY_TOTAL: int(window_total),
                 # [count 2026-11-09 补契约] C 端 0x0119 应答含 count（页内
                 # 行数，HSF_KEY_LOG_COUNT，见 HsfServerApp.c 的「count 补
-                # 契约」段）；本端此前只回 total/offset/limit/rows ⇒ 两端
+                # 契约」段）；本端此前只回 total/offset/limit/rows → 两端
                 # 应答键集不一致，观测对账（total vs 本页行数）在 Python
                 # 服务端上做不了。客户端实际用 len(rows)，此键纯供对账。
                 proto.LOG_KEY_COUNT: len(payload_rows),
@@ -11490,10 +12074,10 @@ class App(object):
         "kw"?,"export"?}。
 
         [为什么新增 2026-11-17] 报警页此前是数据三页里**唯一不向服务端取数**
-        的一页：客户端与网页端各自在**本地进程里**算健康边沿 ⇒ 记录只在该
-        进程活着期间存在（网页端是常驻服务、客户端一重启历史全丢）⇒ 用户实报
+        的一页：客户端与网页端各自在**本地进程里**算健康边沿 → 记录只在该
+        进程活着期间存在（网页端是常驻服务、客户端一重启历史全丢）→ 用户实报
         「web 端报警有数据，客户端报警视图没数据」。
-        ⇒ 边沿改由**服务端**记进 alarms 表（健康异常/恢复 + 自动告警 +
+        → 边沿改由**服务端**记进 alarms 表（健康异常/恢复 + 自动告警 +
         阀告警 + 流量计/保护告警），两端都按本命令**取同一份**。
 
         [口径] 与 0x0118/0x0119 同形：应答 {"ok","err"?,"total","count",
@@ -11529,7 +12113,7 @@ class App(object):
         hi_ts = _int(proto.HIST_KEY_HI_TS)
         kw = str(doc.get(proto.HIST_KEY_KW) or "")[:128]
         _export = bool(doc.get(proto.HIST_KEY_EXPORT))
-        # [查询挪出事件循环] 同历史/日志页：慢查询丢到工作线程 ⇒ 不阻塞
+        # [查询挪出事件循环] 同历史/日志页：慢查询丢到工作线程 → 不阻塞
         # 自动控制等命令的应答。
         rows, window_total = await asyncio.to_thread(
             self.store.query_alarms_page,
@@ -11625,9 +12209,9 @@ class App(object):
         self._log_with_store("点动心跳超时（%dms 无帧）→ 自动停机" % idle,
                              proto.LOG_CAT_ALARM)
         if self.vfd is not None:
-            # [强引用 2026-11-16 审计] 事件循环对任务只持弱引用 ⇒ 安全
+            # [强引用 2026-11-16 审计] 事件循环对任务只持弱引用 → 安全
             # 兜底停机可能被 GC 掉（"点动超时了设备却没停"，且无任何报错）。
-            # ⇒ 实例集合持有 + 完成即摘。
+            # → 实例集合持有 + 完成即摘。
             task = asyncio.ensure_future(self._safe_stop())
             tasks = getattr(self, "_jog_stop_tasks", None)
             if tasks is None:

@@ -1206,6 +1206,26 @@ def start_py_sim(port, owned):
             doc["smart_valves"] = _sv
     except (AttributeError, TypeError):
         pass
+    # [2026-12-15 实锅：装置污染] 共享 cfg 的 dosing.flow/valve.enabled 若被
+    # 改过（上一轮采集开关往返/常驻那台落盘）⇒ 种子照抄 ⇒ 自起 sim 的虚拟
+    # 加药从站不挂（mount_dosing 只挂启用的台）⇒ sec_dosing 的「快照
+    # online/ready=true + 14 键」与「控制 pos=60 往返」6 条假红（实测
+    # 6201 自起首轮：dosingValveEnabled=false / online=False）。与上面的
+    # smart_valves 同款装置隔离：种子把三台 enabled 归一成代码缺省 true
+    # （代码缺省 enabled=True；bus/unit/poll_ms 等现场口径照抄共享那份）。
+    try:
+        _ds = doc.get("dosing")
+        if isinstance(_ds, dict):
+            for _k in ("flow", "valve"):
+                if isinstance(_ds.get(_k), dict):
+                    _ds[_k]["enabled"] = True
+            doc["dosing"] = _ds
+        _dp = doc.get("dosing_pump")
+        if isinstance(_dp, dict):
+            _dp["enabled"] = True
+            doc["dosing_pump"] = _dp
+    except (AttributeError, TypeError):
+        pass
     with open(dst_cfg, "w", encoding="utf-8", newline="") as fh:
         json.dump(doc, fh, ensure_ascii=False, indent=2)
     proc, out_h, err_h = _spawn(
@@ -1236,30 +1256,31 @@ def resolve_upstream(args, owned):
     隔离共享配置与共享库 —— 见 start_py_sim 的坑注）。
     """
     want = int(args.server_port)
-    if want == 6200:
-        if tcp_open(HOST, 6200):
-            print("  · py sim 6200 已在跑 → 复用")
-            return 6200, "py 端：复用常驻 6200"
-        print("  · py sim 6200 没在跑 → 自起（临时程序根；配置/账户/库隔离，"
-              "不与常驻 6100 那台共用）")
-        start_py_sim(6200, owned)
-        return 6200, "py 端：自起 6200（临时程序根）"
+    if want == 6100:
+        # ---- 6100：C 端 ----
+        is_c, why = upstream_is_c_sim(6100)
+        if is_c:
+            print("  · 6100 上就是 C 版 sim → 复用（%s）" % why)
+            return 6100, "C 端：复用常驻 6100（C sim）"
+        other, csim = find_running_c_sim()
+        if other:
+            print("  · 另有在跑的 C 版 sim（%s）——本端按 6100 口径，另起一个"
+                  " 干净的（不碰它的会话与数据）" % csim)
+        port = 6100 if not tcp_open(HOST, 6100) else free_port(6101)
+        print("  · 6100 上不是 C sim（%s）→ 不抢，另在 %d 自起 C sim（临时程序根）"
+              % (why, port))
+        start_c_sim(port, owned)
+        return port, ("C 端：6100 被 %s 占用 → 自起 %d（C sim，临时程序根）"
+                      % (why.split("：")[0], port))
 
-    # ---- 6100：C 端 ----
-    is_c, why = upstream_is_c_sim(6100)
-    if is_c:
-        print("  · 6100 上就是 C 版 sim → 复用（%s）" % why)
-        return 6100, "C 端：复用常驻 6100（C sim）"
-    other, csim = find_running_c_sim()
-    if other:
-        print("  · 另有在跑的 C 版 sim（%s）——本端按 6100 口径，另起一个"
-              "干净的（不碰它的会话与数据）" % csim)
-    port = 6100 if not tcp_open(HOST, 6100) else free_port(6101)
-    print("  · 6100 上不是 C sim（%s）→ 不抢，另在 %d 自起 C sim（临时程序根）"
-          % (why, port))
-    start_c_sim(port, owned)
-    return port, ("C 端：6100 被 %s 占用 → 自起 %d（C sim，临时程序根）"
-                  % (why.split("：")[0], port))
+    # ---- py 端（6200 或缺省 py 端口 6201+；常驻被占/会话互斥时换口自起）----
+    if tcp_open(HOST, want):
+        print("  · py sim %d 已在跑 → 复用" % want)
+        return want, "py 端：复用常驻 %d" % want
+    print("  · py sim %d 没在跑 → 自起（临时程序根；配置/账户/库隔离，"
+          "不与常驻 6100 那台共用）" % want)
+    start_py_sim(want, owned)
+    return want, "py 端：自起 %d（临时程序根）" % want
 
 
 def resolve_webui(upstream_port, preferred, owned):
@@ -2630,6 +2651,136 @@ def sec_cycle_order_gate(ctx):
               and "function cfgControlsRemove" in stripped, "")
 
 
+def sec_auto_devices_disabled(ctx):
+    """网页端「启动设备」多选的**禁用设备过滤**（静态接线 + node 直跑，
+    两端都跑——与上游实现无关）。
+
+    [背景 2026-12-18 用户口径「禁用的设备不出现在可选列表」] 判定源 =
+    collect 逐台开关（dosingValveEnabled/dosingPumpEnabled **显式 false**）
+    + smart_valves 逐台启用（items 到过且全停用 ⇒ inletValve；现场只有
+    一台进水调节阀）。已勾选的禁用存量以**置灰锁定条目**保留在列表尾部
+    （勾选态保留 → 载荷不静默丢；用户看得见、改不了）。判定口径与桌面
+    pages_other 的 ``_auto_disabled_devices`` 逐值同源。
+    [锁什么]
+      ① autoDisabledDevices 的三键判定（node 直跑真函数）；
+      ② deviceComboPlan：可见 = 未禁用设备 + 禁用存量锁定占位（node 直跑）；
+      ③ populateAuto 模式块按快照 setItems 重建 / 集合变空时还原全列表；
+      ④ 载荷（实例行 + 单模式块）走 checkedValues()——条目集合是过滤过的，
+        "勾选下标 ↔ 全表下标"的老映射失效；
+      ⑤ multiCheckCombo 支持锁定条目（locked 不可改 / setItems / 值上报）。
+    """
+    with Section("网页端启动设备多选：禁用设备过滤（静态接线 + node 直跑）"):
+        js_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                               "page14_remote.js")
+        try:
+            with open(js_path, "r", encoding="utf-8") as fh:
+                js = fh.read()
+        except OSError as exc:
+            check("远端设置页 JS 可读", False, "%s" % exc)
+            return
+        fn_dis = _js_func_src(js, "autoDisabledDevices")
+        fn_plan = _js_func_src(js, "deviceComboPlan")
+        check("前端接线：有 autoDisabledDevices（collect+smart_valves 判定）",
+              fn_dis is not None, "")
+        check("前端接线：有 deviceComboPlan（过滤 + 锁定占位）",
+              fn_plan is not None, "")
+        # ---- ① 判定口径（node 直跑真函数）----
+        if fn_dis is not None:
+            harness = ("var autoDisSnap = { collect: null, svItems: null };\n"
+                       + fn_dis)
+            r0 = _js_run_node(harness, "autoDisabledDevices()")
+            check("判定直跑：没快照 = 全可选（旧口径）", r0 == [],
+                  "%r" % (r0,))
+            r1 = _js_run_node(
+                harness.replace("collect: null",
+                                "collect: { dosingValveEnabled: false }")
+                       .replace("svItems: null",
+                                "svItems: [{ enabled: false }]"),
+                "autoDisabledDevices()")
+            check("判定直跑：dosingValve 显式 false + 执行器全停用 "
+                  "⇒ [dosingValve, inletValve]（dosingPump 缺键不禁）",
+                  r1 == ["dosingValve", "inletValve"], "%r" % (r1,))
+            r2 = _js_run_node(
+                harness.replace("svItems: null", "svItems: []"),
+                "autoDisabledDevices()")
+            check("判定直跑：items 空表 = 没数据 ⇒ inletValve 不禁",
+                  r2 == [], "%r" % (r2,))
+            r3 = _js_run_node(
+                harness.replace("svItems: null",
+                                "svItems: [{ enabled: false },"
+                                " { enabled: true }]"),
+                "autoDisabledDevices()")
+            check("判定直跑：还有启用台 ⇒ inletValve 不禁（启用台数>0）",
+                  r3 == [], "%r" % (r3,))
+        # ---- ② 条目方案（node 直跑）----
+        if fn_plan is not None and fn_dis is not None:
+            harness = (
+                "var autoDisSnap = { collect: "
+                "{ dosingValveEnabled: false, dosingPumpEnabled: false },"
+                " svItems: [{ enabled: false }] };\n"
+                "var devicesList = ["
+                "{ id: 'valve1', name: '产水阀(1)' },"
+                "{ id: 'stirPump', name: '搅拌泵' },"
+                "{ id: 'inletValve', name: '进水调节阀' },"
+                "{ id: 'dosingValve', name: '加药调节阀' }];\n"
+                + fn_dis + "\n" + fn_plan)
+            p = _js_run_node(
+                harness,
+                "deviceComboPlan(['valve1', 'dosingValve'])")
+            ok = isinstance(p, dict) and (
+                p.get("values") == ["valve1", "stirPump", "dosingValve"]
+                and p.get("locked") == [2]
+                and sorted(p.get("checked") or []) == [0, 2])
+            check("方案直跑：可见=未禁用（禁用的 inletValve/dosingPump "
+                  "不在列表）+ 存量 dosingValve 锁定占位在尾部（勾选保留）",
+                  ok, "%r" % (p,))
+            p2 = _js_run_node(harness,
+                              "deviceComboPlan(['stirPump'])")
+            ok2 = isinstance(p2, dict) and (
+                p2.get("values") == ["valve1", "stirPump"]
+                and p2.get("locked") == []
+                and p2.get("checked") == [1])
+            check("方案直跑：未勾选的禁用设备完全不出现（无占位）",
+                  ok2, "%r" % (p2,))
+        # ---- ③④ populateAuto 重建/还原 + 载荷走 checkedValues ----
+        fn_pa = _js_func_src(js, "populateAuto")
+        check("前端接线：populateAuto 禁用集合非空 ⇒ setItems 重建条目"
+              "（deviceComboPlan），空 ⇒ 还原全列表（devFiltered）",
+              fn_pa is not None and "deviceComboPlan(wantIds)" in fn_pa
+              and "blk.devFiltered = true" in fn_pa
+              and "blk.devFiltered = false" in fn_pa, "")
+        fn_pay = _js_func_src(js, "instancePayload")
+        fn_mbv = _js_func_src(js, "modeBlockValues")
+        check("前端接线：实例行载荷走 checkedValues()（下标映射失效）",
+              fn_pay is not None and "checkedValues()" in fn_pay, "")
+        check("前端接线：单模式块载荷走 checkedValues()（下标映射失效）",
+              fn_mbv is not None and "checkedValues()" in fn_mbv, "")
+        # ---- ⑤ multiCheckCombo 支持锁定条目 ----
+        dt_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                               "data_toolbar.js")
+        try:
+            with open(dt_path, "r", encoding="utf-8") as fh:
+                dt = fh.read()
+        except OSError as exc:
+            check("data_toolbar.js 可读", False, "%s" % exc)
+            return
+        fn_combo = _js_func_src(dt, "multiCheckCombo")
+        # ---- ⑥ [2026-12-18 修回显丢失] 构造消费 o.checked（下标数组）----
+        # 条目方案一次成型（page14 实例卡传 checked 下标数组）⇒ 构造期
+        # 勾选态正确回显；此前只认 o.initial ⇒ 传入 checked 被忽略 ⇒
+        # 实例卡启动设备回显全未勾选（保存即丢已勾设备）。
+        check("multiCheckCombo：构造消费 o.checked（下标数组勾选回显）",
+              fn_combo is not None
+              and "Array.isArray(o.checked)" in fn_combo
+              and "o.checked.indexOf(i) >= 0" in fn_combo, "")
+        check("multiCheckCombo：锁定条目不可改（setChecked 拦 locked）+ "
+              "setItems 整体替换 + checkedValues() 值上报",
+              fn_combo is not None and "locked[index]" in fn_combo
+              and "setItems:" in fn_combo
+              and "checkedValues:" in fn_combo
+              and "cb.disabled = !!locked[i]" in fn_combo, "")
+
+
 def sec_auto_produce(ctx):
     with Section("自动模式·产水全流程（阀相→泵相→运行相→停止全停）"):
         tok = ctx.token_of("root")
@@ -3973,12 +4124,22 @@ def sec_dosing(ctx):
               and len(fj.get("timestampText")) == 19
               and fj["timestampText"][4] == "-",
               "timestampText=%r" % fj.get("timestampText"))
+        # [2026-12-14 加药卡显示改造] 停用帧键面 = 服务端真实停用分支：
+        # instant=计量泵换算流量（**显示值**，主界面加药卡停用不再整卡
+        # "--"）+ doseAmount/doseAmountUnit（历史锚定加药量）。K24 读数
+        # （avg/dose/shift/total/price/...）停用仍 None（不拿 0 冒充）。
         stf.apply({"online": False, "ready": False, "disabled": True,
-                   "text": "已停用"})
+                   "text": "已停用", "instant": 1.5,
+                   "doseAmount": 945.5, "doseAmountUnit": "L"})
         _fj2 = stf.to_json()
-        check("model 流量帧：停用 ⇒ 数值全 None + disabled=true（不拿 0 冒充）",
-              _fj2.get("disabled") is True and _fj2.get("instant") is None
-              and _fj2.get("dose") is None and _fj2.get("price") is None,
+        check("model 流量帧：停用 ⇒ K24 读数 None + instant/doseAmount "
+              "显示值放行（disabled=true，不拿 0 冒充）",
+              _fj2.get("disabled") is True and _fj2.get("avg") is None
+              and _fj2.get("dose") is None and _fj2.get("price") is None
+              and _fj2.get("total") is None
+              and _fj2.get("instant") == 1.5
+              and _fj2.get("doseAmount") == 945.5
+              and _fj2.get("doseAmountUnit") == "L",
               "json=%s" % str(_fj2)[:160])
         # ---- model 解析/导出（调节阀） ----
         stv = model_m.DosingValveState()
@@ -4140,6 +4301,14 @@ def sec_dosing(ctx):
                   " : Number(doc.instant)," in p00
               and "fmWater.setFlow(null)" in p00
               and "doseWater.setFlow(null)" in p00,
+              "")
+        # [2026-12-15 用户「主界面瞬时流量显示成升/时」] 主卡这一行按
+        # timeUnit 两档换 L/h（0=分钟 ×60 / 1=小时原值），单位固定 L/h；
+        # 动画仍传 instant 原值（上一检已锁），不跟着转 L/h。
+        check("page00 加药卡瞬时行：timeUnit 两档换算 L/h + 固定后缀",
+              "var lphFactor = doc.timeUnit === 1 ? 1 : 60" in p00
+              and "fmt2(Number(doc.instant) * lphFactor)" in p00
+              and 'C_TEXT, "L/h")' in p00,
               "")
         # [水流条最底 2026-12-11 用户「没在底部」] 桌面口径：
         # fm_sub（产水量行）先加，水流条**最后加**（卡片最底部）。
@@ -6190,8 +6359,9 @@ def sec_auto_cycle_ui(ctx, token):
                       and _pid_shape_ok(pid_pay.get("inletValve"))
                       and _pid_shape_ok(pid_pay.get("dosingValve")),
                       "valvePid=%s" % str(pid_pay)[:160])
-                # [流量闭环自学习 2026-12-10] 页面有「流量闭环自学习」
-                # 小节 + **逐阀**跃迁阈值输入框（进水 m³/h / 加药 L/min）；
+                # [流量闭环自学习 2026-12-10；量纲 2026-12-15] 页面有
+                # 「流量闭环自学习」小节 + 逐阀跃迁阈值输入框（进水 m³/h
+                # / 加药 L/h，缺省 0.3 原值口径）；
                 # 载荷 valveLearn.jumpFlow 是 {dev: 数值} 映射。
                 learn_dom = cdp.evaluate(
                     "(function(){var t=String((document.body&&"
@@ -7665,9 +7835,9 @@ def sec_history(ctx):
         header = lines[0].split(",") if lines else []
         data_lines = lines[1:]
         check("导出 CSV 表头（23 显示列，首列=时间；产水量/清洗量在正累计后、"
-              "压力1/2 紧跟压差、加药两列在末尾）",
+              "压力1/2 紧跟压差、加药两列在末尾（单位在表头））",
               header[:2] == ["时间", "模式"] and len(header) == 23
-              and header[-2:] == ["加药瞬时流量", "加药累计量"]
+              and header[-2:] == ["加药瞬时流量(L/h)", "加药累计量(L)"]
               and header[12:14] == ["产水量(m³)", "清洗量(m³)"]
               and header[14:17] == ["压差(MPa)", "进水压力(MPa)",
                                     "出水压力(MPa)"],
@@ -7800,7 +7970,10 @@ XLSX_NUMERIC_HEADERS = ("输出频率(Hz)", "输出电流(A)", "搅拌转速(rpm
                         "电机温度(℃)",
                         "进水浊度(NTU)", "出水浊度(NTU)", "水温(℃)",
                         "压差(MPa)", "进水压力(MPa)", "出水压力(MPa)",
-                        "电箱温度(℃)", "电箱湿度(%RH)")
+                        "电箱温度(℃)", "电箱湿度(%RH)",
+                        # [2026-12-14 用户「只要填数字即可」「单位写到标题」]
+                        # 加药两格改纯数值（单位上移进表头）⇒ 归数值格。
+                        "加药瞬时流量(L/h)", "加药累计量(L)")
 XLSX_TEXT_HEADERS = ("时间", "模式", "搅拌状态", "瞬时流量", "正累计",
                      "DI(32位)", "DO(32位)")
 
@@ -9546,14 +9719,44 @@ def _check_ui_polish_static():
     # [2026-12-13 修空转断言] 原 `doseRow("累计"` 已改名「加药量」，且
     # 表达式里 `... or True` 把整条 check 变成恒真 ⇒ 等于没有门。改成
     # 锁现行标签与数据接线。
-    check("主页加药卡：三行（瞬时流量/平均流量/加药量，全名不折行）"
+    # [2026-12-14 加药卡显示改造] 平均流量行已删（两行：瞬时流量/加药量），
+    # 加药量绑历史锚定 doseAmount（缺键回落 doc.total 旧口径）。
+    check("主页加药卡：两行（瞬时流量/加药量，平均流量已删）"
           " + dosingflow 数据接线",
-          '"瞬时流量"' in src and '"平均流量"' in src
+          '"瞬时流量"' in src
           and 'doseRow("加药量"' in src
           and "function doseRow" in src
           and "refreshDosing" in src
           and 'store.get("dosingflow")' in src
-          and "fmtCum(doc.total)" in src, "")
+          and "(doc.doseAmount != null) ? doc.doseAmount : doc.total" in src,
+          "")
+    # [2026-12-14 加药量历史锚定三端同步] 前端无 doseAvg 残留 + doseAmount
+    # 接线；web model 有 dose_amount 字段；三端 proto 同字面键常量。
+    _dose_model_src = _read("model.py")
+    _dose_protos = {}
+    for _tag, _rel in (("网页端", os.path.join(WEBUI_DIR, "hsfweb",
+                                               "proto.py")),
+                       ("服务端", os.path.join(REPO, "HighSpeedFilter",
+                                               "server_py", "hsfsrv",
+                                               "proto.py")),
+                       ("桌面客户端", os.path.join(REPO, "HighSpeedFilter",
+                                                  "client_py", "hsfsrv_client",
+                                                  "proto.py"))):
+        try:
+            with open(_rel, "r", encoding="utf-8", errors="replace") as fh:
+                _dose_protos[_tag] = fh.read()
+        except OSError:
+            _dose_protos[_tag] = ""
+    check("加药量历史锚定：page00 无 doseAvg + 含 doseAmount；"
+          "model.py 含 dose_amount；三端 proto 同字面 doseAmount",
+          "doseAvg" not in src
+          and "doseAmount" in src
+          and "dose_amount" in _dose_model_src
+          and all('DF_KEY_DOSE_AMOUNT = "doseAmount"' in _s
+                  and 'DF_KEY_DOSE_AMOUNT_UNIT = "doseAmountUnit"' in _s
+                  for _s in _dose_protos.values()),
+          "缺=%s" % [k for k, v in _dose_protos.items()
+                     if 'DF_KEY_DOSE_AMOUNT = "doseAmount"' not in v])
     # [主界面卡片显隐 2026-12-05] 首页读 homeCardHidden，页 13 写同一键。
     check("主界面卡片显隐：首页按 homeCardHidden 隐藏 + 页 13 可勾选",
           "cardHidden[id]" in src and "loadCardHidden" in src
@@ -9747,9 +9950,9 @@ def _check_ui_polish_static():
           and 'text: "自动整定"' in _gp_body
           and "autoTuneRegulator(rid, nm, ref)" in _gp_body,
           "")
-    # [流量闭环自学习 2026-12-10 用户「阈值可以在远端设置」] 全局 PID 区内
-    # 增「流量闭环自学习」小节：跃迁阈值（**逐阀**——进水 m³/h / 加药
-    # L/min，0.1~100，缺省 1.0/0.3）+ 样本数只读提示；载荷 valveLearn
+    # [流量闭环自学习 2026-12-10；量纲 2026-12-15] 全局 PID 区内增
+    # 「流量闭环自学习」小节：跃迁阈值（**逐阀**——进水 m³/h / 加药
+    # L/h，0.1~100，缺省 1.0/0.3 原值口径）+ 样本数只读提示；载荷 valveLearn
     # 只带 jumpFlow（**不带 tables**，表是服务端学习产物）+ 回显
     # auto.valveLearn（逐阀映射与老服务端标量两种形状都收，缺键不误改）。
     _acv_body = _js_func_src(remote_src, "autoConfigValues")
@@ -9764,7 +9967,7 @@ def _check_ui_polish_static():
           and "已学样本" in remote_src
           and "learnJumps" in _gp_body
           and "dosingValve" in _gp_body
-          and "m³/h" in _gp_body and "L/min" in _gp_body,
+          and "m³/h" in _gp_body and "L/h" in _gp_body,
           "acv=%s" % (_acv_body is not None))
     # [2026-12-05 用户「自动循环模式里面怎么没有这些」] 循环实例卡同样要有
     # 调节阀控制：共用 buildValveControls、继承单模式、载荷/回显入库。
@@ -10024,6 +10227,17 @@ def _check_dosing_pump_static():
         check("计量泵最大频率 maxFreq：webui api.py 转发 + model.py 字段",
               "proto.DP_KEY_MAX_FREQ" in wapi
               and "proto.DP_KEY_MAX_FREQ" in wmodel, "")
+        # [加药量清零 2026-12-15] 危险钮 + confirm 二次确认 + op=2 转发
+        # （webui api.py 放行 {"op":2}：服务端插 0 基准行 + 锚定态复位，
+        # 不动 K24 仪表；三端 proto 同名常量已进上面 pairs）。
+        check("计量泵加药量清零：网页危险钮 + confirm + op=2 + api 转发",
+              'text: "加药量清零（危险）"' in src
+              and "btnDppReset.addEventListener" in src
+              and "async function resetDoseAmount" in src
+              and 'window.confirm("确定清零加药量累计？' in src
+              and "dosingPumpParamsWrite({ op: 2 })" in src
+              and "DOSING_PUMP_OP_RESET_DOSE" in wapi
+              and 'payload = {"op": op}' in wapi, "")
         # [2026-12-14 实锅] store.js KINDS 白名单漏 dosingpump ⇒ hub 推的
         # 事件全被 applyEvent 丢弃 ⇒ 首页加药卡「加药计量泵」行永远 '--'，
         # 而 /api/state 里数据正常（本段静态锁住，防再次漏登记）。
@@ -10072,6 +10286,41 @@ def _check_dosing_pump_static():
                   "openDppPopup" in _p00 and "refreshDppPopup" in _p00
                   and "dppSend" in _p00
                   and "dosingPumpControl" in _p00, "")
+            # [2026-12-17 加药弹层支持自动] 自动回显/提交分路/闸三组静态守卫
+            # （与桌面 §23-D1~D7 同源口径）：
+            # ① 回显 openDppPopup 走 configGet 取当前子模式 dosingValve；
+            # ② 提交分路：自动 dppSendAuto → configSet auto 节
+            #    runtimeValveControl.dosingValve（flow→flowSet / fixed→openPct），
+            #    手动仍 dosingPumpControl(0x0126) dutyPct；
+            # ③ 自动模式滑块/微调框按「已连接+管理员」开闸（不能拿
+            #    controlBlockedReason 灰——它对自动模式恒有原因，会把热改
+            #    入口永远灰死，与桌面 _refresh_dpp_popup 同步修）。
+            check("主页加药弹层自动回显：openDppPopup configGet 取当前子模式"
+                  " dosingValve → dppFillFromVc",
+                  "function dppFillFromVc" in _p00
+                  and "((dppModes[dppMid] || {}).valveControl || {})"
+                      ".dosingValve" in _p00
+                  and "dppFillFromVc(dppVc)" in _p00
+                  and 'vc.mode === "flow"' in _p00, "")
+            check("主页加药弹层自动提交：dppSendAuto → configSet auto 节 "
+                  "runtimeValveControl.dosingValve（flow/fixed 两档）",
+                  "function dppSendAuto" in _p00
+                  and 'section: "auto",' in _p00
+                  and "runtimeValveControl: { dosingValve: vc }" in _p00
+                  and 'mode: "flow", flowSet: fl' in _p00
+                  and 'mode: "fixed", openPct: raw' in _p00
+                  and "dppSendAuto(payload, verb)" in _p00, "")
+            check("主页加药弹层手动仍走 0x0126：dppSend 无 mode 键 → "
+                  "dosingPumpControl dutyPct",
+                  "HSF.api.dosingPumpControl(payload)" in _p00
+                  and "dppSend(fmIsAuto() ? dppMakeAutoVc(dppPct)"
+                      " : { dutyPct: dppPct }," in _p00, "")
+            check("主页加药弹层自动闸：滑块/微调框按已连接+管理员开闸"
+                  "（不被 controlBlockedReason 恒因灰死）",
+                  "var dppLinkReady" in _p00
+                  and "PERM.ACCOUNT_ADMIN" in _p00
+                  and "dpSlider.disabled = !dppCan" in _p00
+                  and "立即生效不停机" in _p00, "")
         check("hub.py GLOBAL_TOPICS 常驻订阅计量泵状态主题",
               "TOPIC_DOSING_PUMP_STATUS" in hub
               and _re.search(r"GLOBAL_TOPICS\s*=\s*\(([^)]*)\)", hub)
@@ -10079,6 +10328,49 @@ def _check_dosing_pump_static():
               and "TOPIC_DOSING_PUMP_STATUS"
               in _re.search(r"GLOBAL_TOPICS\s*=\s*\(([^)]*)\)", hub).group(1),
               "")
+        # [长期累计 cfg 持久化 2026-12-15] 0x0127 三端 proto 逐值 +
+        # 网页端数据存储卡运行统计（读数/产水清洗各自清零）+ api 转发。
+        try:
+            _sp = open(os.path.join(REPO, "HighSpeedFilter", "server_py",
+                                    "hsfsrv", "proto.py"),
+                       "r", encoding="utf-8").read()
+        except OSError:
+            _sp = ""
+        spairs = (
+            ("CMD_STAT_TOTALS", "0x0127"),
+            ("STAT_TOTALS_OP_READ", "0"),
+            ("STAT_TOTALS_OP_CLEAR_PRODUCE", "1"),
+            ("STAT_TOTALS_OP_CLEAR_CLEAN", "2"),
+            ("STAT_KEY_PRODUCE_TOTAL", '"produceTotal"'),
+            ("STAT_KEY_CLEAN_TOTAL", '"cleanTotal"'),
+        )
+        _bad_st = []
+        for name, want in spairs:
+            if _val(_sp, name) != want or _val(wp, name) != want \
+                    or _val(cp, name) != want:
+                _bad_st.append("%s(srv=%s web=%s cli=%s)"
+                               % (name, _val(_sp, name), _val(wp, name),
+                                  _val(cp, name)))
+        check("0x0127 长期累计三端 proto 逐值（CMD/op/键名）",
+              not _bad_st, "；".join(_bad_st[:4]))
+        check("网页数据存储卡：运行统计三值 + 产水/清洗清零钮 + confirm",
+              'text: "产水量清零（危险）"' in src
+              and 'text: "清洗量清零（危险）"' in src
+              and "async function resetStatTotal" in src
+              and "HSF.api.statTotalsWrite" in src
+              and "HSF.api.statTotalsGet" in src
+              and "btnStatProdReset" in src
+              and "btnStatCleanReset" in src
+              and "window.confirm" in src
+              and "cfgControls.push(stEnable.cb, stPath, stSample, stTrigger, "
+                  "stMax," in src, "")
+        check("webui api.py 0x0127 路由（GET 读 / POST 清零，管理员闸）",
+              "/api/stat-totals" in wapi
+              and "_stat_totals_get" in wapi
+              and "_stat_totals_write" in wapi
+              and "STAT_TOTALS_OP_CLEAR_PRODUCE" in wapi
+              and "STAT_TOTALS_OP_CLEAR_CLEAN" in wapi
+              and "PERM_ACCOUNT_ADMIN" in wapi, "")
         # [2026-12-14 实机「主界面多卡无数据」] 首页遥测主题全部常驻订阅：
         # 用户停在设置等别的页时，页面主题退订 ⇒ 服务端停推 ⇒ 回主页前
         # 首页卡片无数据（板端日志实证退订 0x10001 等三主题）。首页是
@@ -10091,6 +10383,99 @@ def _check_dosing_pump_static():
                   "TOPIC_FLOWMETER_STATUS", "TOPIC_TURBIDITY_STATUS",
                   "TOPIC_PUMP_STATUS", "TOPIC_DIGITAL_STATUS",
                   "TOPIC_VALVE_STATUS", "TOPIC_DOSING_FLOW_STATUS")), "")
+
+
+def _check_filter_card_static():
+    """静态断言：首页「过滤」卡可点弹进水调节阀参数浮层（2026-12-17 规格四）。
+
+    [为什么静态] 纯前端接线（fmCard click + 页面内 modal + 提交载荷形状），
+    协议级段打的是 HTTP API，看不到网页端拼了什么；`node --check` 只保语法。
+    本段读源码钉住：① fmCard 建好后才 addEventListener（提前引用 ReferenceError
+    整页崩，doseCard 实锅同款）；② modal 用页面内 div.reg-shade/reg-panel，
+    不开 window.open/新 tab（kiosk 不抬任务栏）；③ 自动提交走 runtimeValveControl
+    热改载荷；④ 手动 fixed 走现有 smart-valve control HTTP 端点。
+    """
+    js_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                           "page00_home.js")
+    with Section("首页过滤卡：点击弹进水调节阀参数浮层（静态接线 2026-12-17）"):
+        try:
+            with open(js_path, "r", encoding="utf-8") as fp:
+                js = fp.read()
+        except OSError as exc:
+            check("page00_home.js 可读（过滤卡浮层）", False, "%s" % exc)
+            return
+        check("过滤卡 fmCard 建好后挂 click → openFmPopup（提前引用会整页崩）",
+              "var fmCard = HSF.el(" in js
+              and js.find("fmCard.addEventListener(\"click\"") > js.find(
+                  "var fmCard = HSF.el(")
+              and "openFmPopup()" in js, "")
+        check("浮层是页面内 modal（div.fm-shade.hidden + div.fm-panel，"
+              "复用 reg-shade/reg-panel），不开新窗口/新 tab",
+              "div.reg-shade.hidden.fm-shade" in js
+              and "div.reg-panel.fm-panel" in js
+              and "document.body.appendChild(fmShade)" in js
+              and "window.open(" not in js, "")
+        check("方式下拉 fixed/flow + 开度/流量输入 + 确定 + 状态行齐全",
+              'text: "固定开合度"' in js and 'text: "流量闭环"' in js
+              and "fmOpen" in js and "fmFlow" in js
+              and "fmOk" in js and "fmStatus" in js, "")
+        check("自动提交走 runtimeValveControl 热改载荷"
+              "（section=auto，inletValve 三键）",
+              'section: "auto"' in js
+              and "runtimeValveControl: { inletValve: vc }" in js
+              and "openPct: openPct" in js and "flowSet: flowSet" in js, "")
+        check("手动 fixed 走现有 smartValveControl HTTP 端点（0x011E）+ "
+              "权限闸（DEVICE_CONTROL / ACCOUNT_ADMIN）",
+              "HSF.api.smartValveControl({ index: 0, pos: openPct })" in js
+              and "PERM.DEVICE_CONTROL" in js
+              and "PERM.ACCOUNT_ADMIN" in js, "")
+        check("三态终态反馈（正在…/成功/失败/超时）落状态行",
+              '"正在提交…"' in js and '"成功："' in js
+              and '"失败："' in js and '"超时：未收到服务端应答"' in js, "")
+
+
+def _check_valve_disabled_hide_static():
+    """静态断言：page07.js 对被禁用的进水/加药调节阀隐藏卡片（2026-12-15）。
+
+    [规格] 服务端停用某台时只发 text="已停用"（无独立 disabled 键；DV 走
+    顶层键、SV 走 s{i}_ 前缀，model.apply 后落到 items[i].text）；网页端
+    按该文本隐藏卡片，重新启用后文本变化 ⇒ 下一拍自然显示回来。本段纯
+    静态读源码（与同族静态段同款），不依赖浏览器/服务端。
+    """
+    js_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "js", "pages",
+                           "page07.js")
+    with Section("电动球阀页：停用进水/加药调节阀隐藏卡片（静态）"):
+        try:
+            with open(js_path, "r", encoding="utf-8") as fp:
+                js = fp.read()
+        except OSError as exc:
+            check("page07.js 可读（停用隐藏）", False, "%s" % exc)
+            return
+        # ① 判据函数：统一 text==="已停用"，不扩大协议面（无 disabled 键）。
+        check("page07.js 停用判据函数 isDisabledItem（text === 已停用）",
+              "function isDisabledItem(" in js
+              and 'String(item.text || "") === "已停用"' in js, "")
+        # ② 智能执行器：逐卡按 text 隐藏（不移除 DOM，重新启用自然回来）。
+        check("page07.js 智能执行器逐卡 toggle hidden（停用台隐藏卡片）",
+              'svCards[i].root.classList.toggle("hidden", off)' in js
+              and "var off = isDisabledItem(svItem)" in js, "")
+        check("page07.js 智能执行器全停用 ⇒ 整块 hidden（不留空架子）",
+              'svSection.classList.toggle("hidden", shown === 0)' in js, "")
+        # ③ 加药调节阀：整块按 text 隐藏。
+        check("page07.js 加药调节阀整块 toggle hidden（停用时隐藏卡片）",
+              'dvSection.classList.toggle("hidden", off)' in js
+              and "var off = isDisabledItem(item)" in js, "")
+        # ④ .hidden 全局定义 = display:none !important（隐藏真生效，不是空 class）。
+        css_path = os.path.join(WEBUI_DIR, "hsfweb", "static", "css",
+                                "theme.css")
+        try:
+            with open(css_path, "r", encoding="utf-8") as fp:
+                css = fp.read()
+        except OSError as exc:
+            check("theme.css 可读（.hidden 定义）", False, "%s" % exc)
+            return
+        check("theme.css .hidden = display:none !important（隐藏生效）",
+              ".hidden { display: none !important; }" in css, "")
 
 
 def _check_cum_decimals_static():
@@ -10430,6 +10815,12 @@ def sec_static():
     _check_auto_dosing_stir_pump_static()
     # [计量泵 2026-12-12] 纯前端静态接线 + 三端 proto 常量逐值 ⇒ 静态段先跑。
     _check_dosing_pump_static()
+    # [停用隐藏 2026-12-15] 电动球阀页按 text="已停用" 隐藏进水/加药
+    # 调节阀卡片（纯前端静态接线）⇒ 静态段先跑。
+    _check_valve_disabled_hide_static()
+    # [过滤卡浮层 2026-12-17] 首页过滤卡点击弹进水调节阀参数浮层（纯前端
+    # 静态接线：fmCard click + 页面内 modal + runtimeValveControl 载荷）。
+    _check_filter_card_static()
     # [累计显示小数位 2026-12-02] 纯前端本机偏好（服务端/协议不加键）⇒
     # 静态段先锁接线；真浏览器端到端另见 sec_cum_decimals（只 PY6200）。
     _check_cum_decimals_static()
@@ -12536,6 +12927,8 @@ def sec_landing(ctx, token):
 # ============================================================================
 
 def run_end(args, owned):
+    # [自发端口] py 端换空闲口（6201+）跑时 tag 仍记「PY6200」——大量只在
+    # PY 端跑的段靠它分流；换口只为绕开常驻 6200 的会话/限流，不换口径。
     tag = "C6100" if args.server_port == 6100 else "PY6200"
     _end[0] = tag
     print("=" * 64)
@@ -12625,6 +13018,9 @@ def run_end(args, owned):
     sec_vfd(ctx)
     sec_vfd_preset(ctx)
     sec_cycle_order_gate(ctx)
+    # [禁用设备过滤 2026-12-18] 紧随自动循环静态段（同是启动设备多选面）：
+    # 静态接线 + node 直跑两端都跑（读源码/跑函数，与上游无关）。
+    sec_auto_devices_disabled(ctx)
     sec_auto_produce(ctx)
     sec_auto_select(ctx)
     sec_estop(ctx)
@@ -12680,15 +13076,23 @@ def main():
     parser = argparse.ArgumentParser(
         description="webui 全功能协议级验收（两端各跑一遍）")
     parser.add_argument("--server-port", default="both",
-                        choices=("6100", "6200", "both"),
                         help="上游服务端口：6100=C sim（bin/HsfServer.exe "
-                             "--sim）+ 常驻 webui(8080)；6200=自起 py sim + "
+                             "--sim）+ 常驻 webui(8080)；6200（或 6201+ 空闲"
+                             " py 端口，自起隔离临时程序根）=py sim + "
                              "自起 webui(8081)；both=两端各跑一遍（缺省）")
     parser.add_argument("--web-port", type=int, default=0,
                         help="网页端口覆盖（缺省：6100→8080 / 6200→8081）")
     args = parser.parse_args()
-    ports = ([6100, 6200] if args.server_port == "both"
-             else [int(args.server_port)])
+    if args.server_port == "both":
+        ports = [6100, 6200]
+    else:
+        try:
+            _sp = int(args.server_port)
+        except ValueError:
+            parser.error("--server-port 需要 6100/6200/6201+/both")
+        if _sp != 6100 and not (6200 <= _sp <= 6299):
+            parser.error("--server-port py 端口需在 6200~6299（或 6100）")
+        ports = [_sp]
 
     owned = Owned()
     t0 = time.time()
@@ -12707,6 +13111,9 @@ def main():
             sub = argparse.Namespace(
                 server_port=port,
                 web_port=(args.web_port or (8080 if port == 6100 else 8081)))
+            if port != 6100 and port != 6200 and not args.web_port:
+                # [自发 port] 不与常驻 6200 那套的 8081 抢口
+                sub.web_port = free_port(8081)
             try:
                 started = run_end(sub, owned)
             except Exception as exc:                        # noqa: BLE001

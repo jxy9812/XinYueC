@@ -595,6 +595,34 @@ def _qt_session(args, state):
     app.setApplicationName("HsfClientPy")
     if state is not None:
         state["app"] = app
+    # [顶层窗 Show 追踪（取证钩子，默认关）2026-12-18] 「运行期闪一下就
+    # 关的小窗（只有标题栏没内容）」存活期短于任何外部采样（xwininfo/截图
+    # 都抓不到）⇒ 只能在 Qt 事件层抓：记录全部顶层窗（isWindow）的
+    # QEvent.Show——类名/几何/flags/标题/单调时刻。上次（2026-12-09）就靠
+    # 它一条日志定案 ValveControlEditor 的孤儿 wrap；默认零开销。
+    # 注意：函数体内 class 基类（QObject）的 import 必须在 class 定义之前。
+    if os.environ.get("HSF_WINDOW_TRACE"):
+        from PyQt5.QtCore import QEvent, QObject
+
+        class _WindowTrace(QObject):
+            def eventFilter(self, obj, event):
+                if event.type() == QEvent.Show:
+                    try:
+                        if obj.isWindow():
+                            g = obj.geometry()
+                            print(
+                                "[wintrace] SHOW %s geom=%dx%d%+d%+d "
+                                "flags=0x%x title=%r t=%.3f"
+                                % (type(obj).__name__, g.width(), g.height(),
+                                   g.x(), g.y(), int(obj.windowFlags()),
+                                   obj.windowTitle(), time.monotonic()),
+                                file=sys.stderr, flush=True)
+                    except Exception:                       # noqa: BLE001
+                        pass
+                return False
+
+        _win_trace = _WindowTrace(app)
+        app.installEventFilter(_win_trace)
     # [200x35 带框窗根治 2026-12-08] 板端 xwininfo 实锤：启动 ~2.1s
     # （登录完成同刻）反复冒出 WM_CLASS=HsfClientPy、_NET_WM_WINDOW_TYPE=
     # NORMAL、无 WM_NAME、200x35 的独立窗——是 Qt/QApplication 的 tooltip
@@ -801,7 +829,11 @@ def _qt_session(args, state):
     if fatal:
         _teardown(app, win, bridge, None, headless)
         del win, bridge
-        state["quit"] = True
+        # [2026-12-14 实锅] state 守卫与 597/872 同款——普通 GUI 会话
+        # state=None（_qt_session(args, None)），登录致命失败（如 --auto
+        # 连接超时）走到这里直接 TypeError 崩进程，而不是干净退出。
+        if state is not None:
+            state["quit"] = True
         return code
 
     # [所有界面启动期建完 2026-12-09 用户「进入后不会因加载再卡」]

@@ -203,6 +203,13 @@
     dosingPumpControl: function (payload) {
       return request("POST", "/api/dosing-pump/control", payload);
     },
+    /* [长期累计 2026-12-15] 0x0127 转发：读三值 / 清产水量 / 清清洗量。 */
+    statTotalsGet: function () {
+      return request("GET", "/api/stat-totals");
+    },
+    statTotalsWrite: function (payload) {
+      return request("POST", "/api/stat-totals", payload);
+    },
     /* [K24 参数 2026-12-13] 0x0122 转发（op=1~7；写=PERM_DEVICE_CONTROL）。 */
     dosingFlowControl: function (payload) {
       return request("POST", "/api/dosing-flow/control", payload);

@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
 """加药计量泵（雷德西浦）服务端回归（2026-12-12）。
 
+[2026-12-15 单位口径] 泵最大流量配置(max_flow_lpm 键名沿用)数值实为
+L/h；2026-12-15 flowSet 改 L/h 同量纲，公式 raw=flowSet/maxFlow×maxFreq
+（60 倍取消）。D 段 flowSet 取 5/4 L/h，raw 期望值 90/72。
+
 [测什么]
   A. 配置面：dosing_pump 节缺省（路 A/站 9/1000/max 10.0）/ load 缺节=
      缺省 / 非法值逐键回缺省（max 严格 0.1~1000，0 回缺省）/ save 往返 /
@@ -127,11 +131,11 @@ def section_a_config():
         check("A6 device_guard 含 dosing_pump 且缺省 false",
               "dosing_pump" in proto.DEVICE_GUARD_DEVICE_KEYS
               and cfg.device_guard["dosing_pump"]["stop"] is False, "")
-        # [A7 同总线站号唯一 2026-12-12] 计量泵与变频器同在路 A ⇒ 站号
+        # [A7 同总线站号唯一 2026-12-12] 计量泵与变频器同在路 A → 站号
         # 重复必须被 serial_unit_conflicts 检出（远端 SET 整包拒的基础）。
         cfg.dosing_pump_unit = 2          # 与 vfd 同路 A 同站号
         conflicts = cfg.serial_unit_conflicts()
-        check("A7 计量泵与变频器同路同站号 ⇒ 冲突检出",
+        check("A7 计量泵与变频器同路同站号 → 冲突检出",
               bool(conflicts)
               and any("dosing_pump" in c for c in conflicts),
               "%s" % (conflicts,))
@@ -320,7 +324,7 @@ async def _c_e2e(base, log, errors):
         c.pump(1.5)
         seen["c5"] = any(t == proto.TOPIC_DOSING_PUMP_STATUS
                          for (t, _d, _ts) in c.publishes)
-        # C6 手动控制（0x0126）：频率滑块 dutyPct=25 ⇒ 虚拟 0x0002=50 raw
+        # C6 手动控制（0x0126）：频率滑块 dutyPct=25 → 虚拟 0x0002=50 raw
         r = c.request(proto.CMD_DOSING_PUMP_CONTROL,
                       bson.encode({proto.DP_KEY_DUTY_PCT: 25}), wait=6.0)
         doc = r[1] if r else {}
@@ -421,13 +425,14 @@ def section_c_e2e():
 # ===========================================================================
 
 async def _d_branch(base, log, errors, *, flow_enabled, with_valve,
-                    flow_online=True, flow_set=5.0, max_flow=10.0):
+                    flow_online=True, flow_set=5.0,
+                    max_flow=10.0):
     """跑一个分支：返回 (泵频率 raw, 泵使能, 阀目标 raw)。"""
     cfg, business, server = await _spin(base, log)
     cfg.enable_dosing_flow = flow_enabled
     cfg.dosing_pump_max_flow_lpm = max_flow
     # [启用但离线 2026-12-12] 用户口径的"离线"分支：采集开关仍 true，
-    # 只是读不到数据。把 poll 换成持续失败 ⇒ 3 拍后 online=False。
+    # 只是读不到数据。把 poll 换成持续失败 → 3 拍后 online=False。
     if flow_online is False:
         async def _offline_poll(_now_ms):
             raise modbus.ModbusError("测试注入：加药流量计离线")
@@ -498,15 +503,16 @@ async def _d_branch(base, log, errors, *, flow_enabled, with_valve,
 
 def section_d_branches():
     print("D. 自动模式闭环三分支（读虚拟模型寄存器真值）")
-    # D1：流量计在线 → 泵公式给频（flowSet=5/max=10 → 90 raw=50%，180=100%），
+    # D1：流量计在线 → 泵公式给频（flowSet=5 L/h，maxFlow=10 L/h →
+    #     90 raw=50%，180=100%），
     #     阀由 PID 管（本分支不强制全开）。
     base = tempfile.mkdtemp(prefix="hsf_dp_d1_")
     log, errors = [], []
     try:
         res = _run(_d_branch(base, log, errors, flow_enabled=True,
-                             with_valve=True, flow_set=5.0))
+                             with_valve=True))
         regs = res["pump_regs"]
-        check("D1 流量计在线：泵频率公式 5/10*180=90 raw（真值）",
+        check("D1 流量计在线：泵频率公式 5/10×180=90 raw（同量纲真值）",
               regs[2] == 90, "regs=%r" % (regs,))
         check("D1 泵使能真写 1", regs[3] == 1, "regs=%r" % (regs,))
         check("D1 sim 无异常", not errors, "%s" % (errors[:1],))
@@ -520,9 +526,9 @@ def section_d_branches():
     log, errors = [], []
     try:
         res = _run(_d_branch(base, log, errors, flow_enabled=False,
-                             with_valve=True, flow_set=5.0))
+                             with_valve=True))
         regs = res["pump_regs"]
-        check("D2 流量计禁用：泵频率仍按公式 90 raw（真值）",
+        check("D2 流量计禁用：泵频率仍按公式 90 raw（真值，同量纲）",
               regs[2] == 90, "regs=%r" % (regs,))
         check("D2 加药阀全开 100%（target_pct=100）",
               abs(res.get("valve_target", -1) - 100.0) < 0.01,
@@ -534,15 +540,14 @@ def section_d_branches():
         shutil.rmtree(base, ignore_errors=True)
 
     # D4：[用户口径"离线"分支] 流量计**启用但离线** + 配阀
-    #     ⇒ 泵仍按公式给频、阀全开（与禁用分支同处置，不能用"没数据"当在线）。
+    #     → 泵仍按公式给频、阀全开（与禁用分支同处置，不能用"没数据"当在线）。
     base = tempfile.mkdtemp(prefix="hsf_dp_d4_")
     log, errors = [], []
     try:
         res = _run(_d_branch(base, log, errors, flow_enabled=True,
-                             with_valve=True, flow_online=False,
-                             flow_set=5.0))
+                             with_valve=True, flow_online=False))
         regs = res["pump_regs"]
-        check("D4 流量计启用但离线：泵频率按公式 90 raw（真值）",
+        check("D4 流量计启用但离线：泵频率按公式 90 raw（真值，同量纲）",
               regs[2] == 90, "regs=%r" % (regs,))
         check("D4 加药阀全开 100%（离线按不可用处置）",
               abs(res.get("valve_target", -1) - 100.0) < 0.01,
@@ -558,10 +563,11 @@ def section_d_branches():
     log, errors = [], []
     try:
         res = _run(_d_branch(base, log, errors, flow_enabled=False,
-                             with_valve=False, flow_set=4.0,
+                             with_valve=False,
+                             flow_set=4.0,
                              max_flow=10.0))
         regs = res["pump_regs"]
-        check("D3 无阀：泵频率公式 4/10*180=72 raw（真值）",
+        check("D3 无阀：泵频率公式 4/10×180=72 raw（同量纲真值）",
               regs[2] == 72, "regs=%r" % (regs,))
         check("D3 sim 无异常", not errors, "%s" % (errors[:1],))
     except Exception as exc:                            # noqa: BLE001

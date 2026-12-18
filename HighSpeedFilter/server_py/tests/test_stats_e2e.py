@@ -277,7 +277,57 @@ def _scenario(business, server, results):
           "p %.3f→%.3f c %.3f→%.3f" % (p8a, p8b, c8a, c8b))
     stop()
     sleep_keepalive(1.2)
-    # 重启恢复的期望值取 FE8 结束后的真实累计（历史行也已写到这里）。
+
+    # ---- FE9 自动运行中清零（0x0127）+ 继续累计（2026-12-15 补洞）----
+    # 单元层（test_stat_totals_persist D6）已锁 clear_* 的零点对齐；这里走
+    # **真协议 + 真 sim + 真自动序列**：产水运行中清产水量 ⇒ 立即读回 0、
+    # 清洗量不动；之后继续产水 ⇒ 从 0 起算照常涨；停止后 cfg runtime ==
+    # 清零后的新值（重启恢复源）。
+    # [FE8 后先复位] FE8 的 produce 实例 statMode=clean 且 stop() 留了暂停态
+    # （root=auto）⇒ 不清暂停记忆/不改配置时 start("produce") 会被判续跑
+    # 旧实例（归 clean）→ 产水量永远不涨。这里复位（清暂停记忆 + 清锁）
+    # 并把 produce 模式归还"产水"归属（auto.modes.produce 缺省 = produce）。
+    step("FE9 自动运行中 0x0127 清产水量（真协议）")
+    c.request(proto.CMD_AUTO_CONTROL,
+              bson.encode({"op": proto.AUTO_OP_RESET}))
+    time.sleep(0.4)
+    # 先把产水量跑出一点非零（FE1 已累计 >0，先确认）。
+    p_pre, c_pre = _totals(business)
+    check("FE9a 清零前置：产水量非零（FE1 已累计）",
+          p_pre > 0.001, "p=%.4f c=%.4f" % (p_pre, c_pre))
+    st = start("produce")
+    check("FE9b 产水运行中", st.get(proto.KEY_AUTO_PHASE) == "running",
+          "%r" % st)
+    sleep_keepalive(2.0)
+    r = c.request(proto.CMD_STAT_TOTALS,
+                  bson.encode({"op": proto.STAT_TOTALS_OP_CLEAR_PRODUCE}))
+    doc = (r[1] if r else {}) or {}
+    _p_resp = doc.get(proto.STAT_KEY_PRODUCE_TOTAL)
+    check("FE9c 运行中 0x0127 op=1 清产水 ok=true + 应答即 0",
+          doc.get("ok") is True
+          and isinstance(_p_resp, (int, float)) and abs(float(_p_resp)) < 1e-9,
+          "%r" % (doc,))
+    _c_resp = doc.get(proto.STAT_KEY_CLEAN_TOTAL)
+    check("FE9d 只清目标项：清洗量未动",
+          isinstance(_c_resp, (int, float))
+          and abs(float(_c_resp) - c_pre) < 0.02,
+          "doc.clean=%r c_pre=%.4f" % (_c_resp, c_pre))
+    # 清零后立刻读控制器累计（运行段已对齐零点 → 不再补旧差值）。
+    p_c0, _c0 = _totals(business)
+    check("FE9e 清零后立刻读 = 0（不把清零前 105-100 补回来）",
+          abs(p_c0) <= 0.002, "p=%.5f" % p_c0)
+    # 继续产水 ⇒ 新累积从 0 起算（能看到增长）
+    sleep_keepalive(5.0)
+    p_c1, _c1 = _totals(business)
+    check("FE9f 清零后新增量照常累计（从 0 起算 > 0）",
+          p_c1 > p_c0 + 0.001, "%.5f → %.5f" % (p_c0, p_c1))
+    _cfg_p = business.cfg.produce_total_m3()
+    check("FE9g 清零后 cfg runtime 写的是新累计（≈内存值）",
+          _cfg_p is not None and abs(float(_cfg_p) - p_c1) <= 0.05,
+          "cfg=%r mem=%.4f" % (_cfg_p, p_c1))
+    stop()
+    sleep_keepalive(1.2)
+    # 重启恢复的期望值取 FE9 结束后的真实累计（历史行也已写到这里）。
     p_end, c_end = _totals(business)
     results["p_final"] = p_end
     results["c_final"] = c_end

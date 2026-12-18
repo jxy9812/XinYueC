@@ -1688,14 +1688,22 @@ class VirtualDosingFlowMeter(object):
 
     # ---- 寄存器视图 ----
     def _regs(self):
-        """组装 0x0000~0x0019 全量寄存器视图（read 按地址截取）。"""
+        """组装 0x0000~0x0019 全量寄存器视图（read 按地址截取）。
+
+        [2026-12-15 用户「K24 要根据读取的单位来」] 流速两处（avg/inst）
+        按仪表自身 time_unit 表达：分钟档（0x0019=0）= 基准 L/min；小时档
+        （=1）同一物理流速 ×60 上报（模拟真实 K24——寄存器值随仪表设置
+        的单位变化）。内部 instant/_dose 保持 L/min 口径（累计积分不受
+        单位影响）。服务端 devices 解析侧按 time_unit 解读，两侧自洽。
+        """
         self._advance()
         ts = int(self._ts0 + self._elapsed_s) & 0xFFFFFFFF
         dose = int(round(self._dose * 1000.0)) & 0xFFFFFFFF
         shift = int(round(self._shift * 1000.0)) & 0xFFFFFFFF
         total = int(round(self._total * 1000.0)) & 0xFFFFFFFF
-        avg = int(round(self.instant * 100.0)) & 0xFFFFFFFF
-        inst = int(round(self.instant * 100.0)) & 0xFFFFFFFF
+        _unit_mul = 60.0 if int(self._time_unit) == 1 else 1.0
+        avg = int(round(self.instant * _unit_mul * 100.0)) & 0xFFFFFFFF
+        inst = int(round(self.instant * _unit_mul * 100.0)) & 0xFFFFFFFF
 
         def w32(v):
             return ((v >> 16) & 0xFFFF, v & 0xFFFF)

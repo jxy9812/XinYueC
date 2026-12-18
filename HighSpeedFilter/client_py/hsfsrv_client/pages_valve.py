@@ -1379,8 +1379,15 @@ class ValvePage(Page):
         self._smart_count = 0
         self._smart_cols = 0
 
-    def _smart_rebuild(self, count):
-        """按台数重建区块（台数变化是配置级事件，整块重建最不易漏）。"""
+    def _smart_rebuild(self, count, indexes=None):
+        """按台数重建区块（台数变化是配置级事件，整块重建最不易漏）。
+
+        :param count: 可见台数（停用台已过滤，_smart_count 语义 = 建卡数）。
+        :param indexes: 实际要建卡的**原始 item 下标**列表（停用台被剔除后
+            剩余台的下标可能不连续，如 0 停用、剩 1）。缺省 None = 0..count-1
+            （兼容未传的调用）。卡以原始下标为键，保证遥测落地与控制下发
+            （CMD_SMART_VALVE_CONTROL 的 index）都对准同一台设备。
+        """
         self._smart_teardown()
         host = QWidget()
         lay = QVBoxLayout(host)
@@ -1401,10 +1408,12 @@ class ValvePage(Page):
         self._smart_grid = grid
         self._smart_count = count
         self.smart_cards = {}
-        for index in range(count):
+        if indexes is None:
+            indexes = list(range(count))
+        for card_pos, index in enumerate(indexes):
             card = SmartValveCard(index, self._request_position)
-            grid.addWidget(card, index // self.SMART_VALVE_COLUMNS,
-                           index % self.SMART_VALVE_COLUMNS)
+            grid.addWidget(card, card_pos // self.SMART_VALVE_COLUMNS,
+                           card_pos % self.SMART_VALVE_COLUMNS)
             self.smart_cards[index] = card
         self._smart_cols = 0
         self._smart_adapt_columns()
@@ -1413,13 +1422,23 @@ class ValvePage(Page):
         """从 model 读最新快照：台数变了重建区块，逐卡落地状态。"""
         st = self._smart_state()
         items = dict(st.items) if st is not None else {}
+        # [停用隐藏 2026-12-15] 服务端停用某台时发 s{i}_text="已停用"（无独立
+        # disabled 键，SV 走 s{i}_ 前缀）；过滤掉停用台再建卡——避免停用台
+        # 占位，重新启用后 text 变化 ⇒ keys 变化自然重建回来。
+        items = {i: v for i, v in items.items()
+                 if str(v.get("text") or "") != "已停用"}
         if not items:
-            # 没有数据 = 服务端 0 台（或没装配）：区块整块不出现。
+            # 没有数据 = 服务端 0 台（或没装配/全停用）：区块整块不出现。
             self._smart_teardown()
             return
-        if (st.count != self._smart_count
+        # 建卡数取**过滤后**的台数（不拿 st.count 建出停用台的空卡）；
+        # _smart_count 语义仍是"当前建卡数"。
+        n = len(items)
+        if (n != self._smart_count
                 or set(self.smart_cards) != set(items)):
-            self._smart_rebuild(st.count)
+            # 传原始下标（停用台剔除后可能不连续，如 0 停、剩 1）——卡的
+            # 字典键与下发 index 都必须是原始下标，不能拿 0..n-1 顶替。
+            self._smart_rebuild(n, sorted(items))
         self._smart_apply_cards(items)
 
     def _smart_apply_cards(self, items):
@@ -1496,6 +1515,12 @@ class ValvePage(Page):
         st = self._dosing_state()
         if st is None or not st.updated_ms:
             # 一帧都没收到 = 服务端没装配加药阀（或老服务端）：整块不出现。
+            self._dosing_teardown()
+            return
+        # [停用隐藏 2026-12-15] 服务端停用该阀时发 text="已停用"（无独立
+        # disabled 键，DV 走顶层键）；隐藏整块。重新启用后 text 变化 ⇒
+        # 下一帧自然建回卡片。
+        if st.text == "已停用":
             self._dosing_teardown()
             return
         if self.dosing_section is None or self.dosing_card is None:

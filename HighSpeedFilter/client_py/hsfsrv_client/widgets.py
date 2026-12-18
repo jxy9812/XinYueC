@@ -627,12 +627,12 @@ class RemainDial(QWidget):
 
     @staticmethod
     def fmt_ms(ms):
-        """时长 → 「mm:ss」/「H:mm:ss」（表盘中央，短、定宽好读）。"""
+        """时长 → 「mm:ss」/「H:mm」（表盘中央，短、定宽好读；≥1h 只显示时:分，避免压边框）。"""
         secs = max(0, int(ms or 0) // 1000)
         hours, rem = divmod(secs, 3600)
         minutes, seconds = divmod(rem, 60)
         if hours:
-            return "%d:%02d:%02d" % (hours, minutes, seconds)
+            return "%d:%02d" % (hours, minutes)
         return "%02d:%02d" % (minutes, seconds)
 
     # ---- 绘制 ----

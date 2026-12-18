@@ -1209,6 +1209,172 @@ def test_precondition_order_fault_before_estop():
     check("只剩急停锁存时报急停", (not ok) and "急停" in why, why)
 
 
+def test_drain_and_stir_single_mode_full_cycle():
+    """放水模式 / 搅拌模式**单模式**全流程（2026-12-15 补洞）。
+
+    [用户口径] 「三子模式（产水/反洗/顺洗）+ 放水/搅拌 + 组合循环「自动」
+    全流程：启动→阀相→泵相→运行→停止→暂停续跑→复位」。
+    此前 `test_auto_drain_mode.py` 只覆盖**配置面**（能配/能存/能选），
+    放水/搅拌的**运行序列**（阀相→泵相→运行→停止→续跑）没有用例。
+    两者都是普通单模式（同一序列状态机），本段用真协议 + 假设备走一遍：
+      · 放水：阀4 + 进水泵 + 搅拌 → 阀相（只开阀4）→ 泵相开泵/变频器 →
+        运行 → 停止（全停）→ 再启动（暂停续跑，仍同模式）→ 复位；
+      · 搅拌：只搅拌泵（无阀）→ 阀相立即过（目标表为空）→ 泵相起变频器 →
+        运行 → 停止（变频器停）。
+    """
+    base = tempfile.mkdtemp(prefix="hsf_automode_ds_")
+    log = []
+    try:
+        asyncio.run(_case_drain_stir(base, log))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+async def _case_drain_stir(basedir, log):
+    business, server, d0 = await _spin_server(basedir, log)
+    errors = []
+
+    def scenario():
+        try:
+            import time as _time
+            c = Client("127.0.0.1", server.port)
+            c.hello()
+            ok, _role = c.login("root", "root")
+            assert ok, "root 登录失败"
+
+            def wait_running(timeout=8.0):
+                deadline = _time.time() + timeout
+                st = {}
+                while _time.time() < deadline:
+                    st = _auto_state(c)
+                    if st.get(proto.KEY_AUTO_PHASE) == \
+                            autocontrol.AutoController.PHASE_RUNNING:
+                        return st
+                    _time.sleep(0.1)
+                return st
+
+            def set_all_valves(open_idx):
+                for idx in range(6):
+                    _set_valve_di(d0, idx, idx in open_idx)
+
+            # ---- ① 放水模式配置 + 启动 ----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": proto.CFG_SECTION_AUTO,
+                "modes": {"drain": {"devices": ["valve4", "inletPump",
+                                                "stirPump"],
+                                    "stirRpm": 720}}}))
+            assert r and r[1].get("ok") is True, \
+                "放水配置应受理：%r" % (r[1] if r else None)
+            assert _set_mode(c, business.MODE_AUTO)[1].get("ok") is True
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": True, proto.KEY_AUTO_MODE: "drain"}))
+            assert r and r[1].get("ok") is True, \
+                "放水启动应受理：%r" % (r[1] if r else None)
+            # 阀相：等阀4 DO3 开命令下发，再拨到位反馈（阀4 开，其余关）
+            deadline = _time.time() + 6.0
+            while _time.time() < deadline:
+                if d0.do[3] == 1:
+                    break
+                _time.sleep(0.05)
+            check("放水阀相：阀4 DO3 收到开命令", d0.do[3] == 1,
+                  "do=%s" % d0.do[:6])
+            set_all_valves({3})
+            st = wait_running()
+            check("放水：阀相到位 → 泵相 → 运行相",
+                  st.get(proto.KEY_AUTO_PHASE) ==
+                  autocontrol.AutoController.PHASE_RUNNING, "%r" % (st,))
+            check("放水运行：进水泵开（DO6=1）+ 搅拌泵运行",
+                  d0.do[6] == 1 and bool(business.vfd.is_running()),
+                  "do6=%r vfd=%r" % (d0.do[6],
+                                     business.vfd.is_running()))
+
+            # ---- ② 停止（=暂停）----
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode({"on": False}))
+            assert r and r[1].get("ok") is True
+            deadline = _time.time() + 5.0
+            while _time.time() < deadline:
+                if d0.do[6] == 0 and business.vfd._running is False:
+                    break
+                _time.sleep(0.05)
+            check("放水停止：进水泵关 + 变频器停",
+                  d0.do[6] == 0 and business.vfd._running is False,
+                  "do6=%r vfd=%r" % (d0.do[6], business.vfd._running))
+            st = _auto_state(c)
+            check("放水停止后相位=paused（暂停记忆）",
+                  st.get(proto.KEY_AUTO_PHASE) == "paused", "%r" % (st,))
+            # 拨回全关基线（停止沿关了阀；假 DI 静态）
+            _time.sleep(0.8)
+            set_all_valves(set())
+
+            # ---- ③ 暂停续跑：再启动仍跑放水（同模式，阀相→泵相→运行）----
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": True, proto.KEY_AUTO_MODE: "drain"}))
+            assert r and r[1].get("ok") is True, \
+                "放水续跑应受理：%r" % (r[1] if r else None)
+            deadline = _time.time() + 6.0
+            while _time.time() < deadline:
+                if d0.do[3] == 1:
+                    break
+                _time.sleep(0.05)
+            set_all_valves({3})
+            st = wait_running()
+            check("放水续跑：回到运行相（同模式）",
+                  st.get(proto.KEY_AUTO_PHASE) ==
+                  autocontrol.AutoController.PHASE_RUNNING
+                  and st.get(proto.KEY_AUTO_MODE) == "drain",
+                  "%r" % (st,))
+            # 停止 + 复位（清暂停记忆）
+            c.request(proto.CMD_AUTO_CONTROL, bson.encode({"on": False}))
+            _time.sleep(1.0)
+            c.request(proto.CMD_AUTO_CONTROL,
+                      bson.encode({"op": proto.AUTO_OP_RESET}))
+            _time.sleep(0.3)
+            set_all_valves(set())
+
+            # ---- ④ 搅拌模式（只搅拌泵，无阀）全流程 ----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": proto.CFG_SECTION_AUTO,
+                "modes": {"stir": {"devices": ["stirPump"], "stirRpm": 600}}}))
+            assert r and r[1].get("ok") is True, \
+                "搅拌配置应受理：%r" % (r[1] if r else None)
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": True, proto.KEY_AUTO_MODE: "stir"}))
+            assert r and r[1].get("ok") is True, \
+                "搅拌启动应受理：%r" % (r[1] if r else None)
+            st = wait_running()
+            check("搅拌模式：无阀 → 直接泵相 → 运行相",
+                  st.get(proto.KEY_AUTO_PHASE) ==
+                  autocontrol.AutoController.PHASE_RUNNING
+                  and st.get(proto.KEY_AUTO_MODE) == "stir",
+                  "%r" % (st,))
+            check("搅拌运行：变频器运行（600rpm ⇒ 20.83Hz 量级）",
+                  bool(business.vfd.is_running()),
+                  "running=%r" % (business.vfd.is_running(),))
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode({"on": False}))
+            assert r and r[1].get("ok") is True
+            deadline = _time.time() + 5.0
+            while _time.time() < deadline:
+                if business.vfd._running is False:
+                    break
+                _time.sleep(0.05)
+            check("搅拌停止：变频器停", business.vfd._running is False,
+                  "running=%r" % (business.vfd._running,))
+            c.close()
+        except Exception as exc:                    # noqa: BLE001
+            import traceback
+            errors.append("%s\n%s" % (exc, traceback.format_exc()))
+
+    thread = threading.Thread(target=scenario, name="drain-stir")
+    thread.start()
+    try:
+        await _feed_while(business, thread)
+    finally:
+        thread.join()
+        await server.stop()
+    if errors:
+        raise RuntimeError(errors[0])
+
+
 def main():
     """独立跑入口（与 pytest 收集等价；退出码 0=全过）。"""
     failed = []

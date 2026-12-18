@@ -2053,6 +2053,11 @@ body.viewport-fixed #app-shell {
 .cycle-inst .form-row { margin-bottom: 4px; }
 .cycle-inst .form-row .lbl:first-child { min-width: 5.5rem; }
 .cycle-inst .caption { white-space: normal; }
+/* [web 对齐桌面 2026-12-18] 自动循环「⚠ 有未应用的修改」警示行（桌面
+ * _cycle_state_hint 的 CLR_WARN 橙字同款）：干净时空文本 → :empty 隐藏
+ * （不占行高），置脏才出现。 */
+.cycle-dirty-hint { color: var(--warn); }
+.cycle-dirty-hint:empty { display: none; }
 /* 本页设备多选放宽到 420px（参考 420px 上限）；提高特异性，
  * 不动数据三页工具条那份 300px 口径。 */
 .settings-page .mcc-btn { max-width: 420px; }
@@ -3367,20 +3372,67 @@ select.input { max-width: 100%; min-width: 0; }
 }
 .reg-shade.hidden { display: none; }
 .reg-panel {
-  width: min(420px, 88vw); padding: 16px 18px;
-  border-radius: 12px; background: #FFFFFF;
+  width: min(480px, 92vw); padding: 18px 20px;
+  border-radius: 12px; background: var(--panel-bg, #FFFFFF);
+  color: var(--text, #1A1A1A);
   border: 1px solid var(--border-soft, #CBD5E1);
   box-shadow: 0 10px 36px rgba(0,0,0,0.28);
-  display: flex; flex-direction: column; gap: 10px;
+  display: flex; flex-direction: column; gap: 12px;
+  /* [2026-12-18 用户「字怎么这么小/没美化」] 弹层家族此前无字号/控件
+   * 主题（.ctrl 是裸类无 CSS ⇒ select/input/button 露浏览器原生样式、
+   * 字号不随全局缩放）。整族接主题：字号 var(--font-app)（rem ⇒ 随
+   * prefs.applyScale 全局缩放生效），控件 .ctrl 同 .input/.btn 款。 */
+  font-size: var(--font-app);
 }
 .reg-head { display: flex; align-items: center; justify-content: space-between; }
-.reg-title { font-weight: 700; font-size: 1.05rem; color: #1F4E79; }
+.reg-title {
+  font-weight: 700; font-size: 1.3rem;
+  color: var(--accent-line, #1F4E79);
+}
 .reg-close {
   border: none; background: transparent; cursor: pointer;
   font-size: 1.4rem; line-height: 1; color: var(--text-secondary);
   padding: 2px 8px;
 }
 .reg-value { font-size: 1rem; color: var(--text-primary); text-align: center; }
+
+/* ---- 弹层控件 .ctrl（2026-12-18）----
+ * 加药/过滤/调节阀弹层的 select/input/button 用 .ctrl 类，此前 CSS 无
+ * 定义 ⇒ 露浏览器原生样式、字号不随全局缩放（用户「字怎么这么小/
+ * 没美化」）。定义同 .input/.btn（字号 var(--font-app) ⇒ rem 随缩放）。
+ * 注意别处（page14 参数框等）也在用 .ctrl ⇒ 统一受益。 */
+.ctrl {
+  background-color: var(--panel-bg, #FFFFFF);
+  color: var(--text, #1A1A1A);
+  border: 1px solid var(--border, #CBD5E1);
+  border-radius: var(--radius-ctrl, 8px);
+  padding: var(--pad-ctrl-y, 6px) 8px;
+  font-family: inherit;
+  font-size: var(--font-app);
+  min-height: calc(1.2em + 2 * var(--pad-ctrl-y, 6px));
+  box-sizing: border-box;
+}
+select.ctrl {
+  -webkit-appearance: none; appearance: none;
+  padding-right: 1.6em;
+  background-image:
+    url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 5'%3E%3Cpath d='M0 0 L8 0 L4 5 Z' fill='%235A6572'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.5em center;
+  background-size: 8px 5px;
+}
+select.ctrl:disabled { background-image: none; }
+button.ctrl { cursor: pointer; }
+button.ctrl:hover {
+  background-color: var(--hover-bg);
+  border-color: var(--accent-line);
+}
+.ctrl:focus { outline: none; border-color: var(--accent-line); }
+.ctrl:disabled {
+  background-color: var(--disabled-bg, #E5E7EB);
+  border-color: var(--disabled-border, #D1D5DB);
+  color: var(--text-disabled, #9CA3AF);
+}
 
 /* 搅拌泵卡标题行（2026-12-11）：标题左、转速叶轮右（正常流内，不依赖
  * positioned 祖先——原先 absolute 定位跑到页面右上角，见 page00_home.js
@@ -3409,10 +3461,14 @@ select.input { max-width: 100%; min-width: 0; }
 .dose-data-col {
   /* [2026-12-13 用户「这个空白可以在收一点」] 与桌面同口径：数据列按
    * 内容宽紧挨叶轮列，余宽落到最右（原来 flex:1 把空白吃在两列中间）。 */
+  /* [2026-12-14 两行版均分] 删「平均流量」行后只剩两行，space-between
+   * 会把全部余高堆在「瞬时↔加药量」中间一条大缝（桌面同款问题同批改：
+   * 桌面每行后各接一条 stretch）。space-evenly 上/中/下三段均分，
+   * 中缝减半，与桌面两段 stretch 视觉一致。 */
   flex: 0 1 auto;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
+  justify-content: space-evenly;
   gap: 2px 0;
   min-width: 0;
 }

@@ -3194,6 +3194,11 @@ class FlowPage(Page):
         pump 最小 model ⇒ 缺 dosing_flow 时按"无数据"渲染，不抛。
         """
         st = getattr(self.ctx.model, "dosing_flow", None)
+        # [2026-12-14 用户「禁用的时候不显示这个卡片」] 停用/未装配
+        # （服务端 disabled=true）⇒ 整卡隐藏（重新启用自动回来）；
+        # 其余状态照常。未收到过帧（老服务端）不隐藏（维持 "--" 现状）。
+        if st is not None:
+            self._dosing_card.setVisible(not bool(st.disabled))
         blocks = self._dosing_blocks
         if st is None or not st.updated_ms:
             # 一帧都没收到过（老服务端/未装配）：全部 "--" + 提示。
@@ -3215,17 +3220,18 @@ class FlowPage(Page):
             return
         self._dosing_note.setText("")
         self._dosing_note.setToolTip("")
-        # 主读数：瞬时/平均的单位 = unitText + 流速时间口径；累计量用 unitText。
-        speed_unit = "%s/%s" % (st.unit_text_or("L"),
-                                st.time_unit_text()) \
-            if st.unit_text_or() else "L/%s" % st.time_unit_text()
+        # [2026-12-15 对外展示统一 L/h] 瞬时/平均按 K24 timeUnit 折算到
+        # L/h（分钟档 ×60，小时档原值），后缀固定 " L/h"；累计量（体积
+        # L）与参数行不动。
+        _flow_mul = 60.0 if st.time_unit == 0 else 1.0
         vol_unit = st.unit_text_or("L")
         blocks["instant"].set_value(
-            "%.2f" % st.instant if st.instant is not None else "--")
-        blocks["instant"].set_suffix(speed_unit)
+            "%.2f" % (float(st.instant) * _flow_mul)
+            if st.instant is not None else "--")
+        blocks["instant"].set_suffix(" L/h")
         blocks["avg"].set_value(
-            "%.2f" % st.avg if st.avg is not None else "--")
-        blocks["avg"].set_suffix(speed_unit)
+            "%.2f" % (float(st.avg) * _flow_mul) if st.avg is not None else "--")
+        blocks["avg"].set_suffix(" L/h")
         # 计量值/班累/总累：低 3 位小数口径（寄存器 /1000 ⇒ 3 位小数）。
         for key, value in (("dose", st.dose), ("shift", st.shift),
                            ("total", st.total)):

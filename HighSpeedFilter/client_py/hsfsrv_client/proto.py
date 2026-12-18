@@ -859,7 +859,7 @@ AUTO_CYCLE_STAGE_CFG_DEFAULTS = {
 }
 #: 各分钟项允许范围（1~1440 分钟）。
 AUTO_CYCLE_MINUTES_MIN = 1
-AUTO_CYCLE_MINUTES_MAX = 1440
+AUTO_CYCLE_MINUTES_MAX = 44640   # 31 天（2026-12-18 月级口径，与服务端一致）
 #: 压差阈值允许范围（MPa）。
 AUTO_CYCLE_PRESS_THRESHOLD_MAX = 10.0
 
@@ -935,6 +935,50 @@ AUTO_CYCLE_HOLD_MS_MAX = 600000
 AUTO_CYCLE_HOLD_S_MAX = 600
 AUTO_INST_STIR_RPM = "stirRpm"
 AUTO_INST_STIR_REVERSE = "stirReverse"
+# ---- [搅拌电机扩展 + 强制运行时间 2026-12-17 用户定案] ----
+#
+#: **时间单位枚举**（延迟启动/启动时长/强制运行时间三组共用）：
+#: "s" = 秒（**缺省**）/ "m" = 分钟。界面下拉可切换、与数值框联动换算；
+#: 协议面存 (值, 单位) 两键（值 float、单位枚举），服务端内部毫秒由
+#: `cycle_inst_duration_ms` 现算（单一事实源 = 值+单位，不落派生 ms）。
+#: [与 server_py/hsfsrv/proto.py、webui_py/hsfweb/proto.py 逐值同步]
+AUTO_TIME_UNIT_S = "s"
+AUTO_TIME_UNIT_M = "m"
+AUTO_TIME_UNIT_IDS = (AUTO_TIME_UNIT_S, AUTO_TIME_UNIT_M)
+AUTO_TIME_UNIT_DEF = AUTO_TIME_UNIT_S
+#: 单位下拉文案（界面用；userData = 单位 id）。
+AUTO_TIME_UNIT_LABELS = ((AUTO_TIME_UNIT_S, "秒"), (AUTO_TIME_UNIT_M, "分钟"))
+#: 单位 ⇒ 毫秒换算系数（与 server 端 AUTO_TIME_UNIT_FACTOR_MS 同值）。
+AUTO_TIME_UNIT_FACTOR_MS = {AUTO_TIME_UNIT_S: 1000, AUTO_TIME_UNIT_M: 60000}
+#: 三组时长的**毫秒上限**（24h；服务端 SET 按单位钳值：秒 86400 / 分钟
+#: 1440）⇒ 界面 spinbox 上限与它一致，不让用户白填。
+AUTO_CYCLE_DURATION_MS_MAX = 2678400000   # [2026-12-18 用户「上限提升到一个月」] 31 天（最长月）
+#: **延迟启动**（前提：实例 devices 勾了 stirPump）：进入该实例**运行相**
+#: 后，搅拌机延迟 N 时间才真正启动；不启用/0 = 原逻辑泵相立即启动。
+AUTO_INST_STIR_DELAY_ENABLED = "stirDelayEnabled"
+AUTO_INST_STIR_DELAY_VALUE = "stirDelayValue"
+AUTO_INST_STIR_DELAY_UNIT = "stirDelayUnit"
+#: **启动时长**（前提同上）：搅拌机从**真正启动时刻**起算，达到时长就关闭；
+#: 不启用 = 一直运行到模式切换。与延迟叠加时从延迟后的真正启动时刻起算。
+AUTO_INST_STIR_RUN_ENABLED = "stirRunEnabled"
+AUTO_INST_STIR_RUN_VALUE = "stirRunValue"
+AUTO_INST_STIR_RUN_UNIT = "stirRunUnit"
+#: **强制运行时间**（实例级换相闸，与搅拌无关、不需要勾 stirPump）：设定
+#: 时间内强制保持当前子模式不切换（挡住压差/压力/浊度/定时**全部**触发）；
+#: [fail-closed] timerEnabled 且 强制ms > timerMinutes×60000 ⇒ 服务端
+#: **整包拒**（文案点名「强制运行时间」）；无定时豁免。
+AUTO_INST_FORCE_ENABLED = "forceRunEnabled"
+AUTO_INST_FORCE_VALUE = "forceRunValue"
+AUTO_INST_FORCE_UNIT = "forceRunUnit"
+#: [定时切换支持秒/分钟 2026-12-18 用户定案] 定时时长与延迟/时长/强制三组
+#: 同款 (值, 单位) 两键：值 float（可小数）、单位 s/m 可切换；服务端内部
+#: 毫秒由 cycle_inst_duration_ms(cfg, "timer") 现算。
+#: [兼容迁移] 老配置/老服务端只有 timerMinutes（int 分钟）⇒ 回显时单位选
+#: m、值=分钟数；载荷恒发新键 + timerMinutes（从值/单位换算分钟四舍五入，
+#: 保服务端老兼容路径与既有断言）。单位**缺省 m**（与 timerMinutes 语义
+#: 一致；延迟/时长/强制三组的缺省仍是秒）。
+AUTO_INST_TIMER_VALUE = "timerValue"
+AUTO_INST_TIMER_UNIT = "timerUnit"
 #: [统计归属 2026-12-01] 实例运行时的流量统计归属：这一实例产出的水计入
 #: 「产水量」还是「清洗量」（反洗/顺洗的水算清洗损耗），或不统计。
 #: 协议键 `statMode`（与 server_py/hsfsrv/proto.py 同名同值）；三值固定：
@@ -972,6 +1016,25 @@ PRESS2_LABEL = "出水压力"
 #: 「进水浊度仪/出水浊度仪」）——与服务端/网页 proto 逐字同步。
 TURB1_LABEL = "进水浊度"
 TURB2_LABEL = "出水浊度"
+
+
+def auto_inst_timer_minutes(value, unit):
+    """定时切换 (值, 单位) ⇒ 老键 timerMinutes 的**兼容分钟数**。
+
+    四舍五入（半分钟以上进一；**不用** round——银行家舍入 2.5 会舍成 2）
+    并钳位 [AUTO_CYCLE_MINUTES_MIN, AUTO_CYCLE_MINUTES_MAX]；值≤0/单位
+    非法 ⇒ None（调用方回落存量 timerMinutes）。与服务端
+    proto.cycle_timer_minutes_from 同口径（桌面/网页/服务端三处一致）。
+    """
+    try:
+        value = float(value or 0.0)
+    except (TypeError, ValueError):
+        return None
+    factor = AUTO_TIME_UNIT_FACTOR_MS.get(str(unit or "").strip().lower())
+    if factor is None or value <= 0.0:
+        return None
+    minutes = int(value * factor / 60000.0 + 0.5)
+    return max(AUTO_CYCLE_MINUTES_MIN, min(AUTO_CYCLE_MINUTES_MAX, minutes))
 
 
 def auto_inst_stat_mode(mode_id):
@@ -1027,8 +1090,23 @@ def auto_cycle_instance_default(mode_id):
         CFG_AUTO_INST_TURB2_HOLD_MS: 0,
         CFG_AUTO_STAGE_TIMER_ENABLED: False,
         CFG_AUTO_STAGE_TIMER_MINUTES: AUTO_CYCLE_STAGE_MINUTES_FALLBACK,
+        # [定时切换 2026-12-18] 三键缺省与 timerMinutes=10 兜底一致
+        # （单位 m——与「分钟」老语义一致；延迟/时长/强制三组缺省仍是秒）。
+        AUTO_INST_TIMER_VALUE: float(AUTO_CYCLE_STAGE_MINUTES_FALLBACK),
+        AUTO_INST_TIMER_UNIT: AUTO_TIME_UNIT_M,
         AUTO_INST_STIR_RPM: AUTO_STIR_RPM_DEF,
         AUTO_INST_STIR_REVERSE: False,
+        # [搅拌电机扩展 + 强制运行时间 2026-12-17] 三组全缺省关（0/缺省
+        # 单位秒）⇒ 与 server 端 CYCLE_INST_DEFAULTS 同值，老配置零迁移。
+        AUTO_INST_STIR_DELAY_ENABLED: False,
+        AUTO_INST_STIR_DELAY_VALUE: 0.0,
+        AUTO_INST_STIR_DELAY_UNIT: AUTO_TIME_UNIT_DEF,
+        AUTO_INST_STIR_RUN_ENABLED: False,
+        AUTO_INST_STIR_RUN_VALUE: 0.0,
+        AUTO_INST_STIR_RUN_UNIT: AUTO_TIME_UNIT_DEF,
+        AUTO_INST_FORCE_ENABLED: False,
+        AUTO_INST_FORCE_VALUE: 0.0,
+        AUTO_INST_FORCE_UNIT: AUTO_TIME_UNIT_DEF,
         # [统计归属 2026-12-01] 空串 = 界面按实例模式推导缺省
         # （auto_inst_stat_mode）；服务端缺键时同样按模式推导。
         CFG_AUTO_INST_STAT_MODE: "",
@@ -1221,6 +1299,10 @@ AUTO_VC_KD = "kd"
 AUTO_VC_OPEN_PCT_MIN = 0.0
 AUTO_VC_OPEN_PCT_MAX = 100.0
 AUTO_VC_OPEN_PCT_DEF = 50.0
+# [停用计量泵呈现 2026-12-15] 加药流量计与加药调节阀都停用时，
+# 原 dosingValve 项控制泵频率（原始值 1~180，键名 openPct 不改）。
+AUTO_VC_FREQ_MIN = 1.0
+AUTO_VC_FREQ_MAX = 180.0
 AUTO_VC_FLOW_SET_MIN = 0.0
 AUTO_VC_FLOW_SET_MAX = 100000.0
 AUTO_VC_FLOW_SET_DEF = {"inletValve": 10.0, "dosingValve": 2.0}
@@ -1243,15 +1325,16 @@ AUTO_PID_KEY = "valvePid"
 #: 新增 valveLearn 子节：{"jumpFlow": {dev: 阈值}, "tables": {dev: [[open,flow]…]}}
 #: ——jumpFlow = 闭环设定与实测流量偏差超过它才用自学习预测值直接跃迁
 #: （否则 PID 逐拍调整）；表由服务端运行期学习维护，客户端只读回显。
-#: **[逐阀 2026-12-10]** 两台阀量纲不同（进水 m³/h、加药 L/min）⇒ 阈值
-#: 逐阀一份，单位随该阀量纲。与 server_py proto.AUTO_LEARN_* 逐值同步。
+#: **[逐阀 2026-12-10]** 两台阀量纲不同（进水 m³/h、加药 L/h——2026-12-15
+#: 起设定/阈值按 L/h 标签，数值为原值口径；K24 实测仍是 L/min，比较时
+#: 内部换算）⇒ 阈值逐阀一份，单位随该阀量纲。与 proto.AUTO_LEARN_* 同步。
 AUTO_LEARN_KEY = "valveLearn"
 AUTO_LEARN_JUMP_KEY = "jumpFlow"
 AUTO_LEARN_JUMP_FLOW_DEF = {"inletValve": 1.0, "dosingValve": 0.3}
 AUTO_LEARN_JUMP_MIN = 0.1
 AUTO_LEARN_JUMP_MAX = 100.0
 #: 阈值框的单位文案（按阀；与服务端测量量纲一致）。
-AUTO_LEARN_JUMP_UNIT = {"inletValve": "m³/h", "dosingValve": "L/min"}
+AUTO_LEARN_JUMP_UNIT = {"inletValve": "m³/h", "dosingValve": "L/h"}
 #: 兼容旧单值（老服务端 / 老配置）。
 AUTO_LEARN_JUMP_FLOW = 1.0
 
@@ -1352,6 +1435,14 @@ AUTO_INST_KEYS = (AUTO_INST_MODE, AUTO_INST_TITLE,
                   CFG_AUTO_STAGE_TIMER_ENABLED, CFG_AUTO_STAGE_TIMER_MINUTES,
                   AUTO_INST_STIR_RPM, AUTO_INST_STIR_REVERSE,
                   AUTO_MODE_STIR_ACCEL_RPM_S,
+                  # [搅拌电机扩展 + 强制运行时间 2026-12-17] 九键顺序与
+                  # server 端 AUTO_CYCLE_INSTANCE_FIELDS 同段一致。
+                  AUTO_INST_STIR_DELAY_ENABLED, AUTO_INST_STIR_DELAY_VALUE,
+                  AUTO_INST_STIR_DELAY_UNIT,
+                  AUTO_INST_STIR_RUN_ENABLED, AUTO_INST_STIR_RUN_VALUE,
+                  AUTO_INST_STIR_RUN_UNIT,
+                  AUTO_INST_FORCE_ENABLED, AUTO_INST_FORCE_VALUE,
+                  AUTO_INST_FORCE_UNIT,
                   AUTO_MODE_RESET_VALVES_ON_STOP,
                   AUTO_MODE_RESET_VALVES_ON_ESTOP,
                   AUTO_MODE_STIR_SWITCH, AUTO_MODE_INLET_SWITCH,
@@ -1921,15 +2012,39 @@ CMD_DOSING_PUMP_SNAPSHOT = 0x0124
 #: 设备参数端点（0x0125）：op=读/写 maxFlowLpm / maxFreq（服务端配置
 #: 落盘，不是泵寄存器）；读返回 {maxFlowLpm, maxFreq, online, ...}，
 #: 写仅管理员。
-#: op 取值同 VFD_PARAMS_OP_*：0=读、1=写（{"op":1,"maxFlowLpm":...}）。
+#: op 取值同 VFD_PARAMS_OP_*：0=读、1=写、2=清加药量
+#: （{"op":1,"maxFlowLpm":...} / {"op":2}）。
 CMD_DOSING_PUMP_PARAMS = 0x0125
 #: 0x0125 的 op：读整组 / 写 maxFlowLpm 等（与服务端/网页端同名同值）。
 DOSING_PUMP_OP_READ = 0
+#: 参数 op：写 maxFlowLpm。三端同步。
 DOSING_PUMP_OP_WRITE = 1
+#: [加药量清零 2026-12-15] op=2：往历史表插一条 dosing_total=0
+#: 的 0 基准行 + 显示锚定态复位（显示/估算从 0 重新累积）；
+#: 不动 K24 仪表（总累/班累/计量值保持原样）。管理员。三端同步。
+DOSING_PUMP_OP_RESET_DOSE = 2
 #: 手动控制端点（0x0126；2026-12-13 首页弹卡滑块/启停）。
 #: 载荷 {"dutyPct":0..100} 与/或 {"running":bool}（至少一个）；
 #: 自动模式/停用拒，PERM_DEVICE_CONTROL；应答 ok + 全量快照键面。
 CMD_DOSING_PUMP_CONTROL = 0x0126
+# ============================================================================
+#        长期累计量（产水量/清洗量/加药量）读写与清零（0x0127）
+# ============================================================================
+#: [长期累计 cfg 持久化 2026-12-15] op=0 读三值（登录即可）/ op=1 清产水量
+#: / op=2 清清洗量（管理员）；应答 ok + produceTotal/cleanTotal/doseAmount。
+#: 与 server_py/hsfsrv/proto.py、webui_py/hsfweb/proto.py 逐值同步。
+CMD_STAT_TOTALS = 0x0127
+#: 0x0127 的 op：读三个累计（缺省）。
+STAT_TOTALS_OP_READ = 0
+#: 0x0127 的 op：产水量清零。
+STAT_TOTALS_OP_CLEAR_PRODUCE = 1
+#: 0x0127 的 op：清洗量清零。
+STAT_TOTALS_OP_CLEAR_CLEAN = 2
+#: 累计量应答键（复用遥测既有键名，三端同字面）。
+STAT_KEY_PRODUCE_TOTAL = "produceTotal"
+STAT_KEY_CLEAN_TOTAL = "cleanTotal"
+STAT_KEY_DOSE_AMOUNT = "doseAmount"
+STAT_KEY_DOSE_AMOUNT_UNIT = "doseAmountUnit"
 #: 遥测推送主题。规格原稿写 0x0001000D，但该号已被
 #: TOPIC_SMART_VALVE_STATUS 占用（0x0001000E/0x0001000F 也被加药两台
 #: 占用）⇒ 按规格「检查冲突后定」顺延到下一个空闲号 0x00010010。
@@ -1969,6 +2084,8 @@ KIND_DOSING_VALVE = 11
 KEY_DF_ONLINE = "online"
 #: 是否可用（bool；未配置/停用 = false）。
 KEY_DF_READY = "ready"
+#: 是否被停用（bool；**恒发**——停用=true/启用=false，与 KEY_DF_* 同帧）。
+KEY_DF_DISABLED = "disabled"
 #: 瞬时流速（float；寄存器 0x0017 /100，L/min）。
 KEY_DF_INSTANT = "instant"
 #: 平均流速（float；寄存器 0x000F /100）。
@@ -2005,6 +2122,16 @@ KEY_DF_BUS = "bus"
 KEY_DF_UNIT_ID = "unitId"
 #: 状态说明（utf8；离线/停用提示等，正常为空）。
 KEY_DF_TEXT = "text"
+# ---- 主界面加药量显示键（2026-12-14，三端同步点）----
+#: [命名说明] 两键与 server_py/hsfsrv/proto.py、webui_py/hsfweb/proto.py
+#: 同名常量（DF_KEY_DOSE_AMOUNT/DF_KEY_DOSE_AMOUNT_UNIT）逐字同值，便于
+#: 三端同字面 grep；本文件既有 K24 键是 KEY_DF_ 前缀，这两键按服务端
+#: 名字走（快照键值本身无前缀，不受影响）。
+#: 主界面加药量显示值（float；历史锚定口径，见服务端 app._dose_display_step
+#: 注释）。老服务端缺键 → None，显示回落旧口径（total）。
+DF_KEY_DOSE_AMOUNT = "doseAmount"
+#: 加药量单位文本（utf8；取自最新历史 dosing_total_unit）。
+DF_KEY_DOSE_AMOUNT_UNIT = "doseAmountUnit"
 
 # ---- 调节阀快照/推送/控制载荷键（单台设备，无前缀）----
 #: 是否在线（bool）。
@@ -2048,11 +2175,13 @@ DP_KEY_BUS = "bus"
 DP_KEY_DUTY_PCT = "dutyPct"
 #: 泵使能（bool；寄存器 0x0003）。
 DP_KEY_RUNNING = "running"
-#: 最大流量（float L/min，0.1~1000；**服务端配置**，非泵寄存器）。
+#: 最大流量（float L/h，0.1~1000；**服务端配置**，非泵寄存器）。
+#: [2026-12-15] 键名 maxFlowLpm 沿用不改，数值单位已改 L/h。
 DP_KEY_MAX_FLOW_LPM = "maxFlowLpm"
 #: 最大频率（int 1~180，缺省 180；**服务端配置**，非泵寄存器）：频率寄存器
 #: 0x0002 对应**满标流量**的原始值——自动模式公式按
-#: flowSet / maxFlowLpm × maxFreq 算泵频率（2026-12-14 用户拍板做成配置）。
+#: flowSet(L/h) / maxFlowLpm(L/h) × maxFreq 算泵频率（2026-12-15 flowSet 改
+#: L/h 同量纲，60 倍取消；maxFreq 2026-12-14 用户拍板做成配置）。
 #: [三端同步点] server_py / webui_py 同名常量逐字同值。
 DP_KEY_MAX_FREQ = "maxFreq"
 #: 百分比换算系数（float 0.1~10；修正满量程/标定偏差，缺省 1.0）。
@@ -2097,10 +2226,10 @@ CFGK_DOSING_PUMP_ENABLED = "dosingPumpEnabled"
 CFGK_DOSING_PUMP_POLL_MS = "dosingPumpPollMs"
 #: collect 节键：计量泵站号（int 1~247，缺省 9；同总线冲突拒绝）。
 CFGK_DOSING_PUMP_UNIT_ID = "dosingPumpUnitId"
-#: collect 节键：计量泵最大流量（float L/min，0.1~1000，缺省 10.0）。
+#: collect 节键：计量泵最大流量（float L/h，0.1~1000，缺省 10.0；键名沿用）。
 CFGK_DOSING_PUMP_MAX_FLOW_LPM = "dosingPumpMaxFlowLpm"
 #: collect 节键：计量泵最大频率（int 1~180，缺省 180；满标频率原始值，
-#: 自动模式公式 flowSet / maxFlowLpm × maxFreq）。[三端同步点]
+#: 自动模式公式 flowSet(L/h) / maxFlowLpm(L/h) × maxFreq）。[三端同步点]
 CFGK_DOSING_PUMP_MAX_FREQ = "dosingPumpMaxFreq"
 #: 最大频率缺省 / 界（2026-12-14 用户拍板做成配置；180=固件实测满量程，
 #: 受控写 200 被钳 180；>180 无意义所以上限=180；往下调是标定用途）。

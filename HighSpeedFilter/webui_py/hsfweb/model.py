@@ -1810,9 +1810,13 @@ class DosingFlowState(object):
     （计量值/班累/总累 ÷1000、流速 ÷100、单价 ÷100、系数 ÷1000）⇒ 模型层
     **不做二次换算**，只做「服务端给了哪些键」的语义保留（缺键=None）。
 
-    [停用/离线/无数据三态] 服务端帧里 online=false 时**不带数值键**；停用
-    时带 disabled=true 且同样不带数值。界面按 `ready`/`fresh` 判 "--"，
-    绝不把「没有数据」显示成 0。
+    [停用/离线/无数据三态] 服务端帧里 online=false 时**不带 K24 读数键**；
+    停用时带 disabled=true 且 instant=计量泵换算流量（2026-12-14 用户
+    口径：停用流量计时主界面加药卡不再整卡 "--"）。界面按 `ready`/
+    `fresh` 判 "--"，绝不把「没有数据」显示成 0。
+    [doseAmount 2026-12-14] 历史锚定加药量显示值（服务端三分支都发；
+    老服务端缺键 → None）→ to_json **不按 usable 门控**——它是给主界面
+    加药卡用的显示值，停用/离线也要能到前端。
     """
 
     #: 服务端帧键 → 属性（各自独立判在；缺键保留缺省/上一拍）。
@@ -1837,11 +1841,14 @@ class DosingFlowState(object):
         "bus": ("bus", str),
         "unitId": ("unit_id", int),
         "text": ("text", str),
+        "doseAmount": ("dose_amount", float),
+        "doseAmountUnit": ("dose_amount_unit", str),
     }
 
     #: 数值型字段名（apply 时坏值回 None 用；bool 不算数值）。
     _NUMERIC = ("instant", "avg", "dose", "shift", "total", "price",
-                "coefficient", "pulse", "timestamp", "unit", "timeUnit")
+                "coefficient", "pulse", "timestamp", "unit", "timeUnit",
+                "doseAmount")
 
     def __init__(self):
         self.clear()
@@ -1867,6 +1874,10 @@ class DosingFlowState(object):
         self.bus = ""
         self.unit_id = 0
         self.text = ""
+        #: 历史锚定加药量显示值（None = 未知/老服务端）。
+        self.dose_amount = None
+        #: 加药量单位文本。
+        self.dose_amount_unit = ""
         self.stale_ms = 5000
         self.updated_ms = 0
         self.present = set()
@@ -1879,7 +1890,7 @@ class DosingFlowState(object):
             present.add(key)
             value = doc[key]
             if key == "text" or key in ("product", "hardware", "software",
-                                        "bus"):
+                                        "bus", "doseAmountUnit"):
                 setattr(self, attr, str(value or ""))
             elif isinstance(value, bool):
                 setattr(self, attr, value)
@@ -1942,11 +1953,20 @@ class DosingFlowState(object):
             "online": bool(self.online),
             "ready": bool(self.ready),
             "disabled": bool(self.disabled),
-            "instant": self._val("instant") if usable else None,
+            # [instant 2026-12-14] 停用分支也放行：服务端给的 instant 是
+            # 计量泵换算流量（主界面加药卡停用不再整卡 "--"）；页 18 的
+            # K24 卡自带 usable（fresh+online）门控，不受影响。离线且启用
+            # 时服务端不给 instant → None → 照旧 "--"。
+            "instant": self._val("instant") if (usable or self.disabled)
+            else None,
             "avg": self._val("avg") if usable else None,
             "dose": self._val("dose") if usable else None,
             "shift": self._val("shift") if usable else None,
             "total": self._val("total") if usable else None,
+            # [doseAmount 2026-12-14] 不按 usable 门控（显示值，三分支都发；
+            # 缺键/老服务端 = None，前端回落 total 旧口径）。
+            "doseAmount": self._val("dose_amount"),
+            "doseAmountUnit": self.dose_amount_unit or "",
             "unit": self.unit,
             "unitText": self.unit_text(),
             "timeUnit": self.time_unit,

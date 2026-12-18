@@ -687,6 +687,12 @@ class Router(object):
         # ---- 加药计量泵手动控制（0x0126 转发；2026-12-13）----
         if path == "/api/dosing-pump/control" and method == "POST":
             return await self._dosing_pump_control(request, session)
+        # ---- 长期累计量读写/清零（0x0127 转发；2026-12-15）----
+        if path == "/api/stat-totals":
+            if method in ("GET", "HEAD"):
+                return await self._stat_totals_get(session)
+            if method == "POST":
+                return await self._stat_totals_write(request, session)
         if path == "/api/jog/start" and method == "POST":
             return await self._jog_start(request, session)
         if path == "/api/jog/stop" and method == "POST":
@@ -1333,6 +1339,42 @@ class Router(object):
         return json_response(_with_ok(result))
 
     # ==================================================================
+    #        长期累计量（产水量/清洗量/加药量）读写与清零（0x0127）
+    # ==================================================================
+    async def _stat_totals_get(self, session):
+        """读三个长期累计（0x0127 op=0；登录即可）。"""
+        self._require_view(session)
+        self._require_ready()
+        result = await self.hub.request(proto.CMD_STAT_TOTALS,
+                                        {"op": proto.STAT_TOTALS_OP_READ},
+                                        timeout=5.0)
+        return json_response(_with_ok(result))
+
+    async def _stat_totals_write(self, request, session):
+        """清产水量（op=1）/ 清清洗量（op=2）；管理员闸。
+
+        [2026-12-15 用户口径「可以分别做下清零功能」] 只转发对应 op：
+        服务端清零 + cfg runtime 写 0 落盘 + 应答当前三值。前端二次确认。
+        """
+        self._require_perm(session, proto.PERM_ACCOUNT_ADMIN)
+        self._require_ready()
+        body = request.json(default={}) or {}
+        try:
+            op = int(body.get("op"))
+        except (TypeError, ValueError):
+            raise HttpError(400, "缺少 op 字段（1=清产水量 / 2=清清洗量）")
+        if op == proto.STAT_TOTALS_OP_CLEAR_PRODUCE:
+            what = "产水量"
+        elif op == proto.STAT_TOTALS_OP_CLEAR_CLEAN:
+            what = "清洗量"
+        else:
+            raise HttpError(400, "读累计请用 GET /api/stat-totals")
+        self.log.info("%s清零（%s）" % (what, session.user))
+        result = await self.hub.request(proto.CMD_STAT_TOTALS,
+                                        {"op": op}, timeout=5.0)
+        return json_response(_with_ok(result))
+
+    # ==================================================================
     #          加药计量泵参数（0x0124 快照 / 0x0125 写；2026-12-12）
     # ==================================================================
     async def _dosing_pump_params_get(self, session):
@@ -1350,7 +1392,14 @@ class Router(object):
         return json_response(_with_ok(result))
 
     async def _dosing_pump_params_write(self, request, session):
-        """写 maxFlowLpm（0x0125 op=1；管理员闸；服务端配置落盘）。"""
+        """写 maxFlowLpm（0x0125 op=1）/ 清加药量（op=2）；管理员闸。
+
+        [2026-12-15] 该配置最大流量单位是 L/h（键名沿用 lpm 不改），数值
+        边界 0.1~1000 不变；自动模式公式按 flowSet(L/h)/maxFlow(L/h)×maxFreq.
+        [op=2 清零 2026-12-15] 只转发 {"op":2}：服务端往历史表插 0 基准行
+        + 显示锚定态复位（不动 K24 仪表）；应答带全量快照 → 喂 model +
+        广播 dosingpump（与 op=1 同款收尾）。
+        """
         self._require_perm(session, proto.PERM_ACCOUNT_ADMIN)
         self._require_ready()
         body = request.json(default={}) or {}
@@ -1358,8 +1407,33 @@ class Router(object):
             op = int(body.get("op", proto.DOSING_PUMP_OP_WRITE))
         except (TypeError, ValueError):
             raise HttpError(400, "op 非法（写参数用 op=1）")
-        if op != proto.DOSING_PUMP_OP_WRITE:
+        if op == proto.DOSING_PUMP_OP_RESET_DOSE:
+            payload = {"op": op}
+        elif op == proto.DOSING_PUMP_OP_WRITE:
+            payload = self._dpp_write_payload(body)
+        else:
             raise HttpError(400, "读参数请用 GET /api/dosing-pump/params")
+        if op == proto.DOSING_PUMP_OP_RESET_DOSE:
+            self.log.info("加药量清零（%s）" % session.user)
+        else:
+            self.log.info("计量泵参数写入（%s）：maxFlowLpm=%s maxFreq=%s "
+                          "pctFactor=%s"
+                          % (session.user,
+                             payload.get(proto.DP_KEY_MAX_FLOW_LPM, "沿用"),
+                             payload.get(proto.DP_KEY_MAX_FREQ, "沿用"),
+                             payload.get(proto.DP_KEY_PCT_FACTOR, "沿用")))
+        result = await self.hub.request(
+            proto.CMD_DOSING_PUMP_PARAMS, payload, timeout=5.0)
+        if result and result.get(proto.KEY_OK) is True \
+                and proto.DP_KEY_MAX_FLOW_LPM in result:
+            self.hub.model.dosing_pump.apply(result)
+            self.hub.broadcast("dosingpump",
+                               self.hub.model.dosing_pump.to_json())
+        return json_response(_with_ok(result))
+
+    @staticmethod
+    def _dpp_write_payload(body):
+        """op=1 写参数的逐键校验/组包（原写处理器内联段，fail-closed 不变）。"""
         try:
             flow = float(body.get(proto.DP_KEY_MAX_FLOW_LPM))
         except (TypeError, ValueError):
@@ -1367,8 +1441,9 @@ class Router(object):
         if flow != flow or flow < 0.1 or flow > 1000.0:
             raise HttpError(400, "maxFlowLpm 必须在 0.1~1000 之间")
         # [百分比换算系数 2026-12-14] 可选键：缺键时服务端沿用现值。
+        # [2026-12-15] 最大流量 3 位小数（与输入框 step 0.001 同口径）。
         payload = {"op": proto.DOSING_PUMP_OP_WRITE,
-                   proto.DP_KEY_MAX_FLOW_LPM: round(flow, 2)}
+                   proto.DP_KEY_MAX_FLOW_LPM: round(flow, 3)}
         if proto.DP_KEY_PCT_FACTOR in body:
             try:
                 factor = float(body.get(proto.DP_KEY_PCT_FACTOR))
@@ -1390,19 +1465,7 @@ class Router(object):
             if freq < 1 or freq > 180:
                 raise HttpError(400, "maxFreq 必须在 1~180 之间")
             payload[proto.DP_KEY_MAX_FREQ] = freq
-        self.log.info("计量泵参数写入（%s）：maxFlowLpm=%.2f maxFreq=%s "
-                      "pctFactor=%s"
-                      % (session.user, flow,
-                         payload.get(proto.DP_KEY_MAX_FREQ, "沿用"),
-                         payload.get(proto.DP_KEY_PCT_FACTOR, "沿用")))
-        result = await self.hub.request(
-            proto.CMD_DOSING_PUMP_PARAMS, payload, timeout=5.0)
-        if result and result.get(proto.KEY_OK) is True \
-                and proto.DP_KEY_MAX_FLOW_LPM in result:
-            self.hub.model.dosing_pump.apply(result)
-            self.hub.broadcast("dosingpump",
-                               self.hub.model.dosing_pump.to_json())
-        return json_response(_with_ok(result))
+        return payload
 
     # ==================================================================
     #       K24 参数写 / 485 校时 / 清总累计（0x0122 转发；2026-12-13）

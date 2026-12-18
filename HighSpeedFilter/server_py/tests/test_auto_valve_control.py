@@ -27,6 +27,10 @@ flow_ready()（只查流量计启用，与加药阀 dosing_flow_ready 同口径�
        未启用（不再看过滤面积）。
   C. 真 App + 真 XLink + --sim（临时端口）：auto 节 SET/GET 往返含
      valveControl；非法控制方式整包拒 + 回滚。
+  H. [卡位补发 + 30s 自愈门 2026-12-17] 固定/闭环模式下阀实际卡 99% 而
+     目标 50% ⇒ 补发一次（2s 节流不刷屏），到位不重发；ZXQ/legacy 两族
+     真设备 set_position 都覆盖；进水/加药阀故障边沿只报警不锁存，30s
+     内自愈不锁存、>30s 才锁存。
 
 [怎么跑]
     python -I tests/test_auto_valve_control.py
@@ -84,7 +88,7 @@ def section_a_config():
         cfg = _new_cfg(base)
         m = cfg.auto["produce"]
         vc = m.get(proto.AUTO_VC_KEY) or {}
-        check("A1 缺省：两台调节阀、固定开合度 50%、流量设定按阀型",
+        check("A1 缺省：两台调节阀、固定开合度 50%、加药设定 2.0（L/h 原值）",
               set(vc) == set(proto.AUTO_VC_DEVICES)
               and vc["inletValve"][proto.AUTO_VC_MODE]
               == proto.AUTO_VC_MODE_FIXED
@@ -234,6 +238,10 @@ class FakeCtx(object):
         self.now = 1000
         self.cmds = []
         self._thr = {}
+        # [2026-12-15 补齐桩] 自学习/PID 折算需要 _app.cfg 与 valve_learn；
+        # 早期 FakeCtx 缺这两样导致 flow 场景抛 AttributeError（基线债）。
+        self._app = types.SimpleNamespace(cfg=types.SimpleNamespace(
+            enable_dosing_flow=True, enable_dosing_valve=True))
         self.devices = {"produce": ["inletValve", "dosingValve"]}
         self.vc = {
             "produce": {
@@ -288,6 +296,11 @@ class FakeCtx(object):
     def valve_pid(self, rid):
         """假全局 PID（真 ctx 从 cfg.valve_pid 取；测试经 vpid 注入）。"""
         return dict(self.vpid.get(rid) or proto.default_valve_pid(rid))
+
+    def valve_learn(self):
+        """空自学习表（不跃迁，纯 PID）。"""
+        return {"tables": {},
+                "jumpFlow": {rid: 1e9 for rid in proto.AUTO_VC_DEVICES}}
 
     def filter_area_m2(self):
         return self.area
@@ -378,7 +391,7 @@ def section_reg_first_open():
         proto.AUTO_VC_KP: 10.0, proto.AUTO_VC_KI: 0.0,
         proto.AUTO_VC_KD: 0.0})
     ctx.devices["produce"] = ["dosingValve"]
-    ctx.dosing = 1.0
+    ctx.dosing = 2.0  # L/min → 折算 120 L/h（误差方向为负，PID 往回收）
     ctx._app = types.SimpleNamespace(
         cfg=types.SimpleNamespace(enable_dosing_flow=True))
     ctx.valve_learn = lambda: {"tables": {},
@@ -505,12 +518,14 @@ def section_b_controller():
         proto.AUTO_VC_KP: 10.0, proto.AUTO_VC_KI: 0.0,
         proto.AUTO_VC_KD: 0.0})
     ctx.devices["produce"] = ["dosingValve"]
-    ctx.dosing = 1.0
+    ctx.dosing = 1.0 / 60.0  # L/min → 折算 1 L/h，设定 2.0 → 误差 1 L/h
+    # 预置已受理开度，绕开「首次全开 100%」分支，专测 PID 误差口径。
+    ctl._reg_last["dosingValve"] = 0.0
 
     async def scenario_dosing():
         await _drive(ctl, ctx, [(1000, None)])
     asyncio.run(scenario_dosing())
-    check("B6 加药阀闭环：用加药流量计瞬时值（误差 1.0 → 10%，限幅 20）",
+    check("B6 加药阀闭环：用加药流量计瞬时值（误差 1 L/h → 10%，限幅 20）",
           ctx.cmds and ctx.cmds[0] == ("dosingValve", 10.0),
           "%s" % (ctx.cmds,))
 
@@ -1075,6 +1090,654 @@ def section_f_cycle_instance():
           "主流量计" in err_raw, "%r" % (err_raw,))
 
 
+# ===========================================================================
+#        G. 加药阀 flowSet L/h 改造（2026-12-15 用户实锅）
+# ===========================================================================
+
+def section_g_flow_lph():
+    """缺省 2.0 L/h 原值口径 / 同量纲公式 / 频率档 / sim / UI 文案。
+
+    [2026-12-15 二次订正] 用户「保持原来的值，之前的数值是对的，但是单位
+    错」⇒ 全部存量数值不折算（×60 迁移已撤销），只把单位标签改 L/h。
+    """
+    print("G. 加药阀流量设定 L/h（缺省原值 / 公式 / 频率档 / sim）")
+    f = autocontrol.dosing_pump_freq_raw
+    g = autocontrol.dosing_pump_flow_of_raw
+    check("G1 缺省 dosingValve flowSet == 2.0（L/h 口径原值）",
+          abs(proto.AUTO_VC_FLOW_SET_DEF["dosingValve"] - 2.0) < 1e-9
+          and abs(proto.AUTO_VC_FLOW_SET_DEF["inletValve"] - 10.0) < 1e-9,
+          "%s" % proto.AUTO_VC_FLOW_SET_DEF)
+    check("G2 dosing_pump_freq_raw(10,10,180)==180（同量纲满标）",
+          f(10.0, 10.0, 180) == 180, "%s" % f(10.0, 10.0, 180))
+    check("G3 dosing_pump_freq_raw(2,10,180)==36（非满标：2/10×180）",
+          f(2.0, 10.0, 180) == 36, "%s" % f(2.0, 10.0, 180))
+    check("G4 dosing_pump_flow_of_raw(90,10,180)==5.0 L/h",
+          abs(g(90, 10.0, 180) - 5.0) < 1e-9, "%s" % g(90, 10.0, 180))
+    _app_src = open(os.path.join(HERE, os.pardir, "hsfsrv", "app.py"),
+                    encoding="utf-8").read()
+    check("G5 估算链 _dose_est_flow 调用点除 60（保持 L/min）",
+          "dosing_pump_flow_of_raw(" in _app_src
+          and "self.cfg.dosing_pump_max_freq) / 60.0" in _app_src, "")
+
+    # ---- 频率控制 1~180 校验（两设备都停用场景）----
+    check("G13 频率档常量 AUTO_VC_FREQ_MIN/MAX == 1/180",
+          proto.AUTO_VC_FREQ_MIN == 1.0 and proto.AUTO_VC_FREQ_MAX == 180.0,
+          "%s/%s" % (proto.AUTO_VC_FREQ_MIN, proto.AUTO_VC_FREQ_MAX))
+    raw_ok = {"dosingValve": {proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FIXED,
+                              proto.AUTO_VC_OPEN_PCT: 180.0}}
+    clean, err = app_mod.App._validate_valve_control(
+        raw_ok, "G13", pump_freq=True)
+    check("G14 dosingValve 停用场景 openPct=180 通过（频率满量程）",
+          not err and abs(clean["dosingValve"][proto.AUTO_VC_OPEN_PCT]
+                          - 180.0) < 1e-9, "%s %s" % (clean, err))
+    for _bad in (0.0, 200.0):
+        _raw = {"dosingValve": {proto.AUTO_VC_OPEN_PCT: _bad}}
+        _clean, _err = app_mod.App._validate_valve_control(
+            _raw, "G15", pump_freq=True)
+        check("G15 dosingValve 停用场景 openPct=%s 夹到 1~180" % _bad,
+              not _err and 1.0 <= _clean["dosingValve"][
+                  proto.AUTO_VC_OPEN_PCT] <= 180.0
+              and _clean["dosingValve"][proto.AUTO_VC_OPEN_PCT] != _bad,
+              "%s" % _clean)
+    clean2, err2 = app_mod.App._validate_valve_control(
+        {"inletValve": {proto.AUTO_VC_OPEN_PCT: 180.0}}, "G16")
+    check("G16 inletValve 仍按 0~100 校验（180 夹到 100）",
+          not err2 and abs(clean2["inletValve"][proto.AUTO_VC_OPEN_PCT]
+                           - 100.0) < 1e-9, "%s" % clean2)
+
+    # ---- sim 虚拟 K24 流速寄存器随 time_unit ----
+    from hsfsrv import virtualdev
+    vdev = virtualdev.VirtualDosingFlowMeter(unit=7)
+    regs0 = vdev._regs()
+    check("G17 sim K24 time_unit=0：瞬时寄存器=227（2.27 L/min×100）",
+          (regs0[0x0017] << 16 | regs0[0x0018]) == 227,
+          "%s/%s" % (regs0[0x0017], regs0[0x0018]))
+    vdev.write_single(6, 0x0019, 1)
+    regs1 = vdev._regs()
+    check("G18 sim K24 time_unit=1：瞬时寄存器=13620（2.27×60×100 L/h）",
+          (regs1[0x0017] << 16 | regs1[0x0018]) == 13620,
+          "%s/%s" % (regs1[0x0017], regs1[0x0018]))
+
+    # ---- 三端 UI 静态文案锁 ----
+    _po = open(os.path.join(HERE, os.pardir, os.pardir, "client_py",
+                            "hsfsrv_client", "pages_other.py"),
+               encoding="utf-8").read()
+    _p14 = open(os.path.join(HERE, os.pardir, os.pardir, "webui_py",
+                             "hsfweb", "static", "js", "pages",
+                             "page14_remote.js"), encoding="utf-8").read()
+    check("G19 桌面/网页 UI：加药计量泵/频率控制/L/h 文案到位",
+          "加药计量泵" in _po and "频率控制" in _po
+          and "proto.AUTO_VC_FREQ_MAX" in _po
+          and "加药计量泵" in _p14 and '"L/h", 0.3' in _p14, "")
+
+    # ---- G20~G23：K24 time_unit 两档进 PID 闭环（2026-12-15 补洞）----
+    # _reg_flow_lph 把实测折算到设定量纲 L/h：time_unit=0（分钟档）实测
+    # 是 L/min → ×60；time_unit=1（小时档）实测已是 L/h → 原值。此前
+    # G17/G18 只锁了 sim 寄存器两档，**闭环比较侧**（_reg_flow_lph /
+    # _step_regulators）没有两档用例。用 FakeCtx 真驱动 PID 算误差。
+    async def _g_tu_probe(tu, flow_set, instant):
+        ctx = FakeCtx()
+        ctl = _make_ctl(ctx)
+        ctx.vc["produce"]["dosingValve"].update({
+            proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
+            proto.AUTO_VC_FLOW_SET: flow_set})
+        ctx.vpid["dosingValve"].update({
+            proto.AUTO_VC_KP: 10.0, proto.AUTO_VC_KI: 0.0,
+            proto.AUTO_VC_KD: 0.0})
+        ctx.devices["produce"] = ["dosingValve"]
+        ctx.dosing = instant
+        ctx._app = types.SimpleNamespace(
+            cfg=types.SimpleNamespace(enable_dosing_flow=True),
+            dosing_flow=types.SimpleNamespace(time_unit=tu))
+        ctx.valve_learn = lambda: {"tables": {},
+                                   "jumpFlow": {"dosingValve": 5.0}}
+        ctl._reg_last["dosingValve"] = 0.0
+        await _drive(ctl, ctx, [(1000, None)])
+        return ctx.cmds
+
+    # time_unit=1：实测 5.0 L/h、设定 10.0 → 误差 +5 → kp=10 → 50%（单步限幅 20）
+    _c = asyncio.run(_g_tu_probe(1, 10.0, 5.0))
+    check("G20 time_unit=1：实测已是 L/h（5.0 vs 设定 10 → 20% 上限步进）",
+          _c == [("dosingValve", 20.0)], "%s" % (_c,))
+    # time_unit=0：实测 5.0 L/min → 300 L/h，设定 10 → 误差 -290 → 夹 0%
+    # （首步限幅 20% 也夹到 0）。若没换算（旧口径），误差 10-5=+5 → 20%。
+    _c0 = asyncio.run(_g_tu_probe(0, 10.0, 5.0))
+    check("G21 time_unit=0：实测 L/min×60 → 误差为负（夹 0%，不再往上开）",
+          all(t == 0.0 for _r, t in _c0), "%s" % (_c0,))
+    # time_unit=0：实测 5.0 L/min→300 L/h；设定 300 L/h → 误差 0 → 无输出
+    _c0b = asyncio.run(_g_tu_probe(0, 300.0, 5.0))
+    check("G22 time_unit=0：实测 5 L/min=300 L/h、设定 300 → 误差 0（不动）",
+          _c0b == [], "%s" % (_c0b,))
+    # 静态：折算函数在 autocontrol 且 dosingValve 之外原样返回
+    # （进水阀 m³/h 绝不 ×60）。
+    _ac_src = open(os.path.join(HERE, os.pardir, "hsfsrv", "autocontrol.py"),
+                   encoding="utf-8").read()
+    check("G23 _reg_flow_lph：dosingValve 单独折算、进水阀原样",
+          "def _reg_flow_lph" in _ac_src
+          and 'if rid != "dosingValve":' in _ac_src
+          and "60.0 if tu == 0 else 1.0" in _ac_src, "")
+
+# ===========================================================================
+#   H. 故障恢复卡位补发 + 30s 自愈门（2026-12-17 用户实锅）
+# ===========================================================================
+
+class _RecReg(object):
+    """记录桩：set_position 记每次下发开度；pos_pct = 阀**实际**开度。
+
+    [为什么分开 pct/calls] 根因就是 `_reg_last` 只记目标、不记实际位置；
+    这里让 pos_pct 卡在 99 而目标 50，验证补发门真的看了实际开度。
+    """
+
+    def __init__(self, pos):
+        self.enabled = True
+        self.pos_pct = float(pos)
+        self.calls = []
+
+    async def set_position(self, pct):
+        self.calls.append(round(float(pct), 2))
+
+
+class _RecCtx(FakeCtx):
+    """FakeCtx + 可调实际开度调节桩（用 _RecReg 替换 regs）。"""
+
+    def __init__(self, pos_inlet=99.0, pos_dose=99.0):
+        FakeCtx.__init__(self)
+        self.regs = {"inletValve": _RecReg(pos_inlet),
+                     "dosingValve": _RecReg(pos_dose)}
+
+
+def _h_ctl_fixed(pos=99.0):
+    """固定开度 50% + 阀实际卡在 pos（缺省 99）的 ctl/ctx。"""
+    ctx = _RecCtx(pos_inlet=pos)
+    ctl = _make_ctl(ctx)
+    ctx.vc["produce"]["inletValve"].update({
+        proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FIXED,
+        proto.AUTO_VC_OPEN_PCT: 50.0})
+    ctx.devices["produce"] = ["inletValve"]
+    return ctx, ctl
+
+
+def section_h_recovery():
+    print("H. 故障恢复卡位补发 + 30s 自愈门（卡 99% 拉回 50%）")
+
+    # ---- H1 固定开度：目标 50、pos 卡 99 ⇒ 补发一次，2s 节流不刷屏 ----
+    ctx, ctl = _h_ctl_fixed(pos=99.0)
+
+    async def s1():
+        # 首拍正常下发 50（last=None 路径，不经过纠正节流）
+        await _drive(ctl, ctx, [(1000, None)])
+        # 阀仍卡 99：2000ms 触发一次纠正；3000ms 被 2s 节流挡住；
+        # 4000ms 距上次纠正 2s 再次放行；5000ms 又被挡。
+        await _drive(ctl, ctx, [(2000, None), (3000, None),
+                                (4000, None), (5000, None)])
+
+    asyncio.run(s1())
+    cmds = [p for rid, p in ctx.cmds if rid == "inletValve"]
+    check("H1 固定开度卡 99%：首拍下发 50 + 2s 节流补发（4s 再补），"
+          "不每拍刷屏",
+          cmds == [50.0, 50.0, 50.0], "%s" % (cmds,))
+
+    # ---- H2 到位不重发：pos≈target ⇒ 1 拍后不再下发（保护 B1 语义）----
+    ctx, ctl = _h_ctl_fixed(pos=50.0)
+
+    async def s2():
+        ctx.regs["inletValve"].pos_pct = 50.0
+        await _drive(ctl, ctx, [(1000, None), (2000, None),
+                                (3000, None), (4000, None)])
+
+    asyncio.run(s2())
+    cmds = [p for rid, p in ctx.cmds if rid == "inletValve"]
+    check("H2 阀实际已到位 50%：只首拍下发一次，后续不重发",
+          cmds == [50.0], "%s" % (cmds,))
+
+    # ---- H3 流量闭环：PID 目标稳定但 pos 远离目标 ⇒ 仍能下发 ----
+    ctx = _RecCtx(pos_inlet=99.0)
+    ctl = _make_ctl(ctx)
+    ctx.vc["produce"]["inletValve"].update({
+        proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FLOW,
+        proto.AUTO_VC_FLOW_SET: 10.0})
+    ctx.vpid["inletValve"].update({
+        proto.AUTO_VC_KP: 5.0, proto.AUTO_VC_KI: 0.0,
+        proto.AUTO_VC_KD: 0.0})
+    ctx.devices["produce"] = ["inletValve"]
+    ctx.velocity = 5.0          # 误差 +5 → PID 目标 25%（首拍）
+
+    async def s3():
+        # 首拍下发 25；此后保持流量不变 ⇒ PID 输出稳定 25，但阀卡在 99
+        # ⇒ 旧去重(target==last=25)会一直跳过；新门必须补发。
+        await _drive(ctl, ctx, [(1000, None), (2000, None),
+                                (3000, None), (4000, None)])
+
+    asyncio.run(s3())
+    cmds = [p for rid, p in ctx.cmds if rid == "inletValve"]
+    check("H3 流量闭环 PID 目标稳定但 pos=99 远离 25 ⇒ 仍补发"
+          "（2s 节流）",
+          len(cmds) >= 2 and cmds[0] == 25.0
+          and all(abs(c - 25.0) < 1e-6 for c in cmds),
+          "%s" % (cmds,))
+
+    # ---- H4 ZXQ / legacy SmartValve 两族：用真设备对象 + 记录桩 ----
+    # 设备层 set_position 无去重、调用即下发；这里换掉 master 让写
+    # 落到记录桩，pos_pct 由真设备类属性直读（两族同有该属性）。
+    from hsfsrv import devices as dev_mod
+
+    def _mk_real_dev(cls, pos):
+        dev = cls(lambda: None, 6, name="进水调节阀")
+        dev.pos_pct = float(pos)         # 模拟卡位（真设备属性）
+        calls = []
+
+        async def _record(pct):
+            calls.append(round(float(pct), 2))
+
+        dev.set_position = _record      # 记录桩：调用即"下发"
+        return dev, calls
+
+    class _RealDevCtx(FakeCtx):
+        """set_regulator 真调设备 set_position（两族共用同一入口）。"""
+
+        async def set_regulator(self, rid, pct):
+            dev = self.regulator(rid)
+            if dev is not None:
+                await dev.set_position(pct)
+            self.cmds.append((rid, round(float(pct), 2)))
+            return True, ""
+
+    for cls_name in ("SmartValve", "ZxqSmartValve"):
+        cls = getattr(dev_mod, cls_name)
+        dev, calls = _mk_real_dev(cls, 99.0)
+        ctx = _RealDevCtx()
+        ctx.regs["inletValve"] = dev
+        ctl = _make_ctl(ctx)
+        ctx.vc["produce"]["inletValve"].update({
+            proto.AUTO_VC_MODE: proto.AUTO_VC_MODE_FIXED,
+            proto.AUTO_VC_OPEN_PCT: 50.0})
+        ctx.devices["produce"] = ["inletValve"]
+
+        async def s4():
+            await _drive(ctl, ctx, [(1000, None), (2000, None)])
+
+        asyncio.run(s4())
+        check("H4 %s：目标 50、pos 卡 99 ⇒ 补发（调用真设备 set_position）"
+              % cls_name,
+              calls == [50.0, 50.0],
+              "%s" % (calls,))
+
+    # ---- H5 阀故障边沿：<30s 自愈不锁存 + 报警一条；>30s 才锁存 ----
+    # 用假业务层（fake_devices）+ 真 watcher；不真睡 30s，直接回拨
+    # `_sv_fault_since` 到 31s 前模拟持续故障。
+    import tempfile as _tf
+    import shutil as _sh
+    from fake_devices import build_fake_app as _bfa
+    from hsfsrv import config as _cfgmod
+
+    base = _tf.mkdtemp(prefix="hsf_vc_fault_")
+    try:
+        cfg = _cfgmod.Config()
+        cfg.resolve_paths(base)
+        cfg.config_path = os.path.join(base, "cfg", "x.json")
+        cfg.users_path = os.path.join(base, "cfg", "u.json")
+        os.makedirs(os.path.join(base, "cfg"), exist_ok=True)
+        cfg.port = 0
+        cfg.enable_serial = False
+        biz = _bfa(cfg, log=lambda m: None)
+        biz.server = type("_Srv", (), {
+            "frames": None,
+            "publish": None,
+        })()
+        frames = []
+
+        async def _pub(topic, payload):
+            frames.append((topic, payload))
+
+        biz.server.publish = _pub
+        sv = dev_mod.SmartValve(lambda: None, 6, name="进水调节阀")
+        biz.smart_valves = [sv]
+        store_rows = []
+        biz.store.insert_alarm = (
+            lambda kind, source, text, dev=None:
+            store_rows.append((kind, source, text, dev)) or True)
+        ctl = biz.auto_controller
+
+        async def s5():
+            # 边沿：Fault + E 码 ⇒ 一条报警，不锁存
+            sv.state = proto.HsfValveState.Fault
+            sv.fault_text = "E01 堵转"
+            await biz._watch_smart_valve_faults(1000)
+            n1 = len(frames)
+            latched_edge = ctl.fault_latched
+            # 自愈：回健康 ⇒ 不锁存、不推恢复帧、计时清零
+            sv.state = proto.HsfValveState.Open
+            sv.fault_text = ""
+            await biz._watch_smart_valve_faults(1100)
+            n2 = len(frames)
+            since_after = biz._sv_fault_since.get(0, -1)
+            latched_heal = ctl.fault_latched
+            # 再造故障边沿 + 回拨 since 到 31s 前 ⇒ 才锁存
+            sv.state = proto.HsfValveState.Fault
+            sv.fault_text = "E09 过力矩"
+            await biz._watch_smart_valve_faults(1200)
+            n_edge2 = len(frames)
+            latched_edge2 = ctl.fault_latched
+            biz._sv_fault_since[0] = biz._now_ms() - 31000
+            await biz._watch_smart_valve_faults(1210)
+            return (n1, latched_edge, n2, since_after, latched_heal,
+                    n_edge2, latched_edge2, ctl.fault_latched, len(frames))
+
+        (n1, latched_edge, n2, since_after, latched_heal,
+         n_edge2, latched_edge2, final_latched, n3) = asyncio.run(s5())
+        check("H5a 阀故障边沿：发一条报警、不锁存（<30s 自愈门）",
+              n1 == 1 and latched_edge is False,
+              "frames=%d latched=%r" % (n1, latched_edge))
+        check("H5b 30s 内自愈：不推恢复帧、计时清零、仍不锁存",
+              n2 == n1 and since_after == -1 and latched_heal is False,
+              "n1=%d n2=%d since=%r latched=%r"
+              % (n1, n2, since_after, latched_heal))
+        check("H5c 故障持续 >30s（回拨 since 模拟）⇒ 才锁存、不重复报警",
+              latched_edge2 is False and final_latched is True
+              and n_edge2 == n1 + 1 and n3 == n_edge2,
+              "latched_edge2=%r final=%r frames=%d/%d/%d"
+              % (latched_edge2, final_latched, n1, n_edge2, n3))
+
+        # ---- H5d 加药调节阀：同一 30s 自愈门（单值状态，非 dict）----
+        biz2 = _bfa(cfg, log=lambda m: None)
+        frames2 = []
+
+        async def _pub2(topic, payload):
+            frames2.append((topic, payload))
+
+        biz2.server = type("_Srv2", (), {})()
+        biz2.server.publish = _pub2
+        dv = dev_mod.DosingValve(lambda: None, 8, name="加药调节阀")
+        biz2.dosing_valve = dv
+        biz2.store.insert_alarm = lambda *a, **k: True
+        ctl2 = biz2.auto_controller
+
+        async def s5d():
+            dv.state = proto.HsfValveState.Fault
+            dv.fault_text = "动作超时"
+            await biz2._watch_dosing_valve_fault(2000)
+            n_edge = len(frames2)
+            latched_edge = ctl2.fault_latched
+            # 自愈：不锁存、计时清零
+            dv.state = proto.HsfValveState.Open
+            dv.fault_text = ""
+            await biz2._watch_dosing_valve_fault(2100)
+            since_heal = biz2._dv_fault_since
+            latched_heal = ctl2.fault_latched
+            # 新故障 + 回拨 since ⇒ 30s 到点锁存
+            dv.state = proto.HsfValveState.Fault
+            dv.fault_text = "动作超时"
+            await biz2._watch_dosing_valve_fault(2200)
+            n_edge2 = len(frames2)
+            biz2._dv_fault_since = biz2._now_ms() - 31000
+            await biz2._watch_dosing_valve_fault(2210)
+            return (n_edge, latched_edge, since_heal, latched_heal,
+                    n_edge2, ctl2.fault_latched, len(frames2))
+
+        (d1, dl1, ds, dl2, d2, dl3, d3) = asyncio.run(s5d())
+        check("H5d 加药阀：边沿报警不锁存 + 自愈清计时 + "
+              ">30s 才锁存、不重复报警",
+              d1 == 1 and dl1 is False and ds == -1 and dl2 is False
+              and d2 == d1 + 1 and dl3 is True and d3 == d2,
+              "frames=%d/%d/%d latched=%r/%r/%r since=%r"
+              % (d1, d2, d3, dl1, dl2, dl3, ds))
+    finally:
+        _sh.rmtree(base, ignore_errors=True)
+
+    # ---- H6 静态守卫：去重判据确实看了 pos_pct，且节流 key 是 reg_correct ----
+    _ac_src = open(os.path.join(HERE, os.pardir, "hsfsrv", "autocontrol.py"),
+                   encoding="utf-8").read()
+    check("H6 静态守卫：REG_POS_CORRECT_EPS + pos_pct 到位判据 + "
+          "reg_correct 节流在源码里",
+          "REG_POS_CORRECT_EPS = 2.0" in _ac_src
+          and 'getattr(dev, "pos_pct", None)' in _ac_src
+          and '"reg_correct_" + rid' in _ac_src
+          and "REG_CORRECT_THROTTLE_MS = 2000" in _ac_src,
+          "")
+
+
+def section_i_runtime():
+    """[2026-12-17 主界面过滤卡] runtimeValveControl 运行中热改（I1~I5）。
+
+    真 App + 真 XLink + --sim（临时端口）。热改只作用运行对象、不停机不换相；
+    手动模式拒绝；坏值 fail-closed；手动 fixed 开度 0x011E 通路可用性。
+    """
+    print("I. runtimeValveControl 运行中热改（I1~I5）")
+    base = tempfile.mkdtemp(prefix="hsf_vc_runtime_")
+    log = []
+    errors = []
+    port_holder = [0]
+    biz_holder = [None]
+
+    def _rvc(rid, **fields):
+        return {"section": "auto", "runtimeValveControl": {rid: fields}}
+
+    def scenario():
+        try:
+            biz = biz_holder[0]
+            port = port_holder[0]
+            deadline = time.time() + 20
+            while time.time() < deadline and not _port_open(port):
+                time.sleep(0.1)
+            c = Client("127.0.0.1", port)
+            c.hello()
+            ok, info = c.login("root", "root")
+            if not ok:
+                raise RuntimeError("root 登录失败：%s" % (info,))
+
+            # ---- I3 手动模式热改被拒（先测，避免污染自动场景）----
+            r = c.request(proto.CMD_CONFIG_SET,
+                          bson.encode(_rvc("inletValve", mode="flow",
+                                           flowSet=9.0)), wait=8.0)
+            doc = r[1] if r else {}
+            check("I3 手动模式热改被拒（明确 err 提示固定开度通路）",
+                  doc.get("ok") is False
+                  and "固定开度" in str(doc.get("err")),
+                  "ok=%s err=%r" % (doc.get("ok"), doc.get("err")))
+
+            # ---- I4 坏值 fail-closed 整包拒（配置不变）----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": "auto",
+                "runtimeValveControl": {
+                    "inletValve": {"mode": "fixed", "openPct": 42.0},
+                    "dosingValve": {"mode": "bogus"},
+                }}), wait=8.0)
+            doc = r[1] if r else {}
+            before = dict(biz.cfg.auto["produce"][proto.AUTO_VC_KEY]
+                          ["inletValve"])
+            check("I4 坏值（mode=bogus）整包拒，配置不变",
+                  doc.get("ok") is False
+                  and "fixed/flow" in str(doc.get("err"))
+                  and before == proto.default_valve_control("inletValve"),
+                  "ok=%s err=%r before=%s" % (
+                      doc.get("ok"), doc.get("err"), before))
+
+            # ---- I1 自动单模式热改 fixed→flow（不停机/不换相）----
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": "auto",
+                "modes": {"produce": {
+                    "devices": ["inletValve"],
+                    proto.AUTO_VC_KEY: {"inletValve": {
+                        "mode": "fixed", "openPct": 50.0}},
+                }},
+            }), wait=8.0)
+            check("I1a 产水模式配 fixed/50% 受理",
+                  r and r[1].get("ok") is True,
+                  "ok=%s" % (r[1].get("ok") if r else None))
+            c.request(proto.CMD_RUN_MODE, bson.encode({"mode": 1}), wait=5.0)
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": True, proto.KEY_AUTO_MODE: "produce"}), wait=8.0)
+            check("I1b 自动运行启动受理", r and r[1].get("ok") is True,
+                  "ok=%s" % (r[1].get("ok") if r else None))
+            # 等进入运行相（保活）。
+            phase = ""
+            deadline = time.time() + 25.0
+            while time.time() < deadline:
+                st = c.request(proto.CMD_RUN_MODE, b"", wait=5.0)
+                phase = ((st[1] or {}).get(proto.KEY_AUTO_PHASE)
+                         if st else "") or ""
+                if phase == "running":
+                    break
+                time.sleep(0.3)
+            check("I1c 进入运行相", phase == "running", "phase=%s" % phase)
+            log_before = len(log)
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode(
+                _rvc("inletValve", mode="flow", flowSet=12.5)), wait=8.0)
+            doc = r[1] if r else {}
+            echo = (doc.get("runtimeValveControl") or {}).get("inletValve", {})
+            vc_cfg = (biz.cfg.auto["produce"][proto.AUTO_VC_KEY]
+                      ["inletValve"])
+            ctl = biz.auto_controller
+            eff = ctl._valve_control_for(
+                ctl._mode_cfg_for(ctl.mode), ctl.mode, "inletValve")
+            st = c.request(proto.CMD_RUN_MODE, b"", wait=5.0)
+            running_after = bool((st[1] or {}).get(proto.KEY_AUTO_RUNNING))
+            check("I1d 热改 flow/12.5：ok + 回显生效值",
+                  doc.get("ok") is True
+                  and echo.get(proto.AUTO_VC_MODE) == "flow"
+                  and abs(float(echo.get(proto.AUTO_VC_FLOW_SET)) - 12.5)
+                  < 1e-6,
+                  "ok=%s echo=%s" % (doc.get("ok"), echo))
+            check("I1e cfg.auto + 运行生效值都更新（下一拍 PID 现读）",
+                  vc_cfg.get(proto.AUTO_VC_MODE) == "flow"
+                  and abs(float(vc_cfg.get(proto.AUTO_VC_FLOW_SET)) - 12.5)
+                  < 1e-6
+                  and eff.get(proto.AUTO_VC_MODE) == "flow"
+                  and abs(float(eff.get(proto.AUTO_VC_FLOW_SET)) - 12.5)
+                  < 1e-6,
+                  "cfg=%s eff=%s" % (vc_cfg, eff))
+            check("I1f 热改后仍自动运行、相位不回退、无停机日志",
+                  running_after and phase == "running"
+                  and (st[1] or {}).get(proto.KEY_AUTO_PHASE) == "running"
+                  and not any("停止自动运行" in m or "已停止" in m
+                              for m in log[log_before:]),
+                  "running=%s phase=%s log=%r" % (
+                      running_after,
+                      (st[1] or {}).get(proto.KEY_AUTO_PHASE),
+                      log[log_before:][-3:]))
+            c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": False}), wait=8.0)
+
+            # ---- I2 组合循环（带实例覆盖）热改当前实例 ----
+            def _inst(mid, vc):
+                return {"mode": mid, "devices": ["inletValve"],
+                        "timerEnabled": True, "timerMinutes": 5,
+                        "valveControl": vc}
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode({
+                "section": "auto",
+                "cycle": {"instances": [
+                    _inst("produce", {"inletValve": {
+                        "mode": "fixed", "openPct": 30.0}}),
+                    _inst("rinse", {"inletValve": {
+                        "mode": "fixed", "openPct": 70.0}}),
+                ]},
+            }), wait=8.0)
+            check("I2a 配置组合循环两实例（各自 fixed 覆盖）受理",
+                  r and r[1].get("ok") is True,
+                  "ok=%s" % (r[1].get("ok") if r else None))
+            r = c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": True, proto.KEY_AUTO_MODE: proto.AUTO_MODE_AUTO}),
+                wait=8.0)
+            check("I2b 组合循环启动受理", r and r[1].get("ok") is True,
+                  "ok=%s" % (r[1].get("ok") if r else None))
+            deadline = time.time() + 25.0
+            while time.time() < deadline:
+                st = c.request(proto.CMD_RUN_MODE, b"", wait=5.0)
+                phase = ((st[1] or {}).get(proto.KEY_AUTO_PHASE)
+                         if st else "") or ""
+                if phase == "running":
+                    break
+                time.sleep(0.3)
+            check("I2c 组合循环进入运行相", phase == "running",
+                  "phase=%s" % phase)
+            ctl = biz.auto_controller
+            idx_before = ctl._cycle_stage_index()
+            owner_before = ctl._cycle_stages()[idx_before].get("_owner") \
+                if 0 <= idx_before < len(ctl._cycle_stages()) else None
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode(
+                _rvc("inletValve", mode="flow", flowSet=18.0)), wait=8.0)
+            doc = r[1] if r else {}
+            echo = (doc.get("runtimeValveControl") or {}).get("inletValve", {})
+            inst_vc = ctl._cycle_cfg["instances"][owner_before][
+                "valve_control"]["inletValve"]
+            cfg_vc = biz.cfg.auto_cycle["instances"][owner_before][
+                "valve_control"]["inletValve"]
+            eff = ctl._valve_control_for(
+                ctl._mode_cfg_for(ctl.mode), ctl.mode, "inletValve")
+            check("I2d 热改当前实例：ok + 回显 flow/18",
+                  doc.get("ok") is True
+                  and echo.get(proto.AUTO_VC_MODE) == "flow"
+                  and abs(float(echo.get(proto.AUTO_VC_FLOW_SET)) - 18.0)
+                  < 1e-6,
+                  "ok=%s echo=%s" % (doc.get("ok"), echo))
+            check("I2e _cycle_cfg 原始实例 + cfg.auto_cycle 都更新（持久化）",
+                  inst_vc.get(proto.AUTO_VC_MODE) == "flow"
+                  and abs(float(inst_vc.get(proto.AUTO_VC_FLOW_SET)) - 18.0)
+                  < 1e-6
+                  and cfg_vc.get(proto.AUTO_VC_MODE) == "flow"
+                  and abs(float(cfg_vc.get(proto.AUTO_VC_FLOW_SET)) - 18.0)
+                  < 1e-6,
+                  "inst=%s cfg=%s" % (inst_vc, cfg_vc))
+            check("I2f _mode_cfg_for 读到新值（当前阶段生效）且不换相",
+                  eff.get(proto.AUTO_VC_MODE) == "flow"
+                  and abs(float(eff.get(proto.AUTO_VC_FLOW_SET)) - 18.0)
+                  < 1e-6
+                  and ctl._cycle_stage_index() == idx_before,
+                  "eff=%s idx=%s/%s" % (
+                      eff, idx_before, ctl._cycle_stage_index()))
+            c.request(proto.CMD_AUTO_CONTROL, bson.encode(
+                {"on": False}), wait=8.0)
+
+            # ---- I5 手动 fixed 开度下发 0x011E（命令通路可用）----
+            # 停自动后必须显式切回手动：0x011E 在自动模式下被闸拒。
+            r = c.request(proto.CMD_RUN_MODE, bson.encode({"mode": 0}),
+                          wait=8.0)
+            check("I5-pre 切回手动模式受理", r and r[1].get("ok") is True,
+                  "ok=%s" % (r[1].get("ok") if r else None))
+            r = c.request(proto.CMD_CONFIG_SET, bson.encode(
+                {"section": "auto", "runtimeValveControl": {
+                    "inletValve": {"mode": "fixed", "openPct": 55.0}}}),
+                wait=8.0)
+            doc = r[1] if r else {}
+            check("I5a 手动热改仍拒（fixed 也要走 0x011E）",
+                  doc.get("ok") is False, "ok=%s err=%r" % (
+                      doc.get("ok"), doc.get("err")))
+            r = c.request(proto.CMD_SMART_VALVE_CONTROL, bson.encode(
+                {"index": 0, proto.SV_KEY_POS_REQ: 55.0}), wait=8.0)
+            doc = r[1] if r else {}
+            sv = (biz.smart_valves or [None])[0]
+            cmd = getattr(sv, "_cmd_target", None) if sv else None
+            pos = getattr(sv, "pos_pct", None) if sv else None
+            # sim 虚拟执行器可能已经在 55% 附近（保持档放行），两种都算通路通。
+            reached = (cmd is not None and abs(float(cmd) - 55.0) < 1e-6) \
+                or (pos is not None and abs(float(pos) - 55.0) < 1.0)
+            check("I5b 手动 fixed 开度 0x011E 通路可用（ok + 目标/到位）",
+                  doc.get("ok") is True and reached,
+                  "ok=%s err=%r target=%r pos=%r" % (
+                      doc.get("ok"), doc.get("err"), cmd, pos))
+        except Exception:                               # noqa: BLE001
+            errors.append(traceback.format_exc())
+
+    async def main():
+        cfg, business, server = await _spin(base, log.append)
+        biz_holder[0] = business
+        port_holder[0] = server.port
+        import threading
+        t = threading.Thread(target=scenario, daemon=True)
+        t.start()
+        while t.is_alive():
+            await asyncio.sleep(0.1)
+        await server.stop()
+
+    try:
+        asyncio.run(main())
+    except Exception:                                   # noqa: BLE001
+        errors.append(traceback.format_exc())
+    for e in errors:
+        check("I 场景异常", False, e)
+    shutil.rmtree(base, ignore_errors=True)
+
+
 def main():
     global PASS, FAIL
     try:
@@ -1085,6 +1748,9 @@ def main():
         section_c_e2e()
         section_d_live_loop()
         section_e_autotune()
+        section_g_flow_lph()
+        section_h_recovery()
+        section_i_runtime()
     except Exception:                                   # noqa: BLE001
         traceback.print_exc()
     print("\n汇总：PASS %d / FAIL %d" % (PASS, FAIL))

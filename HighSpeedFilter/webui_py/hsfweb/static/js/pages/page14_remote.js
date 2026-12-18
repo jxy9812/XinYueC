@@ -69,6 +69,37 @@
     return list;
   }
 
+  /* [禁用设备快照 2026-12-18] 自动模式（单模式块 + 循环实例）「启动设备」
+   * 的可选清单按配置的设备启停过滤（用户口径「禁用的设备不出现在可选
+   * 列表」）。这里存**最近一次 GET 应答**里带过的两节（缺键不覆盖——局
+   * 部应答不冲，与 svConfigSeen 同一纪律）；没有快照 = 全部可选（旧口径）。
+   * 判定口径与桌面 `_auto_disabled_devices` 逐值同源：
+   *   · dosingValve: collect.dosingValveEnabled **显式 false** → 禁用
+   *     （缺键 = 老服务端/未配 → 可选）；
+   *   · dosingPump:  collect.dosingPumpEnabled 显式 false → 禁用；
+   *   · inletValve:  smart_valves.items 到过且**启用台数为 0**（现场只有
+   *     一台进水调节阀）→ 禁用；items 缺席/空表 = 没数据 → 可选；
+   *   · 其余（valve1..6/stirPump/inletPump/dosingStirPump）无启用开关
+   *     → 恒可选。 */
+  var autoDisSnap = { collect: null, svItems: null };
+
+  function autoDisabledDevices() {
+    var out = [];
+    var c = autoDisSnap.collect;
+    if (c) {
+      if (c.dosingValveEnabled === false) out.push("dosingValve");
+      if (c.dosingPumpEnabled === false) out.push("dosingPump");
+    }
+    var items = autoDisSnap.svItems;
+    if (Array.isArray(items) && items.length &&
+        !items.some(function (it) {
+          return it && typeof it === "object" && it.enabled !== false;
+        })) {
+      out.push("inletValve");
+    }
+    return out;
+  }
+
   var REMOTE_TOC_GROUPS = [
     ["运行控制", ["运行模式", "自动运行", "自动模式配置", "连接信息"]],
     ["采集与显示", ["采集配置", "模拟量与显示"]],
@@ -267,13 +298,16 @@
      同值（防手滑 + GET 快照体积）；达到后「添加」置灰。 */
   var AUTO_CYCLE_INSTANCES_MAX = 32;
   /* [可参与循环的模式池] 与 server_py proto.AUTO_CYCLE_MODE_POOL 同源
-     （＝AUTO_MODES 四模式：产水/反洗/顺洗/放水）——放水**可以**被加进
-     循环（缺省列表里没有它只是缺省，不是禁令）。 */
+     （＝AUTO_MODES **五模式**：产水/反洗/顺洗/放水/搅拌——2026-12-18
+     用户「web端没有搅拌模式，没对齐客户端」补齐 stir；此前本地写死四
+     模式漏了 2026-11-27 加的搅拌）——放水**可以**被加进循环（缺省列表
+     里没有它只是缺省，不是禁令）。 */
   var CYCLE_MODE_POOL = [
     ["produce", "产水模式"],
     ["backwash", "反洗模式"],
     ["rinse", "顺洗模式"],
     ["drain", "放水模式"],
+    ["stir", "搅拌模式"],
   ];
   /* [嵌套组合实例 2026-11-27 用户「自动循环支持嵌套，可以添加一个组合
      模式，组合模式中可以再添加多个模式并且可以设置循环几遍」] 协议键与
@@ -311,6 +345,11 @@
              timerEnabled: true, timerMinutes: 10 },
     drain: { pressEnabled: false, pressThreshold: 0.5, pressCompare: "gt",
              timerEnabled: true, timerMinutes: 10 },
+    /* [2026-12-18 补搅拌] 与服务端旧键合成缺省同口径（压差关 + 定时
+     * 开 10 分钟——synthesize_cycle_instances 对无显式条件的模式给
+     * timer_minutes=10）。 */
+    stir: { pressEnabled: false, pressThreshold: 0.5, pressCompare: "gt",
+            timerEnabled: true, timerMinutes: 10 },
   };
   /* [未知模式 id 的通用缺省] 与 client proto.AUTO_CYCLE_STAGE_CFG_DEF
      同值（压差关 + 定时开 10 分钟）。 */
@@ -391,9 +430,29 @@
       turb2HoldMs: 0,
       timerEnabled: !!d.timerEnabled,
       timerMinutes: d.timerMinutes,
+      /* [定时切换支持秒/分钟 2026-12-18] 定时时长与延迟/时长/强制三组同款
+       * (值, 单位)：值 float 可小数、单位 s/m 可切换（内部毫秒服务端现算）。
+       * 单位缺省 **m**（与 timerMinutes 分钟语义一致；延迟/时长/强制缺省
+       * 仍是秒）；值与 timerMinutes 同源（老配置只有 timerMinutes ⇒ 值=
+       * 分钟数、单位 m）。 */
+      timerValue: d.timerMinutes,
+      timerUnit: TIME_UNIT.m,
       stirRpm: RPM.def,
       stirReverse: false,
       stirAccelRpmS: ACCEL.def,
+      /* [搅拌电机扩展 + 强制运行时间 2026-12-17 任务C] 三组 (启用, 值,
+       * 单位)：延迟启动 / 启动时长（前提=勾了 stirPump）与实例级强制
+       * 运行时间（挡全部触发；≤定时 fail-closed 整包拒在服务端）。
+       * 值 = 当前单位下的量（支持小数、可设 0），单位 s（缺省）/m。 */
+      stirDelayEnabled: false,
+      stirDelayValue: 0,
+      stirDelayUnit: TIME_UNIT.def,
+      stirRunEnabled: false,
+      stirRunValue: 0,
+      stirRunUnit: TIME_UNIT.def,
+      forceRunEnabled: false,
+      forceRunValue: 0,
+      forceRunUnit: TIME_UNIT.def,
       resetValvesOnStop: true,
       resetValvesOnEstop: false,
       stirSwitchPolicy: SWITCH_DEF,
@@ -536,12 +595,56 @@
     out.timerMinutes = numOr(pick(inst.timerMinutes, inst.timer_minutes),
                              out.timerMinutes,
                              CYCLE.minMinutes, CYCLE.maxMinutes, true);
+    /* [定时切换支持秒/分钟 2026-12-18] (值, 单位) 新键：值 float（不取整
+     * ——小数要保住）、单位只认 s/m。**老配置回显迁移**：原始对象没有
+     * timerUnit（camelCase/snake_case 都没有）⇒ 值=分钟数、单位 m（与
+     * 桌面 _coerce_cycle_instance / 服务端 normalize 同口径；判据读原始
+     * inst——out 已被 defCycleInstance 填了缺省单位 m，读 out 会把
+     * 「没配」当成「配了」）。 */
+    if (pick(inst.timerUnit, inst.timer_unit) !== undefined) {
+      var itu = pick(inst.timerUnit, inst.timer_unit);
+      out.timerUnit = itu === TIME_UNIT.m ? TIME_UNIT.m : TIME_UNIT.def;
+      out.timerValue = numOr(
+        pick(inst.timerValue, inst.timer_value),
+        out.timerValue, 0,
+        TIME_UNIT.msMax / TIME_UNIT.factorMs[out.timerUnit]);
+    } else {
+      out.timerUnit = TIME_UNIT.m;
+      out.timerValue = out.timerMinutes;
+    }
     out.stirRpm = numOr(pick(inst.stirRpm, inst.stir_rpm), out.stirRpm,
                         RPM.min, RPM.max, true);
     out.stirReverse = boolOr(pick(inst.stirReverse, inst.stir_reverse),
                              out.stirReverse);
     out.stirAccelRpmS = numOr(pick(inst.stirAccelRpmS, inst.stir_accel_rpm_s),
                               out.stirAccelRpmS, ACCEL.min, ACCEL.max, true);
+    /* [搅拌电机扩展 + 强制运行时间 2026-12-17 任务C] 三组 (启用, 值, 单位)：
+     * 值 float（不取整——小数要保住）、单位只认 s/m（非法回缺省秒），
+     * 与服务端宽松取同口径（snake_case 兜底同款）。 */
+    out.stirDelayEnabled = boolOr(
+      pick(inst.stirDelayEnabled, inst.stir_delay_enabled),
+      out.stirDelayEnabled);
+    out.stirDelayValue = numOr(
+      pick(inst.stirDelayValue, inst.stir_delay_value),
+      out.stirDelayValue, 0, TIME_UNIT.msMax / 1000.0);
+    var sdu = pick(inst.stirDelayUnit, inst.stir_delay_unit);
+    out.stirDelayUnit = sdu === TIME_UNIT.m ? TIME_UNIT.m : TIME_UNIT.def;
+    out.stirRunEnabled = boolOr(
+      pick(inst.stirRunEnabled, inst.stir_run_enabled),
+      out.stirRunEnabled);
+    out.stirRunValue = numOr(
+      pick(inst.stirRunValue, inst.stir_run_value),
+      out.stirRunValue, 0, TIME_UNIT.msMax / 1000.0);
+    var sru = pick(inst.stirRunUnit, inst.stir_run_unit);
+    out.stirRunUnit = sru === TIME_UNIT.m ? TIME_UNIT.m : TIME_UNIT.def;
+    out.forceRunEnabled = boolOr(
+      pick(inst.forceRunEnabled, inst.force_run_enabled),
+      out.forceRunEnabled);
+    out.forceRunValue = numOr(
+      pick(inst.forceRunValue, inst.force_run_value),
+      out.forceRunValue, 0, TIME_UNIT.msMax / 1000.0);
+    var fru = pick(inst.forceRunUnit, inst.force_run_unit);
+    out.forceRunUnit = fru === TIME_UNIT.m ? TIME_UNIT.m : TIME_UNIT.def;
     out.resetValvesOnStop = boolOr(
       pick(inst.resetValvesOnStop, inst.reset_valves_on_stop),
       out.resetValvesOnStop);
@@ -600,6 +703,13 @@
   var RPM = { min: 0, max: 1440, def: 1440, ratedRpm: 1440.0, ratedHz: 50.0 };
   /* [2026-11-25] 搅拌变频器加速度（rpm/s；0=跟随变频器当前加速时间）。 */
   var ACCEL = { min: 0, max: 1440, def: 0 };
+  /* [搅拌电机扩展 + 强制运行时间 2026-12-17 任务C] 三组时长的单位与上限：
+   * 值 = **当前单位**下的量（支持小数、可设 0），上限按 24h 毫秒换算
+   * （秒 2678400 / 分钟 44640）。键名/枚举与 server_py / client_py proto
+   * 逐字同步（AUTO_TIME_UNIT_S/M、AUTO_CYCLE_DURATION_MS_MAX）。 */
+  var TIME_UNIT = { s: "s", m: "m", def: "s",
+                    labels: [["s", "秒"], ["m", "分钟"]],
+                    factorMs: { s: 1000, m: 60000 }, msMax: 2678400000 };
   /* [2026-11-25] 搅拌最高转速限制（全局；100~1440，缺省 1440=不额外限制）。 */
   var STIRMAX = { min: 100, max: 1440, def: 1440 };
   var POLL = { min: 50, max: 60000 };
@@ -1173,6 +1283,34 @@
      * 顶部的本地兜底 + 缺省不勾口径，见该处注释）。 */
     var devicesList = mergeDosingStirPump(
       HSF.registry && HSF.registry.autoDevices);
+    /* [禁用设备过滤 2026-12-18] 一个「启动设备」多选的条目方案：可见 =
+     * 未禁用设备；配置里已勾选、但如今被禁用的存量 id 追加在尾部为
+     * **置灰锁定条目**（勾选态保留 → 载荷不静默丢，用户看得见、改不了；
+     * 重新启用设备后自然回到可选列表）。checked/locked 是 plan 列表的
+     * **下标**（与 multiCheckCombo 的 checked/locked 选项同形）。
+     * instDevices 传 undefined = 构造态全不勾（新建实例/无快照）。 */
+    function deviceComboPlan(instDevices) {
+      var disabled = {};
+      autoDisabledDevices().forEach(function (id) { disabled[id] = true; });
+      var have = {};
+      (instDevices || []).forEach(function (id) { have[id] = true; });
+      var plan = { labels: [], values: [], checked: [], locked: [] };
+      devicesList.forEach(function (d) {
+        if (disabled[d.id]) return;          /* 禁用：不进可选列表 */
+        plan.labels.push(d.name);
+        plan.values.push(d.id);
+        if (have[d.id]) plan.checked.push(plan.values.length - 1);
+      });
+      devicesList.forEach(function (d) {
+        if (disabled[d.id] && have[d.id]) {  /* 存量占位（锁定恒勾选） */
+          plan.labels.push(d.name);
+          plan.values.push(d.id);
+          plan.checked.push(plan.values.length - 1);
+          plan.locked.push(plan.values.length - 1);
+        }
+      });
+      return plan;
+    }
     /* [只发服务端认识的模式 2026-11-18] null = 未知（还没收到 auto 回显
      * ）⇒ 只发通用子集；已知 ⇒ 只发服务端回显里出现过的键 ⇒ C 服务端
      * （只认三个模式）不会因为多一个「放水模式」而**整包拒**。 */
@@ -1196,12 +1334,34 @@
     stirMax.title = "搅拌泵最高转速上限（rpm）：自动/手动/点动给定都不得超过";
     stirMaxHint = HSF.el("span.caption", {
       text: "所有模式和手动调速都不得超过此值" });
+    /* 当前生效的搅拌最高转速（输入越界/空串回缺省）。实例行建行、载荷
+     * 钳位与联动回扫共用这一份，别各写各的 clampInt（口径漂移实锅源）。 */
+    function stirMaxCap() {
+      return stirMax
+        ? clampInt(stirMax, STIRMAX.def, STIRMAX.min, STIRMAX.max)
+        : STIRMAX.def;
+    }
+    /* [web 对齐桌面 2026-12-18] 循环实例行（含组内子行，递归）的转速框
+     * 上限同样随 stirMax 收口——桌面 CycleInstanceDialog 的
+     * rpm.setRange 上限随 stir_max（pages_other.py:11472 同款）。 */
+    function applyStirMaxToCycleRows(rows, v) {
+      (rows || []).forEach(function (row) {
+        if (row.rpm) {
+          row.rpm.max = String(v);
+          if (parseInt(row.rpm.value, 10) > v) row.rpm.value = String(v);
+        }
+        if (Array.isArray(row.children)) {
+          applyStirMaxToCycleRows(row.children, v);
+        }
+      });
+    }
     function applyStirMax() {
-      var v = clampInt(stirMax, STIRMAX.def, STIRMAX.min, STIRMAX.max);
+      var v = stirMaxCap();
       modeBlocks.forEach(function (blk) {
         blk.rpm.max = String(v);
         if (parseInt(blk.rpm.value, 10) > v) blk.rpm.value = String(v);
       });
+      applyStirMaxToCycleRows(cycle.list, v);
       setText(stirMaxHint, "所有模式和手动调速都不得超过 " + v + " rpm");
     }
     stirMax.addEventListener("input", applyStirMax);
@@ -1212,6 +1372,12 @@
         HSF.el("span.spin-suffix", { text: " rpm" })]),
       stirMaxHint,
     ]));
+    /* [2026-12-18 用户「自动循环不是放第一个了吗，web端没同步」] 对齐桌面
+     * CycleInstanceDialog 组装序：**自动循环区排卡片第一小节**（模式块
+     * 之前）——页内目录的三级条目顺序跟随 DOM 顺序，「自动循环（组合
+     * 模式「自动」）」目录项也随之排第一。function 声明有提升，此处
+     * 调用先于定义合法。 */
+    autoCardBody.push(buildCycleSection());
     modesList.forEach(function (m) {
       if (m.id === "auto") return;        /* 组合模式不进配置块（参考同款） */
       var blk = buildModeBlock(m.id, m.name, devicesList);
@@ -1226,7 +1392,6 @@
     globalPidEd = buildGlobalPidSection();
     autoCardBody.push(globalPidEd.root);
     autoCardBody.push(buildLightsSection());
-    autoCardBody.push(buildCycleSection());
     var btnAutoApply = HSF.el("button.btn", {
       type: "button", text: "应用自动配置（需管理员）",
     });
@@ -1843,12 +2008,15 @@
       anPressHigh, HSF.el("span.spin-suffix", { text: " MPa" })]);
     var anTempCh = newChannelSelect("温度传感器通道",
       "电机温度传感器接在第几路（缺省 CH1）；与压差计同一通道时温度判定失效", 1);
-    var anTempLow = numInput(-100, 100, 5, 0, false);
+    /* [web 对齐桌面 2026-12-18] 定点 1 位小数框（桌面 setDecimals(1)
+     * 同款，可设 75.5 这类半度值；此前 numInput+clampInt 整数口径把
+     * 小数截掉）。载荷/回显同步走浮点（clampFloat / toFixed(1)）。 */
+    var anTempLow = fixedInput(-100, 100, 0, 1, false);
     anTempLow.setAttribute("aria-label", "温度下限");
     anTempLow.title = "温度传感器量程下限（℃）：4mA 对应的值";
     var anTempLowWrap = HSF.el("span.spin-unit", null, [
       anTempLow, HSF.el("span.spin-suffix", { text: " ℃" })]);
-    var anTempHigh = numInput(-50, 500, 5, 100, false);
+    var anTempHigh = fixedInput(-50, 500, 100, 1, false);
     anTempHigh.setAttribute("aria-label", "温度上限");
     anTempHigh.title = "温度传感器量程上限（℃）：20mA 对应的值";
     var anTempHighWrap = HSF.el("span.spin-unit", null, [
@@ -2143,8 +2311,21 @@
      *   用量标签不挂：它是「用量：12.3 MB / 50 MB」这种按空格折行的文案。 */
     var dbPathLabel = HSF.el("div.usage-label.path", { text: "当前库文件：--" });
     var btnStorageSave = HSF.el("button.btn", { type: "button", text: "保存（需管理员）" });
+    /* [长期累计 2026-12-15 用户口径] 数据存储卡底部「运行统计」：三个长期
+     * 累计当前值（0x0127 读；三个分别可清）——产水量/清洗量清零出口放这里
+     * （加药量清零保留在「加药计量泵参数」卡）；清零 = 服务端清对应累计 +
+     * cfg runtime 写 0 落盘（另两项不变），前端 confirm 二次确认。 */
+    var statProd = HSF.el("div.caption", { text: "产水量：--" });
+    var statClean = HSF.el("div.caption", { text: "清洗量：--" });
+    var statDose = HSF.el("div.caption", { text: "加药量：--" });
+    var btnStatProdReset = HSF.el("button.btn",
+      { type: "button", text: "产水量清零（危险）" });
+    var btnStatCleanReset = HSF.el("button.btn",
+      { type: "button", text: "清洗量清零（危险）" });
+    var statStatus = caption("");
     cfgControls.push(stEnable.cb, stPath, stSample, stTrigger, stMax,
-                     stPolicy, stKeep, btnStorageSave);
+                     stPolicy, stKeep, btnStorageSave,
+                     btnStatProdReset, btnStatCleanReset);
     var cardStorage = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "数据存储（SQLite：历史/日志/报警）" }),
       stEnable.row,
@@ -2168,6 +2349,17 @@
       stPolicyHint,
       usageBar, usageLabel, dbPathLabel,
       HSF.el("div.form-row", null, [btnStorageSave]),
+      /* [不进目录三级] 用 .valve-sub-title（样式同 .sec-title 但
+       * settings_toc.js 不扫它）-> 数据存储卡保持无三级小节（页 23 断言
+       * 「恰好 1 个卡按钮、无三级」）。 */
+      HSF.el("div.valve-sub-title", { text: "运行统计（长期累计）" }),
+      statProd, statClean, statDose,
+      caption("产水量/清洗量/加药量三个长期累计持久化在服务端 cfg 的" +
+        " runtime 节；清零只清对应一项（另外两项不变）并立即落盘；" +
+        "历史表照常记录（审计）。"),
+      HSF.el("div.form-row", null,
+             [btnStatProdReset, btnStatCleanReset]),
+      statStatus,
     ]);
     if (!want("数据存储")) cardStorage = null;
     function syncPolicyUi() {
@@ -2198,9 +2390,31 @@
 
     /* [流量计报警位去抖 2026-11-30 用户「第三项可以做下」] 报警位连续挂
      * 这么久才进报警页（毛刺降噪，板端空管位会瞬时抖动）；0 = 立即上报。
-     * 恢复仍立即显示。界面秒、协议毫秒（与服务端/桌面同口径）。 */
-    var protectFmDebounce = numInput(5, 600, 1, 5, false);
+     * 恢复仍立即显示。界面秒、协议毫秒（与服务端/桌面同口径）。
+     * [web 对齐桌面 2026-12-18] min 5→0 补「0=立即上报」档（桌面
+     * setSpecialValueText("立即上报") 同款：值 0 时框内显示特殊文本，
+     * 聚焦清空可直接输入，失焦回写——与实例卡加速度「跟随变频器」同一
+     * 套做法）。载荷读 fmDebounceValue()：特殊文本按 0 计。 */
+    var protectFmDebounce = numInput(0, 600, 1, 5, false);
     protectFmDebounce.title = "流量计报警位连续挂这么久才进报警页（毛刺降噪）；0 = 立即上报。报警恢复仍立即显示";
+    var FM_DEBOUNCE_SPECIAL = "立即上报";
+    function fmDebounceValue() {
+      if (protectFmDebounce.value === FM_DEBOUNCE_SPECIAL) return 0;
+      return clampInt(protectFmDebounce, 5, 0, 600);
+    }
+    function syncFmDebounceSpecial() {
+      var v = fmDebounceValue();
+      protectFmDebounce.value =
+        v <= 0 ? FM_DEBOUNCE_SPECIAL : String(v);
+    }
+    protectFmDebounce.addEventListener("focus", function () {
+      if (protectFmDebounce.value === FM_DEBOUNCE_SPECIAL) {
+        protectFmDebounce.value = "0";
+      }
+      try { protectFmDebounce.select(); } catch (e) { /* 不可选就算了 */ }
+    });
+    protectFmDebounce.addEventListener("blur", syncFmDebounceSpecial);
+    syncFmDebounceSpecial();
     var protectFmDebounceWrap = HSF.el("span.spin-unit", null, [
       protectFmDebounce, HSF.el("span.spin-suffix", { text: " 秒" })]);
     /* ---- 压差过大保护（2026-11-15·对齐桌面客户端）----
@@ -2219,7 +2433,9 @@
      * 缺省不启用（阈值与现场电机强相关，写死必误动作）。 */
     var motorTempEnable = checkRow("启用电机超温保护", false,
       "不勾 = 不判电机温度（保护关闭）");
-    var motorTempLimit = numInput(0, 200, 5, 75, false);
+    /* [web 对齐桌面 2026-12-18] 定点 1 位小数框（桌面 _protect_motor_limit
+     * 的 setDecimals(1) 同款，可设 75.5℃）；载荷走 clampFloat 保小数。 */
+    var motorTempLimit = fixedInput(0, 200, 75, 1, false);
     motorTempLimit.title = "电机超温阈值（℃）：温度连续超过它约 2 秒即触发";
     var motorTempLimitWrap = HSF.el("span.spin-unit", null, [
       motorTempLimit, HSF.el("span.spin-suffix", { text: " ℃" })]);
@@ -2230,7 +2446,9 @@
      * 缺省不启用（阈值按现场电箱散热条件定）。 */
     var boxTempEnable = checkRow("启用电箱超温保护", false,
       "不勾 = 不判电箱温度（保护关闭）");
-    var boxTempLimit = numInput(0, 200, 5, 60, false);
+    /* [web 对齐桌面 2026-12-18] 定点 1 位小数框（桌面 _protect_box_limit
+     * 的 setDecimals(1) 同款）。 */
+    var boxTempLimit = fixedInput(0, 200, 60, 1, false);
     boxTempLimit.title = "电箱超温阈值（℃）：温度连续超过它约 2 秒即触发";
     var boxTempLimitWrap = HSF.el("span.spin-unit", null, [
       boxTempLimit, HSF.el("span.spin-suffix", { text: " ℃" })]);
@@ -2577,12 +2795,12 @@
 
     /* ---- 卡：加药计量泵参数（0x0124 快照 / 0x0125 写；2026-12-12）----
      * maxFlowLpm / maxFreq 是服务端配置（不是泵寄存器，FC06 改不到），自动
-     * 模式按 flowSet / maxFlowLpm × maxFreq 公式给泵频率（服务端算，界面
-     * 只显示）。
+     * 模式按 flowSet(L/h) / maxFlowLpm(L/h) × maxFreq 公式给泵频率（服务端
+     * 算，界面只显示；2026-12-15 计量泵最大流量改 L/h，键名沿用）。
      * [回读不撒谎] 进页自动拉一次快照（dppFetched 闸），显示值取应答键面。 */
     var dppMaxFlow = HSF.el("input.ctrl", {
-      type: "number", min: "0.1", max: "1000", step: "0.1", value: "10" });
-    dppMaxFlow.title = "最大流量 L/min（服务端配置，0.1~1000）";
+      type: "number", min: "0.1", max: "1000", step: "0.001", value: "10" });
+    dppMaxFlow.title = "最大流量 L/h（服务端配置，0.1~1000）";
     /* [最大频率 2026-12-14] 满标频率原始值（int 1~180，缺省 180；
      * 180=固件实测满量程，受控写 200 被固件钳到 180）。 */
     var dppMaxFreq = HSF.el("input.ctrl", {
@@ -2599,10 +2817,14 @@
                                { type: "button", text: "回读当前参数" });
     var btnDppApply = HSF.el("button.btn",
                              { type: "button", text: "应用参数（需管理员）" });
+    /* [加药量清零 2026-12-15] 危险钮（与「清总累计」同款二次确认模式）：
+     * 服务端往历史表插 0 基准行 + 显示锚定态复位，不动 K24 仪表。 */
+    var btnDppReset = HSF.el("button.btn",
+                             { type: "button", text: "加药量清零（危险）" });
     /* [2026-12-12 权限闸] 输入框 + 应用 + 回读钮全部随管理权限置灰
      * （对齐桌面 A6vc6z 全页只读审计口径，不漏新增控件）。 */
     cfgControls.push(dppMaxFlow, dppPctFactor, dppMaxFreq,
-                     btnDppApply, btnDppRefresh);
+                     btnDppApply, btnDppRefresh, btnDppReset);
     var cardDosingPumpParams = HSF.el("div.card", null, [
       HSF.el("div.card-title", { text: "加药计量泵参数" }),
       caption("最大流量与最大频率（原始值，缺省 180）是服务端配置，写后" +
@@ -2611,7 +2833,7 @@
       dppState,
       HSF.el("div.form-row", null, [
         HSF.el("span.lbl", { text: "最大流量" }), dppMaxFlow,
-        HSF.el("span.caption", { text: "L/min" })]),
+        HSF.el("span.caption", { text: "L/h" })]),
       HSF.el("div.form-row", null, [
         HSF.el("span.lbl", { text: "最大频率" }), dppMaxFreq]),
       HSF.el("div.form-row", null, [
@@ -2619,6 +2841,7 @@
         HSF.el("span.caption", { text: "缺省 1.0" })]),
       dppStatus,
       HSF.el("div.form-row", null, [btnDppRefresh, btnDppApply]),
+      HSF.el("div.form-row", null, [btnDppReset]),
     ]);
     if (!want("加药计量泵参数")) cardDosingPumpParams = null;
 
@@ -3022,37 +3245,55 @@
       /* [闭环口径 2026-12-07 用户订正] 进水调节阀闭环稳定的是**瞬时流量**
        * （m³/h，与主流量计同单位）——不是滤速；过滤面积只服务首页
        * 「滤速显示」（滤速=流量÷面积的显示换算项，与闭环无关）。 */
+      /* [停用计量泵呈现 2026-12-15] 加药流量计与加药调节阀都停用后，
+       * 原 dosingValve 项物理上已变成计量泵供电频率控制 ⇒ 统一呈现
+       * 「加药计量泵」/「频率控制」（值 1~180）/设定 L/h；配置键与
+       * 数值语义不改（fixed 档存的就是泵频率原始值）。与桌面
+       * _ValveControlEditor 同口径。 */
       [["inletValve", "进水调节阀", " m³/h", 10],
-       ["dosingValve", "加药调节阀", "", 2]].forEach(function (spec) {
+       ["dosingValve", "加药计量泵", " L/h", 2]].forEach(function (spec) {
         var rid = spec[0];
         var nm = spec[1];
         var suffix = spec[2];
         var defSet = spec[3];
+        var isDosing = rid === "dosingValve";
         var sub = (vcDoc && typeof vcDoc === "object" && vcDoc[rid]) || {};
         var mode = HSF.el("select.input", null, [
-          HSF.el("option", { value: "fixed", text: "固定开合度" }),
+          HSF.el("option", { value: "fixed",
+                             text: isDosing ? "频率控制" : "固定开合度" }),
           HSF.el("option", { value: "flow", text: "流量闭环" }),
         ]);
         mode.value = sub.mode === "flow" ? "flow" : "fixed";
-        mode.title = "固定开合度：直接给到设定开度；流量闭环：按测量值用 " +
-          "PID 自动调节开度";
-        var openp = fixedInput(0, 100, 50, 1, false);
+        mode.title = isDosing
+          ? "频率控制：直接给到泵频率（流量闭环：按 K24 实测流量用 PID " +
+            "自动调节频率，设定 L/h 内部换算对齐）"
+          : "固定开合度：直接给到设定开度；流量闭环：按测量值用 " +
+            "PID 自动调节开度";
+        var openp = isDosing
+          ? fixedInput(1, 180, 50, 0, false)
+          : fixedInput(0, 100, 50, 1, false);
         if (isFinite(parseFloat(sub.openPct))) {
-          openp.value = parseFloat(sub.openPct).toFixed(1);
+          openp.value = isDosing
+            ? String(parseInt(parseFloat(sub.openPct), 10))
+            : parseFloat(sub.openPct).toFixed(1);
         }
-        openp.title = "固定开合度模式下的阀开度（0~100%）";
+        openp.title = isDosing
+          ? "频率控制模式下的泵频率（1~180，180=满量程）"
+          : "固定开合度模式下的阀开度（0~100%）";
         var flow = fixedInput(0, 100000, defSet, 2, false);
         if (isFinite(parseFloat(sub.flowSet))) {
           flow.value = parseFloat(sub.flowSet).toFixed(2);
         }
         flow.title = "流量闭环设定值（进水=瞬时流量 m³/h，与主流量计同单位；" +
-          "加药=与加药流量计瞬时值同单位）";
+          "加药=计量泵目标流量 L/h，K24 实测 L/min 内部换算对齐）";
         /* [PID 全局化 2026-12-09] 原模式块里的 Kp/Ki/Kd 输入、「自动
          * 整定」与「同步 PID」按钮已删——PID 全局一份（auto 节
          * valvePid 子节），见 buildGlobalPidSection。 */
-        var openLbl = HSF.el("span.lbl", { text: "固定开度" });
+        var openLbl = HSF.el("span.lbl", {
+          text: isDosing ? "频率" : "固定开度" });
         var openWrap = HSF.el("span.spin-unit", null, [
-          openp, HSF.el("span.spin-suffix", { text: " %" })]);
+          openp, HSF.el("span.spin-suffix",
+                        { text: isDosing ? "" : " %" })]);
         var modeRow = HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "控制方式" }), mode, openLbl, openWrap]);
         var flowRow = HSF.el("div.form-row", null, [
@@ -3155,11 +3396,12 @@
       /* [流量闭环自学习 2026-12-10 用户「阈值可以在远端设置」] 只暴露
        * 跃迁阈值；学习表是服务端产物（GET 回显样本数，只读）。
        * [逐阀 2026-12-10 用户「这个跃迁值是进水流量吧，那加药呢」] 两台
-       * 阀量纲不同（进水 m³/h / 加药 L/min）⇒ 阈值逐阀一份、各带单位。 */
+       * 阀量纲不同（进水 m³/h / 加药 L/h，缺省跃迁阈值 0.3——原值口径，
+       * 2026-12-15 仅订正单位标签）⇒ 阈值逐阀一份、各带单位。 */
       var learnJumps = {};
       var learnRow = HSF.el("div", null, null);
       [["inletValve", "进水调节阀", "m³/h", 1.0],
-       ["dosingValve", "加药调节阀", "L/min", 0.3]].forEach(function (sp) {
+       ["dosingValve", "加药计量泵", "L/h", 0.3]].forEach(function (sp) {
         var rid = sp[0];
         var j = fixedInput(0.1, 100, sp[3], 2, false);
         j.title = "闭环设定与实测流量偏差超过该值才用自学习预测值跃迁" +
@@ -3199,6 +3441,9 @@
     function buildModeBlock(modeId, modeName, devs) {
       var names = devs.map(function (d) { return d.name; });
       var devCombo = HSF.multiCheckCombo(names, {
+        /* [禁用设备过滤 2026-12-18] values = 业务 id（勾选态由 populate
+         * 回显；禁用过滤在 populateAuto 按快照 setItems 重建条目）。 */
+        values: devs.map(function (d) { return d.id; }),
         allText: "全部设备", emptyText: "未选择",
         initial: "none", minChecked: 0,
         tip: "勾选该模式要启动的设备（可多选；点外面收起）",
@@ -3311,6 +3556,9 @@
       cycle.topRepeat.setAttribute("aria-label", "总循环次数");
       cycle.topRepeat.addEventListener("input", function () {
         cycle.topRepeatDirty = true;
+        /* [web 对齐桌面 2026-12-18] 与实例列表共用「有未应用的修改」提示
+         * （桌面 _on_cycle_top_changed 同款：同一次「应用自动配置」下发）。 */
+        cycleMarkDirty();
       });
       var topRepeatRow = HSF.el("div.form-row", null, [
         HSF.el("span.lbl", { text: "总循环次数" }),
@@ -3333,18 +3581,37 @@
       cycle.addBtn.setAttribute("aria-label", "添加循环实例");
       cycle.addBtn.addEventListener("click", cycleAddInstance);
       cycle.readHint = caption("");
+      /* [web 对齐桌面 2026-12-18] 「⚠ 有未应用的修改」常驻脏提示行（桌面
+       * _cycle_state_hint 同款——2026-11-27 工作流实证：用户改完实例没点
+       * 「应用自动配置」→ 服务端根本没收到，是「设置没生效」的真实原因）。
+       * 干净时空文本（:empty 隐藏，不占行高）；置脏黄字警示。 */
+      cycle.dirtyHint = HSF.el("div.caption.cycle-dirty-hint");
+      /* 实例行内的任何控件改动（勾选/阈值/方向/设备多选/策略…）都冒泡到
+       * listBox ⇒ 一处监听全覆盖；结构操作（增删/移位）不产生 input/change
+       * ⇒ 在各自函数里显式 markDirty。回显期间（cycle.updating）不算用户
+         动作，不置脏。 */
+      ["input", "change"].forEach(function (ev) {
+        cycle.listBox.addEventListener(ev, function () {
+          if (!cycle.updating) cycleMarkDirty();
+        });
+      });
+      cycle.enabled.cb.addEventListener("change", cycleMarkDirty);
       cfgControls.push(cycle.enabled.cb, cycle.topRepeat, cycle.addSel,
                        cycle.addBtn);
       var sec = HSF.el("div", null, [
         HSF.el("div.sec-title", { text: "自动循环（组合模式「自动」）" }),
+        /* [web 对齐桌面 2026-12-18] 切换条件清单补「浊度」（桌面
+         * hint_cycle：「压差 / 进水压力 / 出水压力 / 浊度 / 定时，
+         * 至少启用其一」——此前漏了浊度两路）。 */
         caption("循环按下面实例列表的顺序跑：第一个是起始实例，最后一个的" +
                 "下一个回到第一个（闭环）；同一模式可以出现多次（例如两段" +
                 "产水夹一段反洗）。每个实例点「设置」展开各自的切换条件" +
-                "（压差/" + PRESS1_LABEL + "/" + PRESS2_LABEL + "/定时，先到先切）与设备/转速/方向/" +
+                "（压差/" + PRESS1_LABEL + "/" + PRESS2_LABEL + "/浊度/定时，先到先切）与设备/转速/方向/" +
                 "加速度/阀复位/换相策略；「上移/下移」调顺序，「删除」移除。" +
                 "「组合」是容器：组内可再加模式或子组合，并可设定该组序列" +
                 "的循环次数（展开 = 组内顺序 × 次数，最多 " +
                 CYCLE_GROUP.depthMax + " 层嵌套）。"),
+        cycle.dirtyHint,
         cycle.enabled.row,
         topRepeatRow,
         HSF.el("div.form-row", null, [
@@ -3383,14 +3650,26 @@
       return cycleMakeInstanceRow(inst, parentGroup);
     }
 
+    /* [web 对齐桌面 2026-12-18] 「⚠ 有未应用的修改」脏标志（桌面
+     * _cycle_set_dirty/_cycle_mark_dirty 同款）。函数声明提升 ⇒ 建卡前
+     * 被调也安全（dirtyHint 未建时只记账不刷文本）。 */
+    function cycleMarkDirty() { cycleSetDirty(true); }
+    function cycleSetDirty(dirty) {
+      cycle.dirty = !!dirty;
+      if (cycle.dirtyHint) {
+        setText(cycle.dirtyHint, cycle.dirty
+          ? "⚠ 有未应用的修改：点底部「应用自动配置」才会下发；" +
+            "若自动循环正在运行，需停止后重新启动才使用新参数。"
+          : "");
+      }
+    }
+
     /** 建一个**实例行**（顶层行与组内子行**共用同一份渲染**）：
      *  序号 + 名称 + （子行带触发摘要）+ 设置/上移/下移/删除 + 设置卡。
      *  parentGroup=null ⇒ 顶层（进 cycle.list；上移/下移在顶层序列里换位）；
      *  否则进 parentGroup.children（顺序在组内）。
      *  inst 是 normalizeCycleInstance 规整过的对象。 */
     function cycleMakeInstanceRow(inst, parentGroup) {
-      var idToIdx = {};
-      devicesList.forEach(function (d, i) { idToIdx[d.id] = i; });
       /* ---- 头行：序号 / 名称 / 触发摘要（子行）/ 设置 / 上移 / 下移 / 删除 ---- */
       var order = HSF.el("span.cycle-order", { text: "1" });
       var name = HSF.el("span.cycle-name", { text: "" });
@@ -3437,16 +3716,30 @@
         CYCLE_GROUP.titleMax + " 个字；留空＝按模式名自动命名）";
       titleInput.setAttribute("aria-label", "实例名称");
       push(titleInput);
-      /* 启动设备（多选，与单模式块同一只 multiCheckCombo）。 */
+      /* 启动设备（多选，与单模式块同一只 multiCheckCombo）。
+       * [禁用设备过滤 2026-12-18] 条目 = 未禁用设备 + 配置里已勾选的
+       * 禁用存量（置灰锁定占位）；勾选态随条目方案一次成型（不再走
+       * setCheckedIndexes 回显——那会按"全表下标"铺，对过滤后的列表
+       * 错位）。顶层实例行与组内子行共用本函数 ⇒ 两处同口径。 */
+      var devPlan = deviceComboPlan(inst.devices);
       var devCombo = HSF.multiCheckCombo(
-        devicesList.map(function (d) { return d.name; }), {
+        devPlan.labels, {
+          values: devPlan.values,
+          checked: devPlan.checked,
+          locked: devPlan.locked,
           allText: "全部设备", emptyText: "未选择",
           initial: "none", minChecked: 0,
           tip: "勾选循环跑到该实例时要启动的设备（可多选；点外面收起）",
+          /* [前提联动 2026-12-17] 勾选变化刷新搅拌延迟/时长的可用性
+           * （stirPrereqSync 在下方三组时间控件建成后赋值；此刻为 null
+           *  ——回显 setCheckedIndexes 触发的 onChange 守卫住不做事）。
+           * [脏提示 2026-12-18] 多选浮层挂在 body、change 事件冒泡不进
+           * cycle.listBox ⇒ 设备勾选变化的置脏只能在回调里补。 */
+          onChange: function () {
+            if (stirPrereqSync) stirPrereqSync();
+            cycleMarkDirty();
+          },
         });
-      devCombo.setCheckedIndexes((inst.devices || [])
-        .map(function (d) { return idToIdx[d]; })
-        .filter(function (i) { return i !== undefined; }));
       push(devCombo.root);
       /* 压差切换：定点 3 位小数 MPa（与压差计/桌面 QDoubleSpinBox 同口径）。 */
       var pressEnable = HSF.el("input.check", { type: "checkbox" });
@@ -3459,8 +3752,9 @@
       /* [持续（秒）2026-12-01] 条件连续满足去抖：界面秒、协议毫秒
          （pressHoldMs，提交 ×1000；0=立即；上限 CYCLE.holdMaxS=600s
          与 server_py proto.AUTO_CYCLE_HOLD_MS_MAX=600000ms 同值）。
-         启用勾选不联动置灰——本页既有口径就是「恒可编辑」（勾不勾只
-         决定该条件参不参与判定，见 pressEnable/pressTh 现状）。 */
+         [web 对齐桌面 2026-12-18] 启用勾选联动阈值/方向/持续的置灰
+         （桌面 _press_group 的 en.toggled.connect 同款）——旧口径
+         「恒可编辑」已作废，联动见下方 condGroups。 */
       var pressHold = numInput(0, CYCLE.holdMaxS, 5,
                                Math.round((inst.pressHoldMs || 0) / 1000));
       pressHold.title = "条件连续满足这么久才切换（滤除瞬时误差值）；0 = 立即";
@@ -3551,41 +3845,207 @@
           "（滤除瞬时误差值）；0 = 立即";
         tr.c.hold.setAttribute("aria-label", tr.label + "持续（秒）");
       });
+      /* [web 对齐桌面 2026-12-18] 五组触发条件（压差/压力1/压力2/浊度1/
+       * 浊度2）的「启用」勾选联动阈值/方向/持续的置灰（桌面 _press_group
+       * 的 en.toggled.connect 三连同款）：勾上才可编辑、取消即置灰
+       * （值保留，不清）。refreshCondLinks 会被 cycleApplyGate 在通用
+       * 权限闸**之后**重挂——否则每拍整卡点亮会把这里的置灰抹平
+       * （同 gateChildren「之后再刷」的既有口径）。 */
+      var condGroups = [
+        { enable: pressEnable, th: pressTh, cmp: pressCmp, hold: pressHold },
+        { enable: p1.enable, th: p1.kpa, cmp: p1.cmp, hold: p1.hold },
+        { enable: p2.enable, th: p2.kpa, cmp: p2.cmp, hold: p2.hold },
+        { enable: t1.enable, th: t1.ntu, cmp: t1.cmp, hold: t1.hold },
+        { enable: t2.enable, th: t2.ntu, cmp: t2.cmp, hold: t2.hold },
+      ];
+      function syncCondGroup(g) {
+        var on = !!g.enable.checked;
+        g.th.disabled = !on;
+        g.cmp.disabled = !on;
+        g.hold.disabled = !on;
+      }
+      function refreshCondLinks() {
+        condGroups.forEach(syncCondGroup);
+      }
+      condGroups.forEach(function (g) {
+        g.enable.addEventListener("change", function () { syncCondGroup(g); });
+      });
+      refreshCondLinks();
       var protectNote = PRESS1_LABEL + "/" + PRESS2_LABEL +
         "与「运行保护」的压力过高保护读同一通道：同通道若启用了压力过高保护，" +
         "超限会先停机并锁存（循环不再切相）";
-      /* 定时切换。 */
-      var timerEnable = HSF.el("input.check", { type: "checkbox" });
-      timerEnable.checked = !!inst.timerEnabled;
-      var timerMin = numInput(CYCLE.minMinutes, CYCLE.maxMinutes, 1,
-                              inst.timerMinutes);
-      timerMin.title = "本实例的运行时长（到点切下一实例）";
+      /* 定时切换（2026-12-18 支持秒/分钟切换）。
+       * [同款交互] 复用下方 stirTimingCtl 构造器（函数声明提升 ⇒ 先建行
+       * 后定义也能调）：勾选「定时」+ 单位下拉（秒/分钟）+ 定点小数框
+       * （**必须 fixedInput/toFixed 口径**，不能 numInput+clampInt——
+       * 1.5 分钟会被截成 1）。[回显兼容] 老配置只有 timerMinutes ⇒
+       * normalizeCycleInstance 已迁移成 值=分钟数/单位 m。 */
+      var timerSw = stirTimingCtl(
+        !!inst.timerEnabled, inst.timerValue, inst.timerUnit,
+        "勾上＝本实例到点就切下一实例。时长可切秒/分钟、支持小数" +
+        "（90 秒 = 1.5 分钟）；老配置的整分钟数按分钟回显。");
+      var timerEnable = timerSw.enable;
+      var timerMin = timerSw.val;
+      var timerUnit = timerSw.unitSel;
       /* 搅拌电机：转速（Hz 折算提示）+ 方向 + 加速度（秒折算提示）。 */
       var rpm = numInput(RPM.min, RPM.max, 1, inst.stirRpm);
       /* [2026-11-27 工作流] 实例转速框跟随「搅拌最高转速」全局上限，
-       * 否则用户填 1440 会被服务端静默夹到上限（界面零提示）。 */
-      rpm.max = String(RPM.max);
+       * 否则用户填 1440 会被服务端静默夹到上限（界面零提示）。
+       * [web 对齐桌面 2026-12-18] 建行即按**当前 stirMax** 收口（桌面
+       * CycleInstanceDialog 的 rpm.setRange 上限随 stir_max 同款）——
+       * 此前写死 RPM.max，改「搅拌最高转速」后已打开的实例卡不跟随；
+       * 现由 applyStirMax 回扫所有已建行（含组内子行）。存量值超新上限
+       * 时同步夹值（QSpinBox.setRange 的自动夹值行为）。 */
+      rpm.max = String(stirMaxCap());
+      if ((parseInt(rpm.value, 10) || 0) > stirMaxCap()) {
+        rpm.value = String(stirMaxCap());
+      }
       var rpmWrap = HSF.el("span.spin-unit", null, [
         rpm, HSF.el("span.spin-suffix", { text: " rpm" })]);
       var hzHint = HSF.el("span.caption", { text: "" });
       var accel = numInput(ACCEL.min, ACCEL.max, 10, inst.stirAccelRpmS);
+      /* [加速度 0 呈现统一 2026-12-17] 桌面用 setSpecialValueText 在
+       * 框内显示「跟随变频器」⇒ 网页同款：0 时框内显示特殊文本（载荷/
+       * 摘要读数走 clampInt 的 NaN→缺省 兜底，特殊文本按 0 计），聚焦
+       * 清空可直接输入，失焦回写。 */
+      var ACCEL_SPECIAL = "跟随变频器";
       var accelWrap = HSF.el("span.spin-unit", null, [
         accel, HSF.el("span.spin-suffix", { text: " rpm/s" })]);
       var accelHint = HSF.el("span.caption", { text: "" });
+      function accelValue() {
+        return clampInt(accel, ACCEL.def, ACCEL.min, ACCEL.max);
+      }
+      function syncAccelSpecial() {
+        accel.value = accelValue() <= 0 ? ACCEL_SPECIAL : String(accelValue());
+      }
+      accel.addEventListener("focus", function () {
+        if (accel.value === ACCEL_SPECIAL) {
+          accel.value = "";
+        }
+        try { accel.select(); } catch (e) { /* 不可选就算了 */ }
+      });
+      accel.addEventListener("blur", syncAccelSpecial);
+      syncAccelSpecial();
       function syncInstAccel() {
         var v = clampInt(rpm, RPM.def, RPM.min, RPM.max);
         setText(hzHint, "折算 ≈ " +
           HSF.fmtFixedHalfEven(v / RPM.ratedRpm * RPM.ratedHz, 1) + " Hz");
-        var a = clampInt(accel, ACCEL.def, ACCEL.min, ACCEL.max);
-        setText(accelHint, a <= 0
-          ? "0 = 跟随变频器当前加速时间"
-          : "≈ " + HSF.fmtFixedHalfEven(v / a, 1) + " 秒");
+        var a = accelValue();
+        setText(accelHint, a <= 0 ? "" :
+          "≈ " + HSF.fmtFixedHalfEven(v / a, 1) + " 秒");
       }
       rpm.addEventListener("input", syncInstAccel);
       accel.addEventListener("input", syncInstAccel);
       syncInstAccel();
       var reverse = selectEl([["0", "正转"], ["1", "反转"]], null, "方向");
       reverse.value = inst.stirReverse ? "1" : "0";
+      /* [搅拌电机扩展 + 强制运行时间 2026-12-17 任务C] 三组「勾选启用 +
+       * 单位下拉（秒/分钟，缺省秒）+ 数值」：延迟启动 / 启动时长（前提=
+       * 勾了搅拌泵）与实例级强制运行时间（挡全部触发；≤定时的
+       * fail-closed 校验在服务端 SET）。
+       * [小数必须定点框] 数值用 toFixed(2) 定点框（失焦回写），**不能**
+       * numInput+clampInt——那会把 1.5 分钟截成 1 分钟（整数口径）。
+       * [单位切换联动换算] 切单位把数值换到新单位（同一时长不丢），
+       * 上限随单位收（24h 毫秒上限：秒 2678400 / 分钟 44640）。
+       * [勾选联动置灰] 取消启用 ⇒ 单位/数值 disabled（对齐桌面）。 */
+      function stirTimingCtl(enabled, value, unit, tip) {
+        var enable = HSF.el("input.check", { type: "checkbox" });
+        enable.checked = !!enabled;
+        if (tip) enable.title = tip;
+        enable.setAttribute("aria-label", "启用");
+        var unitSel = selectEl(TIME_UNIT.labels, tip, "单位");
+        var curUnit = unit === TIME_UNIT.m ? TIME_UNIT.m : TIME_UNIT.def;
+        unitSel.value = curUnit;
+        var inp = HSF.el("input.input.num", {
+          type: "text", inputmode: "decimal",
+        });
+        if (tip) inp.title = tip;
+        inp.setAttribute("aria-label", "数值");
+        function unitMax() {
+          return TIME_UNIT.msMax / TIME_UNIT.factorMs[curUnit];
+        }
+        function applyFix() {
+          var v = parseFloat(inp.value);
+          if (isNaN(v)) v = 0;
+          v = Math.max(0, Math.min(unitMax(), v));
+          inp.value = v.toFixed(2);
+        }
+        inp.value = String(Math.max(0, Math.min(
+          TIME_UNIT.msMax / TIME_UNIT.factorMs[curUnit],
+          parseFloat(value) || 0)));
+        applyFix();
+        inp.max = String(unitMax());
+        inp.addEventListener("focus", function () {
+          try { inp.select(); } catch (e) { /* 不可选就算了 */ }
+        });
+        inp.addEventListener("change", applyFix);
+        unitSel.addEventListener("change", function () {
+          var nu = unitSel.value === TIME_UNIT.m ? TIME_UNIT.m
+            : TIME_UNIT.def;
+          if (nu === curUnit) return;
+          var ms = (parseFloat(inp.value) || 0)
+            * TIME_UNIT.factorMs[curUnit];       /* 归一毫秒 */
+          curUnit = nu;
+          var v = Math.max(0, Math.min(
+            TIME_UNIT.msMax / TIME_UNIT.factorMs[nu],
+            ms / TIME_UNIT.factorMs[nu]));
+          inp.value = v.toFixed(2);
+          inp.max = String(TIME_UNIT.msMax / TIME_UNIT.factorMs[nu]);
+        });
+        function syncEnabled() {
+          var on = !!enable.checked;
+          inp.disabled = !on;
+          unitSel.disabled = !on;
+        }
+        enable.addEventListener("change", syncEnabled);
+        syncEnabled();
+        return {
+          enable: enable, unitSel: unitSel, val: inp, syncEnabled: syncEnabled,
+          /** 载荷用：当前单位的值（两位小数收敛；钳位在当前单位上限）。 */
+          readValue: function () {
+            var v = parseFloat(inp.value);
+            if (isNaN(v)) v = 0;
+            return Math.round(Math.max(0, Math.min(unitMax(), v)) * 100)
+              / 100;
+          },
+          readUnit: function () { return curUnit; },
+        };
+      }
+      var stirDelay = stirTimingCtl(
+        !!inst.stirDelayEnabled, inst.stirDelayValue, inst.stirDelayUnit,
+        "勾选后：进入本实例运行相，搅拌机延迟设定时长才真正启动（0=立即）。" +
+        "前提：启动设备勾了「搅拌泵」。单位可切换秒/分钟，支持小数。");
+      var stirRun = stirTimingCtl(
+        !!inst.stirRunEnabled, inst.stirRunValue, inst.stirRunUnit,
+        "勾选后：搅拌机从真正启动时刻起算，达到设定时长自动关闭" +
+        "（0=启动即停）；不勾=一直运行到模式切换。前提：启动设备勾了" +
+        "「搅拌泵」。单位可切换秒/分钟，支持小数。");
+      var forceRun = stirTimingCtl(
+        !!inst.forceRunEnabled, inst.forceRunValue, inst.forceRunUnit,
+        "勾选后：本实例前段设定时长内强制保持运行、不切换下一实例" +
+        "（压差/压力/浊度/定时全部让路）。若同时启用定时切换，强制时长" +
+        "必须不大于定时时长（否则服务端整包拒绝保存）。与搅拌无关，" +
+        "不需要勾搅拌泵。单位可切换秒/分钟，支持小数。");
+      /* [前提联动] 「搅拌泵」没勾 ⇒ 延迟/时长两组整组置灰（勾选态保留）；
+       * 强制组与搅拌无关不联动。devCombo 的 onChange 在上方（stirPrereqSync
+       * 此时还是 null，守卫住——建成后才接线）。 */
+      var stirPrereqSync = null;
+      function syncStirPrereq() {
+        /* [禁用设备过滤 2026-12-18] checkedValues() 由控件报业务 id
+         * （条目集合是过滤过的，"勾选下标 ↔ 全表下标"不再成立）。 */
+        var has = devCombo.checkedValues().indexOf("stirPump") >= 0;
+        [stirDelay, stirRun].forEach(function (g) {
+          g.enable.disabled = !has;
+          if (!has) {
+            g.val.disabled = true;
+            g.unitSel.disabled = true;
+          } else {
+            g.syncEnabled();
+          }
+        });
+      }
+      stirPrereqSync = syncStirPrereq;
+      syncStirPrereq();
       /* 阀复位两勾选（缺省：停止复位 True / 急停保持现状 False）。 */
       var rstStop = checkRow("停止时关阀复位", inst.resetValvesOnStop !== false,
         "停止自动运行时：勾选=把电动球阀关回原位；不勾=阀保持现状");
@@ -3646,50 +4106,95 @@
            p2.enable, p2.kpa, p2.cmp, p2.hold,
            t1.enable, t1.ntu, t1.cmp, t1.hold,
            t2.enable, t2.ntu, t2.cmp, t2.hold,
-           timerEnable, timerMin, rpm, reverse, accel,
+           timerEnable, timerUnit, timerMin, rpm, reverse, accel,
+           stirDelay.enable, stirDelay.unitSel, stirDelay.val,
+           stirRun.enable, stirRun.unitSel, stirRun.val,
+           forceRun.enable, forceRun.unitSel, forceRun.val,
            rstStop.cb, rstEstop.cb, stirSwitch, inletSwitch, statMode);
       var card = HSF.el("div.cycle-inst", null, [
+        /* [web 对齐桌面 2026-12-18] 名称行：titleInput 控件早已创建并随
+         * 行包进权限闸（push → cfgControls），但**没挂进 DOM** ⇒ 网页
+         * 改不了实例名。现照组设置卡（「名称」+输入框）同款排在卡首行。 */
+        HSF.el("div.form-row", null, [
+          HSF.el("span.lbl", { text: "名称" }), titleInput]),
+        /* [web 对齐桌面 2026-12-18] 三个分组标题（桌面 CycleInstanceDialog
+         * 的 section_title：11170「启动设备」/11216「切换条件（六选至少
+         * 其一，先到先切）」/11582「停机行为」）。类用 .valve-sub-title
+         * 而不是 .sec-title——settings_toc.js 只扫 .sec-title 生成页内
+         * 目录，实例卡是动态行，标题不该挤进导航树。 */
+        HSF.el("div.valve-sub-title", { text: "启动设备" }),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "启动设备" }), devCombo.root]),
+        HSF.el("div.valve-sub-title",
+               { text: "切换条件（六选至少其一，先到先切）" }),
+        /* [2026-12-18 用户「标题和多选框标题合起来，就像强制保持」] 切换
+         * 条件行删行首标签（「压差切换」+勾选「压差」双标签冗余），勾选框
+         * 文案用完整语义顶格排——与强制保持行同款。 */
         HSF.el("div.form-row", null, [
-          HSF.el("span.lbl", { text: "压差切换" }),
           HSF.el("label.check-row", null,
-                 [pressEnable, HSF.el("span", { text: "压差" })]),
+                 [pressEnable, HSF.el("span", { text: "压差切换" })]),
           HSF.el("span.spin-unit", null,
                  [pressTh, HSF.el("span.spin-suffix", { text: " MPa" })]),
           pressCmp, pressHoldWrap]),
         HSF.el("div.form-row", null, [
-          HSF.el("span.lbl", { text: PRESS1_LABEL + "切换" }),
           HSF.el("label.check-row", null,
-                 [p1.enable, HSF.el("span", { text: PRESS1_LABEL })]),
+                 [p1.enable,
+                  HSF.el("span", { text: PRESS1_LABEL + "切换" })]),
           p1.wrap, p1.cmp, p1.holdWrap]),
         HSF.el("div.form-row", null, [
-          HSF.el("span.lbl", { text: PRESS2_LABEL + "切换" }),
           HSF.el("label.check-row", null,
-                 [p2.enable, HSF.el("span", { text: PRESS2_LABEL })]),
+                 [p2.enable,
+                  HSF.el("span", { text: PRESS2_LABEL + "切换" })]),
           p2.wrap, p2.cmp, p2.holdWrap]),
         HSF.el("div.form-row", null, [caption(protectNote)]),
         HSF.el("div.form-row", null, [
-          HSF.el("span.lbl", { text: TURB1_LABEL + "切换" }),
           HSF.el("label.check-row", null,
-                 [t1.enable, HSF.el("span", { text: TURB1_LABEL })]),
+                 [t1.enable,
+                  HSF.el("span", { text: TURB1_LABEL + "切换" })]),
           t1.wrap, t1.cmp, t1.holdWrap]),
         HSF.el("div.form-row", null, [
-          HSF.el("span.lbl", { text: TURB2_LABEL + "切换" }),
           HSF.el("label.check-row", null,
-                 [t2.enable, HSF.el("span", { text: TURB2_LABEL })]),
+                 [t2.enable,
+                  HSF.el("span", { text: TURB2_LABEL + "切换" })]),
           t2.wrap, t2.cmp, t2.holdWrap]),
         HSF.el("div.form-row", null, [
-          HSF.el("span.lbl", { text: "定时切换" }),
           HSF.el("label.check-row", null,
-                 [timerEnable, HSF.el("span", { text: "定时" })]),
-          HSF.el("span.spin-unit", null,
-                 [timerMin, HSF.el("span.spin-suffix", { text: " 分钟" })])]),
+                 [timerEnable, HSF.el("span", { text: "定时切换" })]),
+          /* [2026-12-18 排列对齐桌面] 勾选 → 单位下拉 → 数值（与
+           * 强制运行行同款；数值框两位小数、单位切换换算）。 */
+          timerUnit, timerMin]),
+        /* [2026-12-18 用户「强制运行不是整个子模式吗，不应该放搅拌机这里」]
+         * 强制运行=实例级换相闸（挡全部触发），归切换条件区、与定时切换
+         * 相邻；搅拌区只留搅拌机自己的属性。与桌面 CycleInstanceDialog
+         * 同步挪位。[2026-12-18 删行首标签] 勾选框「强制保持」已表意，
+         * 行首「强制运行」标签冗余（用户定案删除）。 */
+        HSF.el("div.form-row", null, [
+          HSF.el("label.check-row", null,
+                 [forceRun.enable, HSF.el("span", { text: "强制保持" })]),
+          forceRun.unitSel, forceRun.val]),
+        /* [web 对齐桌面 2026-12-17] 搅拌区补分组标题（桌面有
+         * section_title("搅拌电机")），标签沿用行首 span.lbl 对齐列。 */
+        HSF.el("div.sec-title", { text: "搅拌电机" }),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "搅拌电机" }), rpmWrap, hzHint,
           HSF.el("span.lbl", { text: "方向" }), reverse]),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "加速度" }), accelWrap, accelHint]),
+        /* [2026-12-18 用户「标题和多选框标题合起来，就像强制保持」] 延迟
+         * 启动/启动时长同款：删行首标签，勾选文案顶格。 */
+        HSF.el("div.form-row", null, [
+          HSF.el("label.check-row", null,
+                 [stirDelay.enable,
+                  HSF.el("span", { text: "延迟启动" })]),
+          /* [排列对齐桌面 2026-12-17] 勾选 → 单位下拉 → 数值（与桌面
+           * CycleInstanceDialog 的 _duration_row 同序）。 */
+          stirDelay.unitSel, stirDelay.val]),
+        HSF.el("div.form-row", null, [
+          HSF.el("label.check-row", null,
+                 [stirRun.enable,
+                  HSF.el("span", { text: "启动时长" })]),
+          stirRun.unitSel, stirRun.val]),
+        HSF.el("div.valve-sub-title", { text: "停机行为" }),
         HSF.el("div.form-row", null, [
           HSF.el("span.lbl", { text: "阀复位" }), rstStop.row, rstEstop.row]),
         HSF.el("div.form-row", null, [
@@ -3730,8 +4235,14 @@
         turb1Hold: t1.hold,
         turb2Enable: t2.enable, turb2Ntu: t2.ntu, turb2Cmp: t2.cmp,
         turb2Hold: t2.hold,
-        timerEnable: timerEnable, timerMin: timerMin,
+        /* [定时切换 2026-12-18] timerMin 沿用旧名指向数值框（摘要/载荷读
+         * 它）；新增 timerUnit（载荷读单位）。 */
+        timerEnable: timerEnable, timerMin: timerMin, timerUnit: timerUnit,
+        timerSw: timerSw,
         rpm: rpm, reverse: reverse, accel: accel,
+        /* [搅拌电机扩展 + 强制运行时间 2026-12-17] 三组时间控件引用
+         * （载荷读 readValue/readUnit；前提联动读 enable）。 */
+        stirDelay: stirDelay, stirRun: stirRun, forceRun: forceRun,
         rstStop: rstStop.cb, rstEstop: rstEstop.cb,
         stirSwitch: stirSwitch, inletSwitch: inletSwitch,
         dpSwitch: dpSwitch, dvSwitch: dvSwitch, dspSwitch: dspSwitch,
@@ -3782,6 +4293,14 @@
         card.addEventListener("change", row.refreshSummary);
         row.refreshSummary();
       }
+      /* [联动置灰重挂 2026-12-18] 本行所有「勾选联动置灰」的重挂口：
+       * refreshBeat 的通用权限闸（cfgControls.forEach 全量点亮）会抹掉
+       * 它们 ⇒ cycleApplyGate 在闸**之后**调本函数压回（同 gateChildren
+       * 的既有口径）。五组触发条件 + 搅拌延迟/时长前提两组。 */
+      row.refreshLinks = function () {
+        refreshCondLinks();
+        syncStirPrereq();
+      };
       row.syncName();
       if (parentGroup) {
         parentGroup.children.push(row);
@@ -3902,6 +4421,7 @@
           setEnabled(cr.down, can && j < row.children.length - 1);
           setEnabled(cr.del, can);
           cr.controls.forEach(function (el) { setEnabled(el, can); });
+          if (typeof cr.refreshLinks === "function") cr.refreshLinks();
           if (typeof cr.gateChildren === "function") cr.gateChildren(can);
         });
         syncGroupAddOptions(row);
@@ -4095,7 +4615,12 @@
           holdS(row.turb2Hold));
       }
       if (row.timerEnable.checked) {
-        parts.push("定时" + (parseInt(row.timerMin.value, 10) || 0) + "分钟");
+        /* [定时切换 2026-12-18] 值+单位原样（90 秒显示"定时90秒"，不再
+         * 取整成分钟撒谎）；空/非数字按 0。整分钟显示与旧文案逐字一致。 */
+        var tv = parseFloat(row.timerMin.value);
+        if (isNaN(tv)) tv = 0;
+        parts.push("定时" + (Math.round(tv * 100) / 100) +
+          (row.timerUnit.value === TIME_UNIT.m ? "分钟" : "秒"));
       }
       /* [统计归属 2026-12-01] 末尾追加（不统计＝不追加：那是缺省口径，
          摘要里只提示"有额外归属动作"的实例）。 */
@@ -4125,6 +4650,7 @@
         /* [整层重排 2026-11-27] 与顶层添加同口径：同层同类 ≥2 ⇒ 全部带号
            （不只给新行命名，见 cycleAddInstance 的说明）。 */
         cycleNormalizeLevelTitles(groupRow.children);
+        cycleMarkDirty();
         cycleRenderChildren(groupRow);
         return;
       }
@@ -4133,6 +4659,7 @@
       inst.title = cycleDefaultTitle(mid, groupRow.children);
       cycleAppendChildRow(groupRow, inst);
       cycleNormalizeLevelTitles(groupRow.children);
+      cycleMarkDirty();
       cycleRenderChildren(groupRow);
     }
 
@@ -4157,6 +4684,7 @@
       if (i < 0 || j < 0 || j >= arr.length) return;
       arr[i] = arr[j];
       arr[j] = row;
+      cycleMarkDirty();
       cycleRenderChildren(groupRow);
     }
 
@@ -4168,6 +4696,7 @@
       if (i < 0) return;
       row.destroy();
       arr.splice(i, 1);
+      cycleMarkDirty();
       cycleRenderChildren(groupRow);
     }
 
@@ -4179,7 +4708,13 @@
       modeBlocks.forEach(function (blk) {
         if (blk.id === mid) {
           var m = modeBlockValues(blk);
-          inst.devices = m.devices;
+          /* [禁用设备不扩散 2026-12-18] 继承是**新建**实例，不带禁用设备
+           * （它们是模式块里的锁定存量占位；存量保留只发生在"已有配置
+           * 原样回写"的路径上——模式载荷/实例卡）。 */
+          var dis = autoDisabledDevices();
+          inst.devices = (m.devices || []).filter(function (id) {
+            return dis.indexOf(id) < 0;
+          });
           inst.stirRpm = m.stirRpm;
           inst.stirReverse = m.stirReverse;
           inst.stirAccelRpmS = m.stirAccelRpmS;
@@ -4212,6 +4747,7 @@
       inst.title = cycleDefaultTitle(mid, cycle.list);
       cycleAppendRow(inst);
       cycleNormalizeLevelTitles(cycle.list);
+      cycleMarkDirty();
       cycleRenderOrder();
     }
 
@@ -4223,6 +4759,7 @@
       if (i < 0 || j < 0 || j >= cycle.list.length) return;
       cycle.list[i] = cycle.list[j];
       cycle.list[j] = row;
+      cycleMarkDirty();
       cycleRenderOrder();
     }
 
@@ -4233,6 +4770,7 @@
       if (i < 0) return;
       row.destroy();
       cycle.list.splice(i, 1);
+      cycleMarkDirty();
       cycleRenderOrder();
     }
 
@@ -4268,6 +4806,10 @@
         setEnabled(row.down, can && i < part.length - 1);
         setEnabled(row.del, can);
         row.controls.forEach(function (el) { setEnabled(el, can); });
+        /* [联动置灰重挂 2026-12-18] 整卡点亮会抹掉行内「勾选联动置灰」
+         * （五组触发条件/搅拌延迟前提）⇒ 闸之后压回（与上移/下移边界
+         * 同一纪律：通用闸管权限，行内状态管行内状态）。 */
+        if (typeof row.refreshLinks === "function") row.refreshLinks();
         if (typeof row.gateChildren === "function") row.gateChildren(can);
       });
       setEnabled(cycle.addSel, can && !atMax);
@@ -4303,15 +4845,17 @@
         }
         return t;
       }
-      /** 一个单模式实例的全键（32 键 = 26 + 五持续键 + statMode
-       *  2026-12-01）。 */
+      /** 一个单模式实例的全键（46 键 = 37 + 搅拌延迟/时长/强制九键
+       *  2026-12-17；与桌面弹卡 A8g7d 的 46 键同数）。 */
       function instancePayload(row, used) {
         return {
           mode: row.mode,
           title: wireTitle(row, used),
-          devices: row.devCombo.checkedIndexes().map(function (i) {
-            return devicesList[i] ? devicesList[i].id : null;
-          }).filter(function (id) { return id; }),
+          /* [禁用设备过滤 2026-12-18] checkedValues() 由控件报业务 id
+           * （锁定占位条目恒勾选 ⇒ 存量禁用设备照旧出门，不静默丢）。 */
+          devices: row.devCombo.checkedValues().filter(function (id) {
+            return id;
+          }),
           pressEnabled: !!row.pressEnable.checked,
           pressThreshold: clampFloat(row.pressTh, CYCLE.pressDef, 0,
                                       CYCLE.pressMax),
@@ -4344,12 +4888,39 @@
           turb2HoldMs: clampInt(row.turb2Hold, 0, 0,
                                 CYCLE.holdMaxS) * 1000,
           timerEnabled: !!row.timerEnable.checked,
-          timerMinutes: clampInt(row.timerMin, 10, CYCLE.minMinutes,
-                                  CYCLE.maxMinutes),
-          stirRpm: clampInt(row.rpm, RPM.def, RPM.min, RPM.max),
+          /* [定时切换支持秒/分钟 2026-12-18] (值, 单位) 新键 = 当前单位
+           * 原量（定点框已收敛两位小数、按单位上限钳位）；老键
+           * timerMinutes 继续输出 = 值×单位换算分钟四舍五入钳位（服务端
+           * 老兼容路径与既有断言；服务端运行期以新键毫秒为准）。 */
+          timerValue: row.timerSw.readValue(),
+          timerUnit: row.timerSw.readUnit(),
+          timerMinutes: (function () {
+            var ms = row.timerSw.readValue()
+              * TIME_UNIT.factorMs[row.timerSw.readUnit()];
+            var mins = Math.floor(ms / 60000 + 0.5);
+            return Math.max(CYCLE.minMinutes,
+                            Math.min(CYCLE.maxMinutes, mins));
+          })(),
+          /* [web 对齐桌面 2026-12-18] 钳位上限随「搅拌最高转速」的动态值
+           * （与 rpm.max 联动同源——stirMaxCap 一处定义，防两处漂移）。 */
+          stirRpm: clampInt(row.rpm, RPM.def, RPM.min,
+                            Math.min(RPM.max, stirMaxCap())),
           stirReverse: row.reverse.value === "1",
           stirAccelRpmS: clampInt(row.accel, ACCEL.def,
                                   ACCEL.min, ACCEL.max),
+          /* [搅拌电机扩展 + 强制运行时间 2026-12-17 任务C] 三组 (启用,
+           * 值, 单位)：值 = **当前单位**下的量（定点框已按两位小数收敛、
+           * 按当前单位上限钳位），服务端按 值×单位 现算毫秒；单位只发
+           * s/m。强制组与搅拌无关，恒发。 */
+          stirDelayEnabled: !!row.stirDelay.enable.checked,
+          stirDelayValue: row.stirDelay.readValue(),
+          stirDelayUnit: row.stirDelay.readUnit(),
+          stirRunEnabled: !!row.stirRun.enable.checked,
+          stirRunValue: row.stirRun.readValue(),
+          stirRunUnit: row.stirRun.readUnit(),
+          forceRunEnabled: !!row.forceRun.enable.checked,
+          forceRunValue: row.forceRun.readValue(),
+          forceRunUnit: row.forceRun.readUnit(),
           resetValvesOnStop: !!row.rstStop.checked,
           resetValvesOnEstop: !!row.rstEstop.checked,
           stirSwitchPolicy: row.stirSwitch.value || SWITCH_DEF,
@@ -4444,6 +5015,11 @@
                                          Math.min(CYCLE.maxMinutes, tm));
           }
         }
+        /* [定时切换 2026-12-18] 旧键派生：timerMinutes 是唯一真值来源
+         * ⇒ 回填 (值,单位)（单位 m），defCycleInstance 的 10.0/m 缺省
+         * 不覆盖它（否则行上显示 10 分钟、实际配 30 分钟）。 */
+        inst.timerValue = inst.timerMinutes;
+        inst.timerUnit = TIME_UNIT.m;
         out.push(inst);
       });
       return out;
@@ -4495,6 +5071,9 @@
       } finally {
         cycle.updating = prev;
       }
+      /* [web 对齐桌面 2026-12-18] 回显 = 事实 ⇒ 脏提示清零（桌面
+         _populate_cycle 重建后 _cycle_set_dirty(False) 同款）。 */
+      cycleSetDirty(false);
       window.__cycLog.push({
         what: "populateCycle",
         hasInstances: Array.isArray(c.instances),
@@ -4593,9 +5172,11 @@
      * 与 autoConfigValues（提交）同一份口径。 */
     function modeBlockValues(blk) {
       return {
-        devices: blk.devCombo.checkedIndexes().map(function (i) {
-          return devicesList[i] ? devicesList[i].id : null;
-        }).filter(function (id) { return id; }),
+        /* [禁用设备过滤 2026-12-18] checkedValues() 由控件报业务 id
+         * （锁定占位条目恒勾选 ⇒ 存量禁用设备照旧出门，不静默丢）。 */
+        devices: blk.devCombo.checkedValues().filter(function (id) {
+          return id;
+        }),
         stirRpm: clampInt(blk.rpm, RPM.def, RPM.min, RPM.max),
         stirReverse: blk.reverse.value === "1",
         /* [2026-11-25] 搅拌变频器加速度（rpm/s；0=跟随变频器）。 */
@@ -4695,6 +5276,9 @@
       HSF.statusMessage("正在应用自动配置（模式 + 循环 + 按钮灯）…");
       var doc = await withTimeout(HSF.api.configSet(payload), "应用自动配置");
       if (doc && doc.ok) {
+        /* [web 对齐桌面 2026-12-18] 应用成功 ⇒ 脏提示清零（populate→
+           populateCycle 通常也会清；这里兜底防应答缺 auto 节时残留）。 */
+        cycleSetDirty(false);
         populate(doc);
         var skipNote = "";
         if (skippedModes && skippedModes.length) {
@@ -4810,8 +5394,10 @@
       values.pressLowMpa = parseFloat(anPressLow.value) || 0;
       values.pressHighMpa = parseFloat(anPressHigh.value) || 1;
       values.tempChannel = clampInt(anTempCh, 0, 0, 31);
-      values.tempLowC = clampInt(anTempLow, 0, -100, 100);
-      values.tempHighC = clampInt(anTempHigh, 100, -50, 500);
+      /* [web 对齐桌面 2026-12-18] 温度量程保 1 位小数（框已定点收敛；
+       * clampInt 会把 37.5 这类半度值截成 37——服务端按浮点收）。 */
+      values.tempLowC = clampFloat(anTempLow, 0, -100, 100);
+      values.tempHighC = clampFloat(anTempHigh, 100, -50, 500);
       values.pressBelow4Valid = !!anPressBelow4Row.cb.checked;
       values.tempBelow4Valid = !!anTempBelow4Row.cb.checked;
       /* [压力1/压力2 2026-11-23] 与压差计同一次下发（collect 节 8 个键；
@@ -4964,19 +5550,22 @@
         section: "protect",
         inletNoFlowTimeoutMs: clampInt(protectTimeout, 0, 0, 3600) * 1000,
         inletNoFlowStop: !!protectStop.cb.checked,
-        flowmeterAlarmDebounceMs:
-          clampInt(protectFmDebounce, 5, 0, 600) * 1000,
+        /* [web 对齐桌面 2026-12-18] fmDebounceValue 认「立即上报」特殊文本
+           （=0），直接 clampInt 会把文本啃成缺省 5s。 */
+        flowmeterAlarmDebounceMs: fmDebounceValue() * 1000,
         /* [压差过大保护 2026-11-15] 界面 kPa、协议 MPa（÷1000）。 */
         pressHighEnabled: !!pressHighEnable.cb.checked,
         pressHighLimitMpa: clampInt(pressHighLimit, 0, 0, 10000) / 1000.0,
         pressHighStop: !!pressHighStop.cb.checked,
-        /* [电机超温保护 2026-11-20] 阈值单位 ℃（与服务端/桌面客户端同）。 */
+        /* [电机超温保护 2026-11-20] 阈值单位 ℃（与服务端/桌面客户端同）。
+         * [web 对齐桌面 2026-12-18] clampFloat 保 1 位小数（框已定点收敛，
+         * 服务端按浮点收）。 */
         motorOverTempEnabled: !!motorTempEnable.cb.checked,
-        motorOverTempLimitC: clampInt(motorTempLimit, 75, 0, 200),
+        motorOverTempLimitC: clampFloat(motorTempLimit, 75, 0, 200),
         motorOverTempStop: !!motorTempStop.cb.checked,
         /* [电箱超温保护 2026-11-25] 温度来自温湿度变送器；阈值 ℃。 */
         boxOverTempEnabled: !!boxTempEnable.cb.checked,
-        boxOverTempLimitC: clampInt(boxTempLimit, 60, 0, 200),
+        boxOverTempLimitC: clampFloat(boxTempLimit, 60, 0, 200),
         boxOverTempStop: !!boxTempStop.cb.checked,
         /* [压力1/2 过高保护 2026-11-25] 界面 kPa、协议 MPa（÷1000）。 */
         press1HighEnabled: !!press1HighEnable.cb.checked,
@@ -5161,6 +5750,11 @@
     btnVfdApply.addEventListener("click", applyVfdParams);
     btnDppRefresh.addEventListener("click", function () { fetchDppParams(false); });
     btnDppApply.addEventListener("click", applyDppParams);
+    btnDppReset.addEventListener("click", resetDoseAmount);
+    btnStatProdReset.addEventListener("click",
+      function () { resetStatTotal("produce"); });
+    btnStatCleanReset.addEventListener("click",
+      function () { resetStatTotal("clean"); });
     /* [K24 参数 2026-12-13] 回读/逐项应用/校时/清累计（清累计二次确认）。 */
     btnDfpRefresh.addEventListener("click", function () { fetchDfpParams(false); });
     btnDfpApply.addEventListener("click", applyDfpParams);
@@ -5171,6 +5765,14 @@
     function populate(doc) {
       doc = doc || {};
       var collect = doc.collect;
+      /* [禁用设备快照 2026-12-18] 应答带哪节才更新哪节（局部应答不冲）；
+       * 快照先落、populateAuto/populateCycle 随后按它过滤「启动设备」
+       * 可选清单（auto 在 5753 铺、cycle 在 populateAuto 里铺——都在
+       * 本快照之后）。 */
+      if (hasKeys(collect)) autoDisSnap.collect = collect;
+      if (doc.smart_valves && Array.isArray(doc.smart_valves.items)) {
+        autoDisSnap.svItems = doc.smart_valves.items;
+      }
       /* [串口设置区 2026-12-07] 小节重建闸：collect 或 smart_valves 任一节
        * 到场才重建（小节回显要等主表行与逐台行都铺完）。局部应答（登录/
        * 存储等）不冲小节里未应用的修改。 */
@@ -5301,9 +5903,9 @@
         if (collect.tempChannel !== undefined)
           anTempCh.value = String(channelOr(collect.tempChannel, 1));
         if (collect.tempLowC !== undefined)
-          anTempLow.value = String(parseFloat(collect.tempLowC) || 0);
+          anTempLow.value = (parseFloat(collect.tempLowC) || 0).toFixed(1);
         if (collect.tempHighC !== undefined)
-          anTempHigh.value = String(parseFloat(collect.tempHighC) || 100);
+          anTempHigh.value = (parseFloat(collect.tempHighC) || 100).toFixed(1);
         if (collect.pressBelow4Valid !== undefined)
           anPressBelow4Row.cb.checked = !!collect.pressBelow4Valid;
         if (collect.tempBelow4Valid !== undefined)
@@ -5422,11 +6024,13 @@
         protectTimeout.value = clampInt(doc.protect.inletNoFlowTimeoutMs,
                                         0, 0, 3600000) / 1000;
         protectStop.cb.checked = !!doc.protect.inletNoFlowStop;
-        /* [流量计报警位去抖 2026-11-30] 缺键（老服务端）⇒ 保持缺省 5s。 */
+        /* [流量计报警位去抖 2026-11-30] 缺键（老服务端）⇒ 保持缺省 5s。
+         * [web 对齐桌面 2026-12-18] 0 → 框内特殊文本「立即上报」。 */
         if (doc.protect.flowmeterAlarmDebounceMs != null) {
           protectFmDebounce.value = String(
             clampInt(doc.protect.flowmeterAlarmDebounceMs, 5000, 0, 600000)
             / 1000);
+          syncFmDebounceSpecial();
         }
         /* [压差过大保护 2026-11-15] 缺键（老服务端）⇒ 保持缺省不启用。 */
         pressHighEnable.cb.checked = !!doc.protect.pressHighEnabled;
@@ -5436,18 +6040,19 @@
           Math.max(0, Math.min(10,
             parseFloat(doc.protect.pressHighLimitMpa) || 0)) * 1000);
         pressHighStop.cb.checked = !!doc.protect.pressHighStop;
-        /* [电机超温保护 2026-11-20] 缺键（老服务端）⇒ 保持缺省不启用。 */
+        /* [电机超温保护 2026-11-20] 缺键（老服务端）⇒ 保持缺省不启用。
+         * [web 对齐桌面 2026-12-18] 框是 1 位定点 ⇒ 回显 toFixed(1)。 */
         motorTempEnable.cb.checked = !!doc.protect.motorOverTempEnabled;
-        motorTempLimit.value = String(Math.round(
+        motorTempLimit.value = (
           Math.max(0, Math.min(200,
-            parseFloat(doc.protect.motorOverTempLimitC) || 0))));
+            parseFloat(doc.protect.motorOverTempLimitC) || 0))).toFixed(1);
         motorTempStop.cb.checked = doc.protect.motorOverTempStop === undefined
           ? true : !!doc.protect.motorOverTempStop;
         /* [电箱超温保护 2026-11-25] 缺键（老服务端）⇒ 保持缺省不启用。 */
         boxTempEnable.cb.checked = !!doc.protect.boxOverTempEnabled;
-        boxTempLimit.value = String(Math.round(
+        boxTempLimit.value = (
           Math.max(0, Math.min(200,
-            parseFloat(doc.protect.boxOverTempLimitC) || 0))));
+            parseFloat(doc.protect.boxOverTempLimitC) || 0))).toFixed(1);
         boxTempStop.cb.checked = doc.protect.boxOverTempStop === undefined
           ? true : !!doc.protect.boxOverTempStop;
         /* [压力1/2 过高保护 2026-11-25] 缺键（老服务端）⇒ 保持缺省不启用。 */
@@ -5601,12 +6206,38 @@
       }
       var idToIdx = {};
       devicesList.forEach(function (d, i) { idToIdx[d.id] = i; });
+      /* [禁用设备过滤 2026-12-18] 禁用集合非空时逐块 setItems 重建条目：
+       * 可见 = 未禁用设备，配置里已勾选的禁用设备追加为置灰锁定占位
+       * （载荷不丢）；空集合（没快照/全启用）走旧口径 setCheckedIndexes
+       * ——条目集合不变，"下标 ↔ 全表"映射不受影响。 */
+      var autoDis = autoDisabledDevices();
       modeBlocks.forEach(function (blk) {
         var m = modes[blk.id] || {};
         /* 未知设备 id 静默丢弃（服务端将来增删清单不撑爆多选）。 */
-        blk.devCombo.setCheckedIndexes((m.devices || [])
-          .map(function (d) { return idToIdx[d]; })
-          .filter(function (i) { return i !== undefined; }));
+        var wantIds = (m.devices || []).filter(function (d) {
+          return idToIdx[d] !== undefined;
+        });
+        if (autoDis.length) {
+          var plan = deviceComboPlan(wantIds);
+          blk.devCombo.setItems(plan.labels, {
+            values: plan.values,
+            checked: plan.checked,
+            locked: plan.locked,
+          });
+          blk.devFiltered = true;
+        } else {
+          /* [禁用集合由非空变空 ⇒ 重建回全列表] "重新启用设备后自然回到
+           * 可选列表"——条目集合此前被过滤过就必须先还原再铺勾选。 */
+          if (blk.devFiltered) {
+            blk.devCombo.setItems(devicesList.map(function (d) {
+              return d.name;
+            }), { values: devicesList.map(function (d) { return d.id; }) });
+            blk.devFiltered = false;
+          }
+          blk.devCombo.setCheckedIndexes(wantIds.map(function (d) {
+            return idToIdx[d];
+          }));
+        }
         var rpm = parseInt(m.stirRpm, 10);
         blk.rpm.value = String(isNaN(rpm) ? RPM.def
           : Math.max(RPM.min, Math.min(RPM.max, rpm)));
@@ -6046,7 +6677,7 @@
       if (dppInflight) { HSF.statusMessage("参数写入仍在进行，请稍候"); return; }
       var v = Number(dppMaxFlow.value);
       if (!isFinite(v) || v < 0.1 || v > 1000) {
-        HSF.statusMessage("最大流量必须在 0.1~1000 L/min 之间");
+        HSF.statusMessage("最大流量必须在 0.1~1000 L/h 之间");
         return;
       }
       var f = Number(dppPctFactor.value);
@@ -6078,6 +6709,119 @@
         }
       } finally {
         dppInflight = false;
+      }
+    }
+
+    async function resetDoseAmount() {
+      /* [加药量清零 2026-12-15 用户「板端之前累计的加药量能清零吗」]
+       * 危险操作 ⇒ confirm 二次确认。op=2：服务端往历史表插 0 基准行 +
+       * 显示锚定态复位（不动 K24 仪表：总累/班累/计量值保持原样）；
+       * 应答带全量快照 → 铺显示（与 applyDppParams 同款收尾）。 */
+      if (!linkReady()) { HSF.statusMessage("未连接服务端"); return; }
+      if (!canCfg()) { HSF.statusMessage("权限不足：清零加药量需要管理员账户"); return; }
+      if (dppInflight) { HSF.statusMessage("加药计量泵请求仍在进行，请稍候"); return; }
+      if (!window.confirm("确定清零加药量累计？清零后显示从 0 重新累积"
+          + "（不写历史 0 基准行；流量计仪表总累不受影响）。")) {
+        return;
+      }
+      dppInflight = true;
+      HSF.statusMessage("正在清零加药量…");
+      try {
+        var doc = await withTimeout(
+          HSF.api.dosingPumpParamsWrite({ op: 2 }), "清零加药量");
+        if (doc && doc.ok) {
+          applyDppDoc(doc);
+          setText(dppStatus, "加药量已清零：" + dppStatusText(doc));
+          HSF.statusMessage("加药量已清零");
+        } else {
+          var msg = failText("清零失败：", (doc && doc.err) || "未知");
+          setText(dppStatus, msg);
+          HSF.statusMessage(msg);
+        }
+      } finally {
+        dppInflight = false;
+      }
+    }
+
+    /* ==================== 长期累计（0x0127；2026-12-15） ====================
+     * 三个长期累计：产水量(m³)/清洗量(m³)/加药量(L)。读走 GET
+     * /api/stat-totals（0x0127 op=0）；产水/清洗清零走 POST（op=1/2，
+     * confirm 二次确认）。加药量清零仍在「加药计量泵参数」卡（0x0125 op=2）。
+     * 显示小数位跟本机偏好 cumDecimals（同流量页/首页）。 */
+    var statFetched = false;
+    var statInflight = false;
+    var statValues = {};
+
+    function statFmt(v, unit) {
+      if (typeof v !== "number" || !isFinite(v)) return "--";
+      return v.toFixed(HSF.prefs.cumDecimals()) + " " + (unit || "");
+    }
+
+    function applyStatDoc(doc) {
+      doc = doc || {};
+      if (typeof doc.produceTotal === "number" || doc.produceTotal === null) {
+        statValues.produceTotal = doc.produceTotal;
+      }
+      if (typeof doc.cleanTotal === "number" || doc.cleanTotal === null) {
+        statValues.cleanTotal = doc.cleanTotal;
+      }
+      if (doc.doseAmount !== undefined) {
+        statValues.doseAmount = doc.doseAmount;
+        statValues.doseAmountUnit = doc.doseAmountUnit || "L";
+      }
+      setText(statProd, "产水量：" + statFmt(statValues.produceTotal, "m³"));
+      setText(statClean, "清洗量：" + statFmt(statValues.cleanTotal, "m³"));
+      setText(statDose, "加药量：" + statFmt(
+        statValues.doseAmount, statValues.doseAmountUnit || "L"));
+    }
+
+    async function fetchStatTotals(silent) {
+      if (!linkReady()) {
+        if (!silent) HSF.statusMessage("未连接服务端");
+        return;
+      }
+      statFetched = true;
+      var doc = await withTimeout(HSF.api.statTotalsGet(), "读取长期累计");
+      if (doc && doc.ok) {
+        applyStatDoc(doc);
+      } else if (!silent) {
+        HSF.statusMessage(failText("读取失败：",
+          (doc && doc.err) || "服务端未回累计数据"));
+      }
+    }
+
+    async function resetStatTotal(which) {
+      var name = which === "produce" ? "产水量" : "清洗量";
+      if (!linkReady()) { HSF.statusMessage("未连接服务端"); return; }
+      if (!canCfg()) {
+        HSF.statusMessage("权限不足：清零" + name + "需要管理员账户");
+        return;
+      }
+      if (statInflight) {
+        HSF.statusMessage("清零请求仍在进行，请稍候");
+        return;
+      }
+      if (!window.confirm("确定清零" + name + "累计？只清" + name +
+          "（另一项与加药量不变），并立即落盘；历史表照常记录。")) {
+        return;
+      }
+      statInflight = true;
+      HSF.statusMessage("正在清零" + name + "…");
+      try {
+        var doc = await withTimeout(
+          HSF.api.statTotalsWrite({ op: which === "produce" ? 1 : 2 }),
+          "清零" + name);
+        if (doc && doc.ok) {
+          applyStatDoc(doc);
+          setText(statStatus, name + "已清零");
+          HSF.statusMessage(name + "已清零");
+        } else {
+          var msg = failText("清零失败：", (doc && doc.err) || "未知");
+          setText(statStatus, msg);
+          HSF.statusMessage(msg);
+        }
+      } finally {
+        statInflight = false;
       }
     }
 
@@ -6306,6 +7050,7 @@
         vfdFetched = false;
         dppFetched = false;
         dfpFetched = false;
+        statFetched = false;
       } else if (!configFetched) {
         fetchConfig(true);
       } else if (!vfdFetched && want("变频器参数")) {
@@ -6316,6 +7061,9 @@
       } else if (!dfpFetched && want("加药流量计参数")) {
         /* [2026-12-13] 进页自动拉一次 0x011F 快照（K24 标定参数回显）。 */
         fetchDfpParams(true);
+      } else if (!statFetched && want("数据存储")) {
+        /* [长期累计 2026-12-15] 进页自动拉一次 0x0127 三个累计当前值。 */
+        fetchStatTotals(true);
       }
     }
 

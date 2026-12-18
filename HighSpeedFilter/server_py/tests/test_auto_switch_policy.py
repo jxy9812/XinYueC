@@ -412,6 +412,8 @@ async def test_dosing_switch_safety():
           % (ctl4.ctx._app.dosing_pump.calls, ctl4._carry_pending_stop))
 
     # ⑥e direct + 目标模式选中 ⇒ 换相立即按公式启动泵、阀开到目标开度
+    # [2026-12-15] flowSet 改 L/h、maxFlow=10 L/h 同量纲；要 50% 频率
+    # 取 flowSet=5 L/h（5/10×180=90 raw=50%）。
     _vc = {"dosingValve": {"mode": "flow", "openPct": 50.0,
                            "flowSet": 5.0}}
     insts5 = [_inst("produce", ["valve1"]),
@@ -423,7 +425,7 @@ async def test_dosing_switch_safety():
     ctl5.ctx._app.dosing_pump = FakeDosingPump()
     ctl5.ctx._app.dosing_valve = FakeDosingValve()
     await _switch(ctl5, "backwash")
-    check("⑥e direct：换相立即启动计量泵（先公式给频再开使能）",
+    check("⑥e direct：换相立即启动计量泵（先公式给频再开使能，50% 在量程内）",
           ("pct", 50.0) in ctl5.ctx._app.dosing_pump.calls
           and ("running", True) in ctl5.ctx._app.dosing_pump.calls,
           "%s" % (ctl5.ctx._app.dosing_pump.calls,))

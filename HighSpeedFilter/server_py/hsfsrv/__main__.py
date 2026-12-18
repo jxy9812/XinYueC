@@ -332,9 +332,15 @@ async def run(cfg, args):
     # HsfServerAutoMode_shutdown 在退出路径把"正在跑的这一段"结算并落盘
     # （≤60s 的丢失窗口只留给断电/崩溃）。Python 此前只靠运行中 60s 周期
     # 落盘兜底——正常退出时若控制器在跑，最后一段不结算，落盘值最多旧 60s。
-    ctl = getattr(business, "auto_controller", None)
-    if ctl is not None:
-        ctl.settle_on_exit()
+    # [长期累计退出结算 2026-12-15] settle_totals_on_exit 一并把产水量/
+    # 清洗量（当前统计段结算）与加药量（当前显示值）强制写 cfg runtime 节。
+    settle = getattr(business, "settle_totals_on_exit", None)
+    if callable(settle):
+        settle()
+    else:
+        ctl = getattr(business, "auto_controller", None)
+        if ctl is not None:
+            ctl.settle_on_exit()
     await server.stop()
     await business.stop_polling()
     await business.stop_storage()

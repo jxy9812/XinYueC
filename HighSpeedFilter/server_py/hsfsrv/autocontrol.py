@@ -316,6 +316,55 @@ class AutoContext(object):
         except Exception as exc:                    # noqa: BLE001
             self._log("粘性模式持久化失败：%s" % exc)
 
+    # ---- 长期累计量（产水量/清洗量）cfg 持久化（2026-12-15 用户口径）----
+    def load_stat_totals(self):
+        """读 cfg runtime 节里的产水量/清洗量；缺键返回 (None, None)。
+
+        [cfg 优先、历史兜底] 本方法只读 cfg：返回 (produce, clean)，某一项
+        缺键 -> None（!= 0：清零后的 0 是有效值）。App 启动恢复按「cfg 值
+        优先；缺键才回落 history.latest_stat_totals()」组合。
+        [假 app 兼容] 单测的假 cfg 没这几个方法（AttributeError）-> 当作
+        缺键（None），行为与改动前一致（由 set_stat_totals 显式灌值）。
+        """
+        cfg = getattr(self._app, "cfg", None)
+        fn_p = getattr(cfg, "produce_total_m3", None)
+        fn_c = getattr(cfg, "clean_total_m3", None)
+        produce = None
+        clean = None
+        try:
+            if callable(fn_p):
+                produce = fn_p()
+        except Exception:                           # noqa: BLE001
+            produce = None
+        try:
+            if callable(fn_c):
+                clean = fn_c()
+        except Exception:                           # noqa: BLE001
+            clean = None
+        return (produce, clean)
+
+    def persist_stat_totals(self, produce, clean):
+        """把产水量/清洗量落盘到 cfg runtime 节（一次 save）。
+
+        [假 cfg 兼容] 优先 `save_stat_totals(produce, clean)`；没有则退
+        `save_produce_total_m3` / `save_clean_total_m3` 逐项；都没有（旧
+        单测的假 cfg）则静默不写（不抛异常，行为与改动前一致）。
+        """
+        cfg = getattr(self._app, "cfg", None)
+        try:
+            fn_both = getattr(cfg, "save_stat_totals", None)
+            if callable(fn_both):
+                fn_both(float(produce), float(clean))
+                return
+            fn_p = getattr(cfg, "save_produce_total_m3", None)
+            fn_c = getattr(cfg, "save_clean_total_m3", None)
+            if callable(fn_p):
+                fn_p(float(produce))
+            if callable(fn_c):
+                fn_c(float(clean))
+        except Exception as exc:                    # noqa: BLE001
+            self._log("产水量/清洗量持久化失败：%s" % exc)
+
     def press_mpa(self):
         """压差计读数（**MPa**；不可用返回 None）。
 
@@ -718,12 +767,21 @@ class AutoContext(object):
             out[proto.AUTO_VC_MODE] = vm
         # [PID 全局化 2026-12-09] 键表只剩工艺三键——kp/ki/kd 不再读
         # 模式级（闭环增益统一走 valve_pid()，见下面新方法）。
+        # [停用计量泵呈现 2026-12-15] 加药阀在两设备都停用时该项存频率
+        # 1~180（键名 openPct 不改），不能按 0~100 钳掉。
+        _pf = False
+        _cfg = getattr(getattr(self, "_app", None), "cfg", None)
+        if rid == "dosingValve" and _cfg is not None:
+            _pf = (not bool(getattr(_cfg, "enable_dosing_flow", True)) and
+                   not bool(getattr(_cfg, "enable_dosing_valve", True)))
         for key, lo, hi in ((proto.AUTO_VC_OPEN_PCT,
                              proto.AUTO_VC_OPEN_PCT_MIN,
                              proto.AUTO_VC_OPEN_PCT_MAX),
                             (proto.AUTO_VC_FLOW_SET,
                              proto.AUTO_VC_FLOW_SET_MIN,
                              proto.AUTO_VC_FLOW_SET_MAX)):
+            if _pf and key == proto.AUTO_VC_OPEN_PCT:
+                lo, hi = proto.AUTO_VC_FREQ_MIN, proto.AUTO_VC_FREQ_MAX
             try:
                 out[key] = max(lo, min(hi, float(sub.get(key, dflt[key]))))
             except (TypeError, ValueError):
@@ -734,7 +792,7 @@ class AutoContext(object):
         """某台调节阀的**全局** PID 三元组（cfg.valve_pid；缺省兜底）。
 
         [PID 全局化 2026-12-09 用户「PID 不用每个模式都设置，挪出去单独
-        设置」] 模式级/实例级 valveControl 不再携带 kp/ki/kd ⇒ 闭环增益
+        设置」] 模式级/实例级 valveControl 不再携带 kp/ki/kd → 闭环增益
         统一从这里取。多层 getattr 防护：测试的假 ctx 没有 app/cfg 时回
         proto.default_valve_pid(rid)（与 valve_move_timeout_ms 同套路）。
         """
@@ -754,8 +812,10 @@ class AutoContext(object):
         （与 valve_pid 同套路），闭环逻辑无需判空。
 
         [逐阀阈值 2026-12-10] 返回的 jumpFlow 一律是 **{dev: 阈值}**；
-        老 cfg 存的是单值 ⇒ 经 proto.normalize_learn_jump 广播到两台
-        （进水 m³/h 与加药 L/min 量纲不同，缺省值也不同）。
+        老 cfg 存的是单值 → 经 proto.normalize_learn_jump 广播到两台
+        （进水 m³/h 与加药 L/h 量纲不同，缺省值也不同——加药 0.3 为
+        L/h 口径原值，2026-12-15 仅订正单位标签；实测 K24 仍 L/min，
+        比较时经 _reg_flow_lph 换算）。
         """
         default = {"jumpFlow": {rid: proto.default_learn_jump(rid)
                                 for rid in proto.AUTO_VC_DEVICES},
@@ -804,8 +864,13 @@ class AutoContext(object):
 # ============================================================================
 
 def dosing_pump_freq_raw(flow_set, max_flow, max_freq):
-    """自动模式计量泵频率公式：raw=clamp(round(flowSet/maxFlowLpm*maxFreq),
+    """自动模式计量泵频率公式：raw=clamp(round(flowSet/maxFlow×maxFreq),
     1,maxFreq)。
+
+    [量纲 2026-12-15] flowSet 与 maxFlow **同为 L/h 口径**（加药阀流量设定
+    闭环改 L/h 后同量纲；maxFlow 配置键 max_flow_lpm 沿用不改、数值实为泵
+    最大流量 L/h）→ 60 倍换算取消：raw=flowSet/maxFlow×maxFreq（值域/钳位
+    不变，仍 1~maxFreq）。
 
     [单一事实源] AutoController._dosing_pump_target_pct 与回归测试共用本
     函数；maxFreq 是可配的满标频率原始值（1~180，缺省 180）。
@@ -831,6 +896,38 @@ def dosing_pump_freq_raw(flow_set, max_flow, max_freq):
         return 1
     raw = int(round(_fs / _mf * float(_full)))
     return max(1, min(_full, raw))
+
+
+def dosing_pump_flow_of_raw(raw, max_flow, max_freq):
+    """显示用互逆公式（返回 **L/h**）：flow = raw/maxFreq×maxFlow。
+
+    [量纲 2026-12-15] flowSet 改 L/h 后，配置项 max_flow（键名
+    max_flow_lpm 沿用不改）与返回值**同为 L/h**；raw=180（满标）即
+    flow=maxFlow（10 L/h 满标）。与 dosing_pump_freq_raw 严格互逆
+    （量化误差 ≤ 半档）。非法入参（max_flow/max_freq<=0、非数）
+    fail-closed 回 0.0。**估算链/历史需要 L/min 时在调用点除 60**
+    （见 app._dose_est_flow），本函数只负责同量纲互逆。
+    """
+    try:
+        _mf = float(max_flow)
+    except (TypeError, ValueError):
+        return 0.0
+    if not _mf > 0:
+        return 0.0
+    try:
+        _full = float(max_freq)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not _full > 0:
+        return 0.0
+    try:
+        _raw = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if _raw < 0:
+        _raw = 0.0
+    # 泵最大流量与返回值同为 L/h（调用点要 L/min 时自行除 60）。
+    return _raw / _full * _mf
 
 
 class AutoController(object):
@@ -913,6 +1010,19 @@ class AutoController(object):
     #: 整个模式，等一会再试；连发会打爆总线（模块头设计约束 2）。
     VALVE_CMD_RETRY_MS = 2000
 
+    #: 调节阀开度"实际已到位"判据（百分点）：|pos_pct - target| ≤ 此值即认为
+    #: 执行器已到目标位、跳过重发；大于此值说明阀卡住/未到位（如通信恢复后
+    #: 阀还停在旧开度），需要补发一次目标开度把阀拉回来。
+    #: [为什么取 2%] 执行器端点机械精度约 ±1%，取比到位死区(AUTO_VC_DEADBAND_PCT
+    #: =1%)略大的 2%：避免端点附近机械爬行导致的反复刷写，同时能覆盖"卡在
+    #: 99% 而目标 50%"这类明显未到位的情形。
+    REG_POS_CORRECT_EPS = 2.0
+
+    #: "目标没变但阀实际没到位"的纠正重发节流间隔（毫秒）：2s 内最多纠正
+    #: 一次，防止对卡死的阀每拍刷总线。正常 PID 目标变化的下发路径不经过
+    #: 此节流（只在 same-target 纠正分支调用）。
+    REG_CORRECT_THROTTLE_MS = 2000
+
     #: [泵相宽限 2026-11-13·对齐 C AM_PUMP_PHASE_GRACE_MS=4000] 泵写路径
     #: 的前置在线判定是**单拍瞬时值**：总线一轮停滞的抖动窗会把"可写"
     #: 误报成"离线"，一次性失败即中止会把可跑的生产误杀。与阀相同款纪律：
@@ -982,6 +1092,10 @@ class AutoController(object):
         self._stat_committed = 0.0
         self._stat_last_delta = 0.0
         self._stat_stale = False
+        #: [长期累计 cfg 持久化 2026-12-15] 上一次把产水量/清洗量写进 cfg
+        #: 的时刻（单调毫秒；0 = 还没写过）。运行中每 STAT_PERSIST_MS 节流
+        #: 一次；结算沿/清零沿**强制**写（见 _persist_totals_throttled）。
+        self._stat_last_persist_ms = 0
         #: 全停动作的投递记录（诊断：最近一次触发的批次序号）。
         self._stop_all_seq = 0
         #: [按钮灯 2026-11-24] 本次全停是否发了"关阀复位"命令、阀是否
@@ -1103,6 +1217,21 @@ class AutoController(object):
         #: → 恢复/换相后重新计时（安全侧）。hold=0 时计时照样记但不影响
         #: 判定（0>=0 恒真，与既有无去抖同拍切完全一致）。
         self._cycle_trig_since = {}
+        # ---- 搅拌电机扩展（延迟启动/启动时长）2026-12-17 ----
+        #: 当前实例的**延迟启动**时长（毫秒；0=未启用→泵相立即启动）。
+        #: 在 `_begin_mode_phase` 按当前实例重算（前提 devices 勾 stirPump）。
+        self._stir_delay_ms = 0
+        #: 当前实例的**启动时长**上限（毫秒；0=未启用→一直跑到模式切换）。
+        self._stir_run_limit_ms = 0
+        #: 泵相待启标记：勾了延迟 → 泵相不下发搅拌 START，进运行相后才
+        #: 按 `_stir_delay_due_ms` 排程（`_step_stir_schedule` 驱动）。
+        self._stir_delay_pending = False
+        #: 延迟启动到期时刻（单调毫秒；0=没有待启）。
+        self._stir_delay_due_ms = 0
+        #: 搅拌**真正启动**时刻（启动时长从这里起算；0=未在计时）。
+        #: 立即启动＝进运行相那刻；延迟启动＝延迟到期真正下发 START 成功
+        #: 那刻；换相 carry 保持运行的＝换相那刻。
+        self._stir_run_started_ms = 0
         # ---- 暂停态（停止＝暂停）2026-11-19 用户口径 ----
         #: 「自动模式下**不管是哪个模式运行**，按下停止后都要**保留停止时候
         #: 的状态**，之后按启动是**继续运行**，而不是从头开始，**特别是
@@ -1129,6 +1258,9 @@ class AutoController(object):
         self._run_start_ms = 0
         #: 运行中周期性落盘的间隔（毫秒）：断电/崩溃最多丢这个窗口的时长。
         self.RUN_PERSIST_MS = 60000
+        #: [长期累计 cfg 持久化 2026-12-15] 运行中每 10 秒节流把产水量/
+        #: 清洗量写进 cfg runtime 节；结算沿/清零沿立即强制写（不等节流）。
+        self.STAT_PERSIST_MS = 10000
         # [粘性模式恢复 2026-11-13] 重启后从持久化恢复上次选中的模式——
         # 否则现场启动按钮被拒「未选择自动模式」（物理键路径用粘性）。
         restored = self.ctx.load_mode()
@@ -1513,6 +1645,146 @@ class AutoController(object):
                 sub = doc.get(rid)
         return proto.clamp_valve_control(rid, sub, base=base)
 
+    def apply_runtime_valve_control(self, doc):
+        """[2026-12-17 主界面过滤卡] 热改**运行中**自动对象的调节阀控制参数。
+
+        载荷（= CONFIG_SET 的 `runtimeValveControl` 子节）：
+            {rid: {mode, openPct, flowSet, ...}}
+        rid ∈ proto.AUTO_VC_DEVICES；每个 rid 的三个工艺键**可部分更新**
+        （只覆盖 doc 里出现的键，其余沿用当前生效值）。
+
+        [硬约束] 只更新运行对象的 valveControl 配置，**不** stop/换相/清
+        `_reg_pid`/改 `mode`/改 `phase`。下一拍 `_step_regulators` 现读生效。
+          · 单模式：写 `cfg.auto[self.mode].valveControl[rid]`（模式级，
+            由 app 收尾 save 落盘持久化）；
+          · 组合循环：定位当前 stage 的顶层 `_owner`，写
+            `_cycle_cfg["instances"][owner]["valve_control"][rid]`（展开计划
+            是浅拷贝，必须改原始实例才生效）+ 同步写
+            `cfg.auto_cycle["instances"][owner]["valve_control"][rid]` 并
+            save 持久化（重启后也保留）。
+
+        :return: (ok, err, echo)。echo = {rid: 生效值（clamp 归一化视图）}；
+            失败 echo=None。
+        """
+        # 防御：调用方若把整个 CONFIG_SET 文档传进来，解开子节再处理。
+        if isinstance(doc, dict) and "runtimeValveControl" in doc:
+            doc = doc.get("runtimeValveControl")
+        if not self.running:
+            return (False,
+                    "仅在自动运行时可热改（当前手动模式请用固定开度下发）",
+                    None)
+        if not isinstance(doc, dict) or not doc:
+            return False, "runtimeValveControl 必须是非空对象", None
+
+        app = getattr(self.ctx, "_app", None)
+        cfg = getattr(app, "cfg", None) if app is not None else None
+
+        # ---- 先整包校验（fail-closed），全部通过才统一写，避免半截生效 ----
+        prepared = {}
+        for rid, sub in doc.items():
+            if rid not in proto.AUTO_VC_DEVICES:
+                return False, "未知的调节阀：%s" % rid, None
+            if not isinstance(sub, dict):
+                return False, "%s 的控制参数必须是对象" % rid, None
+            fields = {}
+            if proto.AUTO_VC_MODE in sub:
+                vm = str(sub.get(proto.AUTO_VC_MODE) or "")
+                if vm not in (proto.AUTO_VC_MODE_FIXED,
+                              proto.AUTO_VC_MODE_FLOW):
+                    return False, (
+                        "%s 控制方式非法：%s（fixed/flow）" % (rid, vm))
+                fields[proto.AUTO_VC_MODE] = vm
+            # [停用计量泵呈现] 与 _auto_vc_view / valve_control_config 同口径：
+            # 两台都停用时的 dosingValve.openPct 存泵频率，值域放宽到 1~180。
+            pump_freq = (rid == "dosingValve" and cfg is not None
+                         and not bool(getattr(cfg, "enable_dosing_flow", True))
+                         and not bool(getattr(cfg, "enable_dosing_valve", True)))
+            for key, lo, hi in (
+                    (proto.AUTO_VC_OPEN_PCT, proto.AUTO_VC_OPEN_PCT_MIN,
+                     proto.AUTO_VC_OPEN_PCT_MAX),
+                    (proto.AUTO_VC_FLOW_SET, proto.AUTO_VC_FLOW_SET_MIN,
+                     proto.AUTO_VC_FLOW_SET_MAX)):
+                if key not in sub:
+                    continue
+                if pump_freq and key == proto.AUTO_VC_OPEN_PCT:
+                    lo, hi = proto.AUTO_VC_FREQ_MIN, proto.AUTO_VC_FREQ_MAX
+                try:
+                    val = float(sub.get(key))
+                except (TypeError, ValueError):
+                    return False, "%s.%s 需要数字" % (rid, key), None
+                fields[key] = max(lo, min(hi, val))
+            prepared[rid] = fields
+
+        def _merge_into(vm):
+            """按 prepared 部分更新一份 valveControl 表（只覆盖显式键）。"""
+            for rid, fields in prepared.items():
+                cur = vm.get(rid) or proto.default_valve_control(rid)
+                new = dict(cur)
+                new.update(fields)
+                vm[rid] = new
+
+        if self._cycle_root == proto.AUTO_MODE_AUTO:
+            # ---- 组合循环：改原始实例（浅拷贝的展开 stage 改了不生效）----
+            stages = self._cycle_stages()
+            idx = self._cycle_stage_index()
+            owner = None
+            if 0 <= idx < len(stages):
+                owner = stages[idx].get("_owner")
+            instances = (self._cycle_cfg.get("instances")
+                         if isinstance(self._cycle_cfg, dict) else None)
+            try:
+                oi = int(owner)
+            except (TypeError, ValueError):
+                oi = -1
+            if not isinstance(instances, list) or not (0 <= oi < len(instances)):
+                return False, "无法定位当前循环实例（组合模式热改失败）", None
+            inst = instances[oi]
+            if not isinstance(inst, dict):
+                return False, "当前循环实例配置损坏（组合模式热改失败）", None
+            # 原始实例（_cycle_cfg）必须改——展开计划是浅拷贝，改 stage 无效。
+            vc_map = inst.get("valve_control")
+            if not isinstance(vc_map, dict):
+                vc_map = {}
+                inst["valve_control"] = vc_map
+            _merge_into(vc_map)
+            # 同步持久化到 cfg.auto_cycle（与运行快照是两份独立 dict）。
+            cyc = getattr(cfg, "auto_cycle", None) if cfg is not None else None
+            cyc_insts = cyc.get("instances") if isinstance(cyc, dict) else None
+            if isinstance(cyc_insts, list) and 0 <= oi < len(cyc_insts) \
+                    and isinstance(cyc_insts[oi], dict):
+                cvc = cyc_insts[oi].get("valve_control")
+                if not isinstance(cvc, dict):
+                    cvc = {}
+                    cyc_insts[oi]["valve_control"] = cvc
+                _merge_into(cvc)
+            if cfg is not None:
+                try:
+                    cfg.save()
+                except Exception:                       # noqa: BLE001
+                    pass
+        else:
+            # ---- 单模式：写模式级 cfg.auto[self.mode]（收尾 save 落盘）----
+            mode = self.mode
+            mc = (getattr(cfg, "auto", None) or {}).get(mode) \
+                if cfg is not None else None
+            if not isinstance(mc, dict):
+                return False, "当前自动模式配置缺失（热改失败）", None
+            vc_map = mc.get(proto.AUTO_VC_KEY)
+            if not isinstance(vc_map, dict):
+                vc_map = {}
+                mc[proto.AUTO_VC_KEY] = vc_map
+            _merge_into(vc_map)
+
+        # 回显生效值（模式级 + 实例覆盖，同 _valve_control_for 口径）。
+        cfg_map = self._mode_cfg_for(self.mode)
+        echo = {rid: self._valve_control_for(cfg_map, self.mode, rid)
+                for rid in prepared}
+
+        self._log("自动控制：运行中热改调节阀（%s）：%s"
+                  % (getattr(self, "mode", ""),
+                     ",".join(sorted(prepared))))
+        return True, "", echo
+
     def _cycle_instance_of(self, mode):
         """当前循环快照里**首个** mode 匹配的实例；不在循环 → None。
 
@@ -1556,6 +1828,25 @@ class AutoController(object):
                 return titles[i] if i < len(titles) else str(idx_or_mode)
         return self._mode_name_of(idx_or_mode)
 
+    def _inst_duration_ms(self, base):
+        """**当前实例**某组 (启用,值,单位) ⇒ 毫秒（延迟/时长/强制共用）。
+
+        :param base: "stir_delay" / "stir_run" / "force_run"。
+        [为什么读原始实例] `_mode_cfg_for` 返回的是重建的固定键表（不透传
+        新字段）。
+        [必须先看 root] `_current_instance()` 在单模式下会按 mode id 兜底
+        取**旧循环快照**里的实例（stop() 保留 `_cycle_cfg`、
+        `_clear_phase_state` 只清 root/idx——2026-11-27 实锅同款）⇒ 不看
+        root 的话「停过组合循环再跑单模式」会拿到旧实例的延迟/时长。
+        非组合循环（root≠auto）→ 恒 0＝功能不生效。
+        """
+        if self._cycle_root != proto.AUTO_MODE_AUTO:
+            return 0
+        inst = self._current_instance()
+        if inst is None:
+            return 0
+        return proto.cycle_inst_duration_ms(inst, base)
+
     def _begin_mode_phase(self, mode=None):
         """按当前（或指定）模式重建**阀相目标**并重置相位计时。
 
@@ -1577,6 +1868,20 @@ class AutoController(object):
         # 未配置点位的阀不进目标表（不能自动操作，也不等它到位）。
         selected = set(self._mode_cfg_for(self.mode).get("devices")
                        or [])
+        # [搅拌电机扩展 2026-12-17] 本实例的延迟启动/启动时长：从**原始
+        # 实例**读（`_mode_cfg_for` 的重建表不含这两组键；单模式无实例
+        # → 0＝既有立即启动/不限时口径）。前提 devices 勾了 stirPump。
+        if "stirPump" in selected:
+            self._stir_delay_ms = self._inst_duration_ms("stir_delay")
+            self._stir_run_limit_ms = self._inst_duration_ms("stir_run")
+        else:
+            self._stir_delay_ms = 0
+            self._stir_run_limit_ms = 0
+        # 新相位没有"待启的延迟"（泵相会按上面算出的 delay 重新置位）；
+        # `_stir_run_started_ms` 不在这里清——换相 carry 保持运行的搅拌
+        # 已在 `_apply_switch_policies` 里把锚点记成换相时刻。
+        self._stir_delay_pending = False
+        self._stir_delay_due_ms = 0
         self._valve_targets = {}
         for i in range(self.ctx.valve_count()):
             if not self.ctx.valve_ready(i):
@@ -1594,7 +1899,7 @@ class AutoController(object):
         # 不选该阀时要据此把它关回。
         self._reg_pid = {}
         self._reg_next_ms = 0
-        # [加药计量泵 2026-12-12] 新模式/换相 ⇒ 允许按新公式重发一次频率。
+        # [加药计量泵 2026-12-12] 新模式/换相 → 允许按新公式重发一次频率。
         self._dosing_pump_last_pct = None
         self._dosing_pump_task = None
         # [自学习 2026-12-10] 换相/启动允许重新跃迁一次；稳定拍计数重置
@@ -1737,10 +2042,15 @@ class AutoController(object):
     # 「当前读数 − 零点」记 live，结算时把它并进 committed。
 
     def set_stat_totals(self, produce, clean):
-        """启动恢复：把最新历史行里的两个长期累计灌进来（App 调用）。
+        """启动恢复：把两个长期累计灌进来（App 调用）。
 
-        [只在启动路径调用] 服务端重启后累计不归零（历史行是唯一事实
-        源）。非法值按 0 处理（坏库行不能让服务端起不来）。
+        [cfg 优先、历史兜底 2026-12-15 用户口径] 服务端重启后累计不归零：
+        恢复顺序由 App 的 start_storage 决定——先读 cfg runtime 节
+        （produce_total_m3/clean_total_m3）；**缺键**（老配置/首次）才回落
+        历史最新行（latest_stat_totals）。本方法只负责灌值：非法值按 0
+        处理（坏库行不能让服务端起不来）。
+        [历史行照写] 历史表 produce_total/clean_total 两列继续按采样写入
+        （审计 + 历史页）；只是不再作为首选恢复源。
         """
         def _num(value):
             try:
@@ -1762,6 +2072,75 @@ class AutoController(object):
             self._stat_zero = None
             self._stat_last_delta = 0.0
             self._stat_stale = False
+
+    # ---- 长期累计：清零 / 节流落盘（2026-12-15 用户口径）----
+    def _persist_totals_throttled(self, now_ms, force=False):
+        """把产水量/清洗量写 cfg runtime 节（10s 节流；force=True 立即写）。
+
+        [为什么节流] 运行中每拍累计都在涨——不能每 tick 写整份 cfg JSON。
+        每 STAT_PERSIST_MS（10s）节流落一盘；结算沿（_stat_leave）、清零沿
+        与退出（settle_on_exit）传 force=True 立即写（断电/崩溃最多丢一个
+        10s 窗口）。
+        [写 live 值] 运行中 _produce_total/_clean_total 还是**已结算**值，
+        本段增量在 _stat_delta 里 → 落盘走 stat_totals()（含实时增量），
+        否则 10s 节流在单个长时段里写的一直是段初值（断电丢整段）。
+        重启加载后再进入新段时 _stat_enter 会以灌入值为 committed 起点
+        （不双计）。
+        [异常隔离] 落盘失败只记日志不外冒（本方法在 tick/结算路径被调）。
+        """
+        try:
+            now = self.ctx.now_ms() if now_ms is None else int(now_ms)
+        except Exception:                           # noqa: BLE001
+            now = 0
+        if not force:
+            last = int(getattr(self, "_stat_last_persist_ms", 0) or 0)
+            # [首次必须能写] 0 = 还没写过 → 不按"距上次不足"拒（last=0 是
+            # 未写哨兵，不是"在 0 时刻写过"）。
+            if last and (now - last) < int(self.STAT_PERSIST_MS):
+                return False
+        self._stat_last_persist_ms = now or 1
+        try:
+            produce, clean = self.stat_totals()
+        except Exception:                           # noqa: BLE001
+            produce, clean = self._produce_total, self._clean_total
+        try:
+            self.ctx.persist_stat_totals(float(produce), float(clean))
+        except Exception as exc:                    # noqa: BLE001
+            self._log("产水量/清洗量节流落盘失败：%s" % exc)
+        return True
+
+    def clear_produce_total(self):
+        """产水量清零（0x0127 op=1；**只清产水量**，清洗量不变）。
+
+        [运行中清零对齐] 若当前统计段归产水量（_stat_mode=produce）→
+        `_stat_committed=0`、零点清 None 重新对齐（下一拍读到表读数时
+        重新起算，不把旧零点之前的差值补回来）。清洗段不受影响。
+        [落盘] 立即强制写 cfg runtime（清零沿不等 10s 节流）。
+        [历史行] 不插 0 基准行（与加药量清零不同：产水/清洗量按实时累计
+        写历史，下一采样行自然反映清零后的值）。
+        """
+        self._produce_total = 0.0
+        if self._stat_mode == proto.AUTO_STAT_MODE_PRODUCE:
+            self._stat_committed = 0.0
+            self._stat_zero = None
+            self._stat_last_delta = 0.0
+            self._stat_stale = False
+        self._persist_totals_throttled(self.ctx.now_ms(), force=True)
+        return True
+
+    def clear_clean_total(self):
+        """清洗量清零（0x0127 op=2；**只清清洗量**，产水量不变）。
+
+        口径同 clear_produce_total：正在统计清洗量时段时对齐零点/committed。
+        """
+        self._clean_total = 0.0
+        if self._stat_mode == proto.AUTO_STAT_MODE_CLEAN:
+            self._stat_committed = 0.0
+            self._stat_zero = None
+            self._stat_last_delta = 0.0
+            self._stat_stale = False
+        self._persist_totals_throttled(self.ctx.now_ms(), force=True)
+        return True
 
     def _stat_flowmeter(self):
         """流量计设备对象（未装配 → None）。"""
@@ -1855,6 +2234,9 @@ class AutoController(object):
         self._stat_committed = 0.0
         self._stat_last_delta = 0.0
         self._stat_stale = False
+        # [结算沿强制落盘 2026-12-15] 换相/停止/急停/中止都会走到这里 →
+        # 产水量/清洗量立即写 cfg runtime（不等 10s 节流）。
+        self._persist_totals_throttled(self.ctx.now_ms(), force=True)
 
     def _stat_enter(self, mode):
         """进入某模式的统计段：先结算上一段，再按本模式归属重新起算。"""
@@ -1899,8 +2281,15 @@ class AutoController(object):
         [为什么要有它] _settle_run_time 只挂在 stop/急停/模式中止三处；
         进程正常退出时若控制器还在跑，最后一段不结算，落盘值最多旧一个
         RUN_PERSIST_MS 周期窗口。未在跑时是空操作（_run_start_ms 已在
-        停止/急停/中止路径清零）。"""
+        停止/急停/中止路径清零）。
+        [长期累计退出结算 2026-12-15] 若此刻还有未结算的统计段（正常停止
+        路径已结算过 → 幂等空操作），一并结算并强制落盘。"""
         self._settle_run_time()
+        if self._stat_mode in (proto.AUTO_STAT_MODE_PRODUCE,
+                               proto.AUTO_STAT_MODE_CLEAN):
+            self._stat_leave()
+        else:
+            self._persist_totals_throttled(self.ctx.now_ms(), force=True)
 
     def stage_timing(self, now_ms=None):
         """当前阶段（模式）的 **（已运行毫秒, 总毫秒）**。
@@ -2143,10 +2532,18 @@ class AutoController(object):
         [2026-11-26 实例化] 上限由**实例自己的配置**决定：启用了**定时
         触发** → 上限 = 实例的 timerMinutes；没启用（按压差/压力触发切）
         → 总时长**不可知**（0 → 客户端不编造倒计时）。
+
+        [定时切换支持秒/分钟 2026-12-18] 上限优先按 (值,单位) 三键现算
+        （`cycle_inst_timer_ms` 内部先走 `cycle_inst_duration_ms`，三键
+        无效——老配置未迁移/值 0——回落旧口径 timer_minutes×60000）。
+        **两条路都保留**，老 cfg 零迁移继续跑。
         """
         entry = self._cycle_stage_cfg(mode)
         if not bool(entry.get("timer_enabled", False)):
             return 0
+        ms = proto.cycle_inst_timer_ms(entry)
+        if ms > 0:
+            return ms
         return self._cycle_stage_minutes(mode) * 60000
 
     def _cycle_config(self):
@@ -2368,6 +2765,14 @@ class AutoController(object):
         self._cycle_root = ""
         self._cycle_stage_at = 0
         self._cycle_stage_idx = -1
+        # [搅拌排程清理 2026-12-17] 序列已中止/停止 → 延迟待启/运行计时
+        # 全部作废（下次启动由 `_begin_mode_phase`/`_on_running_enter`
+        # 按当时配置重新记账）。
+        self._stir_delay_ms = 0
+        self._stir_run_limit_ms = 0
+        self._stir_delay_pending = False
+        self._stir_delay_due_ms = 0
+        self._stir_run_started_ms = 0
 
     # ---- 报警面（对齐 C 侧 XAutoController_raiseAlarm/takeAlarm 语义）----
     def raise_alarm(self, kind, text, now_ms=None):
@@ -3017,7 +3422,7 @@ class AutoController(object):
         if "dosingStirPump" in devices_sel and self.ctx.pump_bank() is None:
             return "加药搅拌泵未装配，[%s]无法启动" % label
         # [加药计量泵 2026-12-12] 就绪判据 = dev.online 且 not stale
-        # （配置对象恒建，选了但离线/数据陈旧 ⇒ 拒绝启动，fail-closed）。
+        # （配置对象恒建，选了但离线/数据陈旧 → 拒绝启动，fail-closed）。
         if "dosingPump" in devices_sel:
             dp = getattr(self.ctx._app, "dosing_pump", None)
             if dp is None:
@@ -3049,7 +3454,7 @@ class AutoController(object):
                 return "加药调节阀未启用/未装配，[%s]无法启动" % label
             _vc = self._valve_control_for(cfg_map, mode, "dosingValve")
             # [加药计量泵闭环 2026-12-12] 计量泵勾选时，流量计禁用/离线走
-            # 规格 §4 分支 b（泵按公式 + 阀全开）⇒ 启动闸不要求流量计启用。
+            # 规格 §4 分支 b（泵按公式 + 阀全开）→ 启动闸不要求流量计启用。
             _has_pump = "dosingPump" in devices_sel
             if (_vc.get(proto.AUTO_VC_MODE)
                     == proto.AUTO_VC_MODE_FLOW
@@ -3166,6 +3571,9 @@ class AutoController(object):
             # [加药计量泵闭环 2026-12-12] 运行相每拍驱动计量泵频率 + 流量计
             # 离线时的阀全开分支（内部 1s 节流 + 只下发变化档位）。
             self._step_dosing_pump(now_ms)
+            # [搅拌电机扩展 2026-12-17] 运行相每拍驱动延迟启动/启动时长
+            # （先于 _cycle_tick：强制闸挡换相与搅拌排程互不相干）。
+            self._step_stir_schedule(now_ms)
             if self._cycle_root:
                 self._cycle_tick(now_ms)
             # [运行中周期性持久化累计时长 2026-11-12] 断电/崩溃最多丢
@@ -3173,6 +3581,9 @@ class AutoController(object):
             if self.ctx.throttle("_run_ms_persist", self.RUN_PERSIST_MS,
                                  now_ms):
                 self.ctx.persist_run_ms(self.run_ms(now_ms))
+            # [长期累计节流落盘 2026-12-15] 运行中每 10s 把产水量/清洗量
+            # 写 cfg runtime 节（结算沿/清零沿另有强制写）。
+            self._persist_totals_throttled(now_ms, force=False)
 
     # ---- 组合模式「自动」的循环调度（2026-11-12 用户定案）----
 
@@ -3227,6 +3638,16 @@ class AutoController(object):
         nxt_idx = (idx + 1) % len(stages)
         elapsed_ms = now_ms - self._cycle_stage_at
         inst = stages[idx]
+        # ---- 触发0：强制运行时间（2026-12-17 用户定案）----
+        # 设定时间内**强制保持当前子模式不切换**：挡住压差/压力/浊度/定时
+        # **全部**触发（闸放在所有触发判定之前）。SET 侧 fail-closed 已保证
+        # 「timerEnabled 时 强制ms ≤ timerMinutes×60000」（手改配置也过不了
+        # _load 的宽松校验？——宽松取会钳值，运行闸这里就是最后一道）；
+        # 未启用（force_ms=0）→ 不挡。计时与阶段计时同源（_cycle_stage_at，
+        # 暂停续跑接着走）。
+        force_ms = proto.cycle_inst_duration_ms(inst, "force_run")
+        if force_ms > 0 and elapsed_ms < force_ms:
+            return
 
         def _advance(reason):
             """推进到下一实例（**末位回绕**时先按轮次契约判计数/自动停止）。
@@ -3369,8 +3790,11 @@ class AutoController(object):
         # ---- 触发6：定时（没开 → limit=0 → 永不触发）----
         limit_ms = self._cycle_stage_limit_ms(inst)
         if limit_ms and elapsed_ms >= limit_ms:
-            _advance("定时（%s %d 分钟到期）"
-                     % (self._instance_title_of(idx), limit_ms // 60000))
+            # [秒/分钟 2026-12-18] 文案按实际时长（亚分钟显示秒），不写死
+            # "N 分钟"（90 秒的定时不能再报"1 分钟到期"）。
+            _advance("定时（%s %s 到期）"
+                     % (self._instance_title_of(idx),
+                        proto.cycle_duration_display_text(limit_ms)))
 
     def _cycle_wrap_round(self):
         """末位回绕到首实例时的**轮次记账**（2026-11-27 顶层循环次数）。
@@ -3459,6 +3883,12 @@ class AutoController(object):
         self._log("自动循环：%s → 切换到[%s]（%s）"
                   % (self._instance_title_of(self._cycle_stage_idx),
                      target_title, reason))
+        # [搅拌排程清理 2026-12-17] 换相 → 旧实例的延迟/时长状态全部作废
+        # （新实例的参数在 `_begin_mode_phase` 按目标实例重算；carry 保持
+        # 运行的搅拌由 `_apply_switch_policies` 重新记运行起点）。
+        self._stir_delay_pending = False
+        self._stir_delay_due_ms = 0
+        self._stir_run_started_ms = 0
         # [先记账再处置] 策略/阀目标/泵参数按目标实例读（_mode_cfg_for
         # 经 `_current_instance` 定位）；顺序沿用既有（先策略后阀相）。
         # [mode 必须同步切 2026-11-26 复核修复] 只记 `_cycle_stage_idx`
@@ -3524,6 +3954,13 @@ class AutoController(object):
             want = dev_id in selected
             if pol == proto.AUTO_SWITCH_POLICY_CARRY:
                 actions[dev_id] = "keep"
+                # [搅拌启动时长 2026-12-17] carry 保持运行的搅拌：本实例的
+                # 运行时长从**换相时刻**起算（上一实例的运行段不跨实例
+                # 累计；此时 `_cycle_switch` 已清旧锚点、`_begin_mode_phase`
+                # 尚未跑——锚点在这里记，时限在泵相/运行相由
+                # `_step_stir_schedule` 收口）。
+                if dev_id == "stirPump" and want:
+                    self._stir_run_started_ms = self.ctx.now_ms()
             elif pol == proto.AUTO_SWITCH_POLICY_DIRECT:
                 actions[dev_id] = "start" if want else "stop"
             else:
@@ -3552,7 +3989,7 @@ class AutoController(object):
         # 三选可配」] 与 stirPump/inletPump 同款三选，逐**循环实例**配置：
         #   stopRestart（缺省）＝换相窗口先停泵/关阀，泵相再按目标模式恢复；
         #   carry      ＝换相途中不动（物理现状＝上一模式的状态）；
-        #                目标模式不选它 ⇒ carry 泵由泵相收尾停（同搅拌泵），
+        #                目标模式不选它 → carry 泵由泵相收尾停（同搅拌泵），
         #                调节阀由泵相 `_step_regulators` 关回未选阀；
         #   direct     ＝换相立即切到目标模式的状态：泵选中就按公式启动、
         #                不选就停；阀选中就开到目标初始开度、不选就回 0。
@@ -3707,11 +4144,31 @@ class AutoController(object):
         except Exception:                               # noqa: BLE001
             return set()
 
+    def _reg_flow_lph(self, rid, measured):
+        """把某阀实测流量折算到该阀设定量纲（dosingValve=L/h）。
+
+        [2026-12-15] 加药阀 flowSet 改 L/h，但 K24 实测（ctx.dosing_flow_instant）
+        仍保持仪表口径：time_unit=0 为 L/min（×60），time_unit=1 已是 L/h
+        （原值）。拿不到 time_unit 时按分钟档处理（×60）——现场 K24 缺省档，
+        注释说明；进水阀（m³/h）原样返回，绝不换算。
+        """
+        if rid != "dosingValve":
+            return float(measured)
+        tu = 0
+        try:
+            dev = getattr(self.ctx._app, "dosing_flow", None)
+            tu = int(getattr(dev, "time_unit", 0) or 0)
+        except Exception:                               # noqa: BLE001
+            tu = 0
+        return float(measured) * (60.0 if tu == 0 else 1.0)
+
     def _reg_pid_target(self, rid, cfgv, measured, now_ms):
         """增量式安全的位置式 PID：返回 0~100 的开度目标（未限幅）。
 
         [PID 全局化 2026-12-09] kp/ki/kd 改取全局一份（ctx.valve_pid）——
         cfgv 只再供 AUTO_VC_FLOW_SET（工艺设定仍逐模式/逐实例）。
+        [量纲 2026-12-15] 加药阀设定 L/h 与实测（K24 L/min 或 L/h）先经
+        _reg_flow_lph 统一到 L/h 再算误差；进水阀不变。
         """
         st = self._reg_pid.get(rid)
         pidv = self.ctx.valve_pid(rid)
@@ -3735,7 +4192,8 @@ class AutoController(object):
         dt = 0.0 if fresh else max(0.2, min(5.0,
                                             (now_ms - st["t"]) / 1000.0))
         st["t"] = now_ms
-        err = float(cfgv.get(proto.AUTO_VC_FLOW_SET, 0.0)) - float(measured)
+        # flowSet 已是 L/h（设定量纲）；只把实测折算到同量纲再比。
+        err = float(cfgv.get(proto.AUTO_VC_FLOW_SET, 0.0)) - self._reg_flow_lph(rid, float(measured))
         st["i"] += err * dt
         if ki > 0.0:
             # 抗积分饱和：积分项最多贡献 ±100% 开度（输出本身还要再夹
@@ -3797,21 +4255,24 @@ class AutoController(object):
         """稳定拍->样本表滚动更新（存 cfg 内存，节流落盘）。
 
         判据：开度已到位（_reg_last≈下发目标）、流量连续 N 拍变化很小
-        ⇒ 这是稳态点，记 (开度, 流量)。设备用久了特性会漂，同开度样本
+        → 这是稳态点，记 (开度, 流量)。设备用久了特性会漂，同开度样本
         按 0.7旧+0.3新 融合，不会一次学死后不变。
         """
         st = self._learn_stable.get(rid)
         prev = st.get("flow") if st else None
-        # [逐阀容差 2026-12-10] 两阀量纲不同（进水 m³/h 波动 ~0.1，
-        # 加药 L/min 波动 ~0.03）⇒ 共用 0.1 会让加药阀永远判"不稳定"
-        # （样本表一条都记不上）。
+        # [逐阀容差 2026-12-10；量纲 2026-12-15] 两阀量纲不同（进水
+        # m³/h 波动 ~0.1，加药容差 0.03 为 L/h 口径原值——用户确认数值
+        # 对、仅单位标签曾错标 L/min）→ 共用 0.1 会让加药阀永远判
+        # "不稳定"（样本表一条都记不上）；实测先经 _reg_flow_lph 换算
+        # 到 L/h 再比。
         _tol = float(proto.AUTO_LEARN_STABLE_PCT.get(
             rid, 0.1)) if isinstance(proto.AUTO_LEARN_STABLE_PCT, dict) \
             else float(proto.AUTO_LEARN_STABLE_PCT)
+        measured_lph = self._reg_flow_lph(rid, float(measured))
         stable = (prev is not None
-                  and abs(float(measured) - float(prev)) < _tol)
+                  and abs(measured_lph - float(prev)) < _tol)
         ticks = (st.get("ticks", 0) + 1) if stable else 1
-        self._learn_stable[rid] = {"flow": float(measured),
+        self._learn_stable[rid] = {"flow": measured_lph,
                                    "ticks": ticks,
                                    "open": float(open_pct)}
         if ticks < proto.AUTO_LEARN_STABLE_TICKS:
@@ -3822,7 +4283,7 @@ class AutoController(object):
         except Exception:                               # noqa: BLE001
             return
         old = tables.get(rid) or []
-        new = proto.learn_update(old, open_pct, measured)
+        new = proto.learn_update(old, open_pct, measured_lph)
         if new != [list(r) for r in old]:
             tables[rid] = [list(r) for r in new]
             # 节流落盘（5 分钟一次，避免每拍写 flash）。
@@ -3881,7 +4342,7 @@ class AutoController(object):
                 # 流量（m³/h 原值），不再除面积换滤速 —— 闭环稳的是流量，
                 # 面积只服务滤速显示（flow_velocity_mh 保留给滤速显示）。
                 # [加药计量泵闭环 2026-12-12] 加药流量计被禁用且本模式勾选
-                # 计量泵 ⇒ 规格 §4 分支 b：阀全开 100%（两个入口同口径，
+                # 计量泵 → 规格 §4 分支 b：阀全开 100%（两个入口同口径，
                 # 不能让 PID 用陈旧流量把全开又拉回去）。
                 dp_full_open = (rid == "dosingValve" and
                                 not getattr(self.ctx._app.cfg,
@@ -3900,22 +4361,24 @@ class AutoController(object):
                         continue
                 if not dp_full_open:
                     # [开度→流量自学习 2026-12-10] 偏差大于阈值且有足够样本
-                    # ⇒ 直接跳到预测开度（绕过每拍 20% 限速；这是"粗调"），
+                    # → 直接跳到预测开度（绕过每拍 20% 限速；这是"粗调"），
                     # 剩余误差下一拍起交 PID 微调。样本不足/表不覆盖 flowSet
-                    # ⇒ 维持原 PID（不瞎外推）。
+                    # → 维持原 PID（不瞎外推）。
                     flow_set = float(cfgv.get(proto.AUTO_VC_FLOW_SET, 0.0))
                     learn = self.ctx.valve_learn()
                     table = learn["tables"].get(rid) or []
-                    # [逐阀阈值 2026-12-10] 两台阀量纲不同（m³/h vs L/min）
-                    # ⇒ 阈值按阀取；老 cfg 的单值形状在 ctx.valve_learn()
-                    # 里已归成映射（见 proto.normalize_learn_jump）。
+                    # [逐阀阈值 2026-12-10；量纲 2026-12-15] 两台阀量纲
+                    # 不同（m³/h vs L/h）→ 阈值按阀取；加药实测 K24 先经
+                    # _reg_flow_lph 换算到 L/h 再比；老 cfg 的单值形状在
+                    # ctx.valve_learn() 里已归成映射（见 normalize_learn_jump）。
                     _jump_map = learn.get("jumpFlow")
                     if isinstance(_jump_map, dict):
                         jump_flow = float(_jump_map.get(
                             rid, proto.default_learn_jump(rid)))
                     else:
                         jump_flow = float(_jump_map)
-                    deviation = abs(flow_set - float(measured))
+                    deviation = abs(flow_set -
+                                    self._reg_flow_lph(rid, float(measured)))
                     pred = -1.0
                     jumped = False
                     if (deviation > jump_flow
@@ -3960,13 +4423,34 @@ class AutoController(object):
                                                  now_ms)
             if target is None:
                 continue
+            dev = self.ctx.regulator(rid)
+            if dev is None:
+                continue
             last = self._reg_last.get(rid)
             deadband = (0.1 if mode in ("close", proto.AUTO_VC_MODE_FIXED)
                         else proto.AUTO_VC_DEADBAND_PCT)
             if last is not None and abs(target - last) < deadband:
-                continue
-            if self.ctx.regulator(rid) is None:
-                continue
+                # [卡位补发 2026-12-17] _reg_last 记的是"上次下发的目标"，
+                # 不是阀实际位置。阀通信故障恢复后可能卡在旧开度（如目标
+                # 50% 却卡在 99%），此前 abs(target-last)<deadband 恒成立
+                # ⇒ 永不重发。现追加"设备实际开度已到位"判据：仅在
+                # target≈last **且** pos_pct≈target 时才跳过；pos 读不到
+                # （老桩/无该属性）退回原行为只比 last，保持兼容。
+                #
+                # 纠正重发必须限频（2s 一次），否则对卡死的阀每拍都刷总线；
+                # 正常 PID 目标变化的下发不经过这里，不受此节流影响。
+                pos = getattr(dev, "pos_pct", None)
+                arrived = True if pos is None else (
+                    abs(float(pos) - target) <= self.REG_POS_CORRECT_EPS)
+                if arrived:
+                    continue
+                if not self.ctx.throttle("reg_correct_" + rid,
+                                         self.REG_CORRECT_THROTTLE_MS, now_ms):
+                    continue
+                self._log("调节阀[%s]开度未到位（目标 %.1f%%，实际 %s%%），"
+                          "补发一次" % (rid, target,
+                                        "%.1f" % float(pos) if pos is not None
+                                        else "未知"))
             self._reg_pending[rid] = target
             try:
                 self._reg_tasks[rid] = asyncio.ensure_future(
@@ -4030,10 +4514,13 @@ class AutoController(object):
     # ---- 泵相 ----
     # ---- 加药计量泵闭环（2026-12-12 用户定案，规格 §4 三分支）----
     #: 频率换算公式（服务端单一事实源，模块级 dosing_pump_freq_raw）：
-    #: raw=clamp(round(flowSet/maxFlowLpm*maxFreq), 1, maxFreq)——maxFreq
+    #: raw=clamp(round(flowSet/maxFlow×maxFreq), 1, maxFreq)——flowSet
+    #: 与 maxFlow（配置键 max_flow_lpm 沿用不改，实为泵最大流量 L/h）
+    #: 同为 L/h 口径（2026-12-15 加药阀设定改 L/h 后同量纲，60 倍取消）；
+    #: maxFreq
     #: 可配（2026-12-14 用户拍板做成配置，满标频率原始值，缺省 180=固件
     #: 实测满量程），pct=raw/1.8（与 devices.DosingPump.RAW_FULL 单源），
-    #: 再 set_frequency_pct。maxFlowLpm 0/非法 fail-closed 回缺省 10.0
+    #: 再 set_frequency_pct。maxFlow 0/非法 fail-closed 回缺省 10.0
     #: 并记日志（不许除零）。
     DOSING_PUMP_TICK_MS = 1000
 
@@ -4046,7 +4533,7 @@ class AutoController(object):
             val = proto.DOSING_PUMP_MAX_FLOW_LPM_DEF
         if val < proto.DOSING_PUMP_MAX_FLOW_LPM_MIN or val > \
                 proto.DOSING_PUMP_MAX_FLOW_LPM_MAX:
-            self._log("加药计量泵：maxFlowLpm=%r 非法，按缺省 %.1f L/min"
+            self._log("加药计量泵：maxFlowLpm=%r 非法，按缺省 %.1f L/h"
                       % (val, proto.DOSING_PUMP_MAX_FLOW_LPM_DEF))
             return proto.DOSING_PUMP_MAX_FLOW_LPM_DEF
         return val
@@ -4074,11 +4561,13 @@ class AutoController(object):
     def _dosing_pump_target_pct(self, cfg_mode):
         """按当前模式配置算计量泵目标频率（%，服务端单一公式）。
 
-        flowSet / maxFlowLpm → raw=clamp(round(flowSet/max*maxFreq),
-        1, maxFreq)（maxFreq 可配，缺省 180=100%；pct=raw/1.8，与
-        devices.DosingPump.RAW_FULL 单源；钳位在模块级
-        dosing_pump_freq_raw 里做），返回 ``(pct, flow_set, max_flow)``
-        （pct=raw/1.8，0~100%）。非 flow 控制方式或无 flowSet ⇒ None。
+        flowSet(L/h) / maxFlow(L/h) → raw=clamp(round(
+        flowSet/maxFlow×maxFreq), 1, maxFreq)（maxFreq 可配，缺省
+        180=100%；pct=raw/1.8，与 devices.DosingPump.RAW_FULL 单源；
+        钳位在模块级 dosing_pump_freq_raw 里做），返回
+        ``(pct, flow_set, max_flow)``（pct=raw/1.8，0~100%）。非 flow
+        控制方式或无 flowSet → None。maxFlow 配置键沿用 max_flow_lpm，
+        数值实为 L/h（2026-12-15 与 flowSet 同量纲口径）。
         """
         cfgv = self._valve_control_for(cfg_mode, self.mode, "dosingValve")
         if cfgv.get(proto.AUTO_VC_MODE) != proto.AUTO_VC_MODE_FLOW:
@@ -4129,7 +4618,7 @@ class AutoController(object):
                 self._dosing_pump_write_freq(dev, pct))
         # ---- 分支判定：流量计在线（新鲜）与否 ----
         # [新鲜度 2026-12-12] "在线"不够：设备 online 但在阈值外没有新数据
-        # （stale）时同样不可信 ⇒ 归入分支 b（泵按公式、有阀全开）。阈值
+        # （stale）时同样不可信 → 归入分支 b（泵按公式、有阀全开）。阈值
         # 用 app 的 _dosing_stale_ms（与健康表同一事实源，随周期联动）。
         df = getattr(self.ctx._app, "dosing_flow", None)
         _fresh = False
@@ -4144,7 +4633,7 @@ class AutoController(object):
         if flow_ok:
             # 分支 a：阀继续走 _step_regulators 的 PID（本方法不动阀）。
             return
-        # 分支 b：流量计禁用/离线/陈旧 ⇒ 有阀则全开（不论 fixed/flow）。
+        # 分支 b：流量计禁用/离线/陈旧 → 有阀则全开（不论 fixed/flow）。
         if "dosingValve" in set(cfg_mode.get("devices") or []):
             reg = self.ctx.regulator("dosingValve")
             if reg is not None:
@@ -4186,7 +4675,7 @@ class AutoController(object):
         """泵相启动计量泵：**先按公式给频、再开使能**。
 
         [为什么先给频 2026-12-12 审查] 直接 set_running(True) 会带着上一轮
-        的旧频率启泵，公式频率最晚要等运行相 1s 聪才下发 ⇒ 启泵后有一秒
+        的旧频率启泵，公式频率最晚要等运行相 1s 聪才下发 → 启泵后有一秒
         按旧档位加药。这里先算公式档位并写入，再开使能。
         """
         dev = getattr(self.ctx._app, "dosing_pump", None)
@@ -4232,8 +4721,14 @@ class AutoController(object):
                                      "模式[%s]：搅拌泵（变频器）未装配"
                                      % self._mode_name())
                     return
-                tasks.append(asyncio.ensure_future(
-                    self._start_stir(vfd, cfg_mode)))
+                # [延迟启动 2026-12-17] 实例勾了延迟 → 泵相**不下发** START，
+                # 进运行相后再延迟 N 才真正启动（`_on_running_enter` 排程、
+                # `_step_stir_schedule` 每拍驱动）；未勾/延迟 0 → 立即启动。
+                if self._stir_delay_ms > 0:
+                    self._stir_delay_pending = True
+                else:
+                    tasks.append(asyncio.ensure_future(
+                        self._start_stir(vfd, cfg_mode)))
             if "inletPump" in selected:
                 tasks.append(asyncio.ensure_future(self._start_inlet_pump()))
             # [加药搅拌泵 2026-12-07] 照 inletPump（DO6 泵）先例：PumpBank
@@ -4285,6 +4780,9 @@ class AutoController(object):
                 self._carry_pending_stop = set()
                 self.phase = self.PHASE_RUNNING
                 self._log("自动模式[%s]：无泵配置，进入运行" % self._mode_name())
+                # [搅拌排程 2026-12-17] 进运行相的排程记账（延迟/时长锚点）
+                # ——与下方"全部成功"入口同款。
+                self._on_running_enter(now_ms)
             return
         # 等全部下发任务落定，逐个验收。
         if not all(t.done() for t in self._pump_tasks):
@@ -4304,6 +4802,8 @@ class AutoController(object):
             self._pump_first_err = ""
             self.phase = self.PHASE_RUNNING
             self._log("自动模式[%s]：设备全部启动，进入运行" % self._mode_name())
+            # [搅拌排程 2026-12-17] 进运行相的排程记账（延迟/时长锚点）。
+            self._on_running_enter(now_ms)
             return
         # ---- 宽限窗口：首败起算、逐拍重投；过限才中止 ----
         if self._pump_deadline_ms == 0:
@@ -4320,6 +4820,114 @@ class AutoController(object):
         self._abort_mode(now_ms, proto.AUTO_ALARM_ACTION_FAILED,
                          "模式[%s]：泵启动失败 %s"
                          % (self._mode_name(), self._pump_first_err or "未知"))
+
+    # ---- 搅拌电机扩展：延迟启动 / 启动时长（2026-12-17 用户定案）----
+    def _on_running_enter(self, now_ms):
+        """进入**运行相**的搅拌排程记账（泵相两个成功入口都会调）。
+
+        · 勾了延迟 → 记到期时刻（泵相没启动，`_step_stir_schedule` 到点
+          真正下发 START）；
+        · 未勾延迟（含延迟=0）→ 搅拌已被泵相下发 START ⇒ 运行时长锚点
+          ＝进运行相这一刻；
+        · carry 保持运行的搅拌已在 `_apply_switch_policies` 记过锚点
+          （换相时刻）→ **不覆盖**（先记的更接近"真正启动时刻"）。
+        """
+        selected = set(self._mode_cfg_for(self.mode).get("devices") or [])
+        if "stirPump" not in selected:
+            return
+        if self._stir_delay_pending:
+            self._stir_delay_pending = False
+            if self._stir_delay_ms > 0:
+                self._stir_delay_due_ms = now_ms + self._stir_delay_ms
+                self._log("自动模式[%s]：搅拌电机延迟 %s 后启动"
+                          % (self._mode_name(),
+                             proto.cycle_duration_display_text(
+                                 self._stir_delay_ms)))
+                return
+        if not self._stir_run_started_ms:
+            self._stir_run_started_ms = now_ms
+
+    def _step_stir_schedule(self, now_ms):
+        """运行相每拍驱动搅拌的**延迟启动**与**启动时长**。
+
+        [延迟启动] 到期 → 真正下发 START（成功才起算启动时长）。
+        [启动时长] 从真正启动时刻起算，到点关闭；不启用（0）→ 一直跑
+        到模式切换。模式没勾 stirPump → 两个都不生效（时限在
+        `_begin_mode_phase` 已按前提归 0）。
+        [为什么先于 _cycle_tick] 排程只动搅拌一台设备，与换相闸无关；
+        顺序只影响同拍日志可读性。
+        """
+        if self._stir_delay_due_ms and now_ms >= self._stir_delay_due_ms:
+            self._stir_delay_due_ms = 0
+            self._stir_delayed_start()
+        if (self._stir_run_started_ms and self._stir_run_limit_ms > 0
+                and now_ms - self._stir_run_started_ms
+                >= self._stir_run_limit_ms):
+            self._stir_run_started_ms = 0
+            self._stir_stop_by_schedule()
+
+    def _stir_delayed_start(self):
+        """延迟到期 → 真正启动搅拌（成功才起算启动时长；失败记日志）。
+
+        [失败不重试] 单次下发 + 日志留痕（延迟启动失败不影响其它设备
+        继续跑；重试策略现场有需要再加）。cfg 用 `_mode_cfg_for` 的
+        重建表（转速/方向/加速键形），**不要**把原始实例直接传
+        `_start_stir`（snake_case 键形对不上）。
+        """
+        cfg_mode = self._mode_cfg_for(self.mode) or {}
+        vfd = self.ctx.vfd_snapshot()
+        if vfd is None:
+            self._log("自动模式[%s]：搅拌电机延迟到期启动失败 —— 变频器未装配"
+                      % self._mode_name())
+            return
+
+        async def _go():
+            try:
+                ok, err = await self._start_stir(vfd, cfg_mode)
+            except Exception as exc:                # noqa: BLE001
+                ok, err = False, str(exc)
+            if ok:
+                self._stir_run_started_ms = self.ctx.now_ms()
+                self._log("自动模式[%s]：搅拌电机延迟到期 → 已启动"
+                          % self._mode_name())
+            else:
+                self._log("自动模式[%s]：搅拌电机延迟到期启动失败：%s"
+                          % (self._mode_name(), err or "未知"))
+        self._spawn_stir_task(_go(), "延迟启动搅拌")
+
+    def _stir_stop_by_schedule(self):
+        """启动时长到期 → 关闭搅拌（时长从真正启动时刻起算）。"""
+        limit_text = proto.cycle_duration_display_text(self._stir_run_limit_ms)
+
+        async def _go():
+            vfd = self.ctx.vfd_snapshot()
+            if vfd is None:
+                return
+            try:
+                ok, err = await self._stop_stir(vfd)
+            except Exception as exc:                # noqa: BLE001
+                ok, err = False, str(exc)
+            if ok:
+                self._log("自动模式[%s]：搅拌电机运行 %s 到期 → 已停止"
+                          % (self._mode_name(), limit_text))
+            else:
+                self._log("自动模式[%s]：搅拌电机运行时长到期停止失败：%s"
+                          % (self._mode_name(), err or "未知"))
+        self._spawn_stir_task(_go(), "运行时长到期停搅拌")
+
+    @staticmethod
+    def _spawn_stir_task(coro, what):
+        """投递搅拌排程的异步动作（**运行中 loop 守卫**，与
+        `_apply_switch_policies` 同款）：没有运行中的 loop（同步夹具/
+        诊断直调）→ 不投递只记日志，不炸 tick。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None and not loop.is_closed():
+            asyncio.ensure_future(coro)
+        else:
+            coro.close()
 
     async def _start_stir(self, vfd, cfg_mode):
         """启动搅拌泵：按配置给定转速（rpm）与方向。返回 (ok, err)。

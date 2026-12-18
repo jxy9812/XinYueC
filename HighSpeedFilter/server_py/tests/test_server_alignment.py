@@ -319,6 +319,40 @@ class Sims(object):
         if not port_open(self.py_port):
             print("[sims] PY sim %d 不在跑，自己起 python -m hsfsrv --sim"
                   % self.py_port)
+            # [临时程序根隔离 2026-12-15] 原实现不带 --config、cwd=SERVER_PY_ROOT
+            # -> 自起的 sim 直接读写共享 cfg/hsf_server_py.json 与共享
+            # hsf_data.db：现在加药量/产水量/清洗量会 10s 节流落盘到 runtime
+            # （dose_total_l 等）-> 跑一次测试就把共享配置写脏（实锅：
+            # dose_total_l=40.342 被写进共享 cfg）。-> 照 start_py_sim 的口径
+            # 建临时程序根（配置照抄共享、runtime 清空；账户库照抄）。
+            import json as _json
+            import shutil as _shutil
+            import tempfile as _tempfile
+            tmp = _tempfile.mkdtemp(prefix="hsf_align_pysim_")
+            _os = __import__("os")
+            _os.makedirs(_os.path.join(tmp, "cfg"), exist_ok=True)
+            src_cfg = _os.path.join(SERVER_PY_ROOT, "cfg",
+                                    "hsf_server_py.json")
+            dst_cfg = _os.path.join(tmp, "hsf_server_py.json")
+            doc = {}
+            if _os.path.isfile(src_cfg):
+                try:
+                    doc = _json.load(open(src_cfg, encoding="utf-8"))
+                except (OSError, ValueError):
+                    doc = {}
+            if not isinstance(doc, dict):
+                doc = {}
+            doc["runtime"] = {}
+            doc.setdefault("server", {})["port"] = int(self.py_port)
+            with open(dst_cfg, "w", encoding="utf-8") as _fh:
+                _json.dump(doc, _fh, ensure_ascii=False)
+            src_users = _os.path.join(SERVER_PY_ROOT, "cfg",
+                                      "hsf_users.json")
+            if _os.path.isfile(src_users):
+                _shutil.copy2(src_users, _os.path.join(
+                    tmp, "cfg", "hsf_users.json"))
+            # [跨平台 2026-12-14，合并自远端] 日志路径用 tempfile.gettempdir()
+            # （Linux 没有 TEMP 环境变量，os.environ.get("TEMP",".") 会落到 "."）。
             log = open(os.path.join(tempfile.gettempdir(),
                                     "hsf_align_py_%d.log" % os.getpid()), "ab")
             # [跨平台 2026-12-14] CREATE_NEW_PROCESS_GROUP 是 Windows 专有
@@ -332,10 +366,12 @@ class Sims(object):
                 popen_kw["start_new_session"] = True
             proc = subprocess.Popen(
                 [sys.executable, "-m", "hsfsrv", "--sim",
-                 "--port", str(self.py_port)],
+                 "--port", str(self.py_port), "--config", dst_cfg],
                 cwd=SERVER_PY_ROOT, stdout=log, stderr=subprocess.STDOUT,
                 **popen_kw)
             self.own.append(proc)
+            self._tmp_dirs = getattr(self, "_tmp_dirs", [])
+            self._tmp_dirs.append(tmp)
         deadline = time.time() + 40
         while time.time() < deadline and not port_open(self.py_port):
             time.sleep(0.5)
@@ -349,6 +385,9 @@ class Sims(object):
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+        import shutil as _shutil
+        for _d in getattr(self, "_tmp_dirs", []):
+            _shutil.rmtree(_d, ignore_errors=True)
 
 
 # ============================================================================

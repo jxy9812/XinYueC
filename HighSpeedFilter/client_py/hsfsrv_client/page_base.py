@@ -26,7 +26,13 @@ class PageContext(object):
     """页面共享上下文。"""
 
     __slots__ = ("bridge", "navigate", "set_status", "model",
-                 "build_progress")
+                 "build_progress",
+                 # [循环根修 2026-12-15] 铺设中标志（远端设置 populate 期间
+                 # 置 True）：预热定时器/预取 GET 据此延后，堵「铺设呼吸
+                 # processEvents ⇒ 预取 GET ⇒ 铺设嵌铺设」的级联（板端
+                 # CPU 100% 实锅的门闸，见 pages_other._populate_if_changed
+                 # 与 main_window._prewarm_step）。
+                 "populate_pumping")
 
     def __init__(self, bridge, navigate, set_status):
         self.bridge = bridge
@@ -38,6 +44,7 @@ class PageContext(object):
         # 让远端设置页 14.8s 构建过程进度条持续细分推进，不像死机。
         # 非预热期恒 None（构造完由 main_window 复位）。
         self.build_progress = None
+        self.populate_pumping = False
 
     def is_root(self):
         """是否持有设备控制权限（操作者/管理员；角色值不单调故查表）。"""

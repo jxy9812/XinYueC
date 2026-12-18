@@ -623,12 +623,20 @@ AUTO_VC_KD = "kd"
 AUTO_VC_OPEN_PCT_MIN = 0.0
 AUTO_VC_OPEN_PCT_MAX = 100.0
 AUTO_VC_OPEN_PCT_DEF = 50.0
-#: 流量设定上限（进水=滤速 m/h；加药=与加药流量计瞬时值同单位）。
+#: [停用计量泵呈现 2026-12-15] 加药流量计与加药调节阀**都停用**时，
+#: 原 dosingValve 这一项不再控制阀开度而是计量泵供电频率（原始值 1~180，
+#: 与 devices.DosingPump.RAW_FULL 同口径）。键名 AUTO_VC_OPEN_PCT 不改，
+#: 只在该场景把值域放宽到 1~180（其余设备/场景仍 0~100）。
+AUTO_VC_FREQ_MIN = 1.0
+AUTO_VC_FREQ_MAX = 180.0
+#: 流量设定上限（进水=滤速 m/h；加药=L/h，2026-12-15 改口径）。
 AUTO_VC_FLOW_SET_MIN = 0.0
 AUTO_VC_FLOW_SET_MAX = 100000.0
-#: 缺省流量设定：滤速 10 m/h / 加药 2.0（现场按工艺再调）。
+#: 缺省流量设定：进水 10 m³/h / 加药 2.0（数值为 L/h 口径原值——
+#: 2026-12-15 用户确认「之前的数值是对的，只是单位错」，仅单位
+#: 标签曾错标 L/min；不再做任何 ×60 折算）。
 AUTO_VC_FLOW_SET_DEF = {"inletValve": 10.0, "dosingValve": 2.0}
-#: PID 增益（输出=开度 %；误差量纲 = 滤速 m/h 或加药流量）。
+#: PID 增益（输出=开度 %；误差量纲 = 滤速 m/h 或加药流量 L/h）。
 #: 缺省按"1 个工程单位误差 ≈ 5% 开度"起步，现场可调。
 AUTO_VC_GAIN_MIN = 0.0
 AUTO_VC_GAIN_MAX = 1000.0
@@ -655,19 +663,23 @@ AUTO_VC_MAX_STEP_PCT = 20.0
 #: 剩余误差交 PID 微调；样本不足/读数不新鲜 ⇒ 维持原行为。
 #:
 #: **[逐阀阈值 2026-12-10]** 两台调节阀流量量纲不同——进水阀测主流量计
-#: **m³/h**（缺省设定 10.0），加药阀测 K24 **L/min**（缺省设定 2.0）
+#: **m³/h**（缺省设定 10.0），加药阀设定 **L/h**（缺省 2.0，原值口径；
+#: K24 实测仍是 L/min，PID 比较时内部换算到同量纲）
 #: ⇒ 阈值不能共用一份：1.0 m³/h 对加药阀是量程一半（等于永不跃迁）。
 #: 故 jumpFlow 的形状是 **{dev: 阈值}**（与 tables 同键形）。
 AUTO_LEARN_KEY = "valveLearn"
 AUTO_LEARN_JUMP_KEY = "jumpFlow"
-#: 逐阀缺省跃迁阈值（单位同该阀的流量量纲）。
+#: 逐阀缺省跃迁阈值（单位同该阀的流量量纲；加药 0.3 为 L/h 口径原值
+#: ——2026-12-15 用户确认原数值正确，仅单位标签曾错标 L/min。
+#: 共用上下限 0.1~100 仍覆盖，不再按阀分界）。
 AUTO_LEARN_JUMP_FLOW_DEF = {"inletValve": 1.0, "dosingValve": 0.3}
 AUTO_LEARN_JUMP_MIN = 0.1         #: 下限（两台同口径）
 AUTO_LEARN_JUMP_MAX = 100.0       #: 上限
 #: 兼容旧单值：老 cfg / 老客户端发标量 jumpFlow 时套用到**两台阀**。
 AUTO_LEARN_JUMP_FLOW = 1.0
 AUTO_LEARN_MAX_SAMPLES = 24       #: 每阀样本上限
-#: 每阀「流量变化小于它才算稳定」的容差（单位同上）。
+#: 每阀「流量变化小于它才算稳定」的容差（单位同上；加药 0.03 为 L/h
+#: 口径原值——2026-12-15 用户确认原数值正确，仅单位标签曾错标）。
 AUTO_LEARN_STABLE_PCT = {"inletValve": 0.1, "dosingValve": 0.03}
 AUTO_LEARN_STABLE_TICKS = 3       #: 连续几拍稳定才记样本
 
@@ -1948,7 +1960,7 @@ AUTO_CYCLE_STAGE_CFG_DEF = {
 }
 #: 各分钟项允许范围（1~1440 分钟 = 1 分钟 ~ 1 天）。
 AUTO_CYCLE_MINUTES_MIN = 1
-AUTO_CYCLE_MINUTES_MAX = 1440
+AUTO_CYCLE_MINUTES_MAX = 44640   # [2026-12-18 用户「上限提升到一个月」] 31 天 = 44640 分钟（月级口径，与新三键 86400s/1440m→2678400s/44640m 一致）
 #: 压差阈值允许范围（MPa；防手滑填成 1000）。
 AUTO_CYCLE_PRESS_THRESHOLD_MAX = 10.0
 
@@ -2068,11 +2080,55 @@ CYCLE_INST_TURB2_HOLD_MS = "turb2HoldMs"
 AUTO_CYCLE_HOLD_MS_MAX = 600000
 CYCLE_INST_TIMER_ENABLED = "timerEnabled"
 CYCLE_INST_TIMER_MINUTES = "timerMinutes"
+#: [定时切换支持秒/分钟 2026-12-18 用户定案] 定时时长与延迟/时长/强制三组
+#: 同款 (值, 单位) 两键：值 float（可小数）、单位 s/m 可切换；内部毫秒由
+#: `cycle_inst_duration_ms(cfg, "timer")` 现算。**兼容迁移（关键）**：
+#: 老配置只有 `timerMinutes`（int 分钟）⇒ 读取/运行期 `timerValue` 缺失时
+#: 回落 timer_minutes（单位 m）——`normalize_cycle_instances` 与
+#: `cycle_inst_timer_ms` 两条路都保留，老 cfg 零迁移继续跑。
+CYCLE_INST_TIMER_VALUE = "timerValue"
+CYCLE_INST_TIMER_UNIT = "timerUnit"
 CYCLE_INST_STIR_RPM = "stirRpm"
 CYCLE_INST_STIR_REVERSE = "stirReverse"
 #: 搅拌加速度（rpm/s；0=跟随变频器当前加速时间——语义同
 #: AUTO_MODE_STIR_ACCEL_RPM_S，只是从「逐模式」搬进「逐实例」）。
 CYCLE_INST_STIR_ACCEL = "stirAccelRpmS"
+
+# ---- [搅拌电机扩展 + 强制运行时间 2026-12-17 用户定案] ----
+#
+#: **时间单位枚举**（延迟启动/启动时长/强制运行时间三组共用）：
+#:   · "s" = 秒（**缺省**）；"m" = 分钟。界面下拉可切换、与数值联动换算；
+#:     协议面存 (值, 单位) 两键（值 float、单位枚举），**内部毫秒**由
+#:     `cycle_inst_duration_ms` 现算（单一事实源 = 值+单位，不落派生 ms，
+#:     避免两处口径漂移）。
+#: [与 client_py/hsfsrv_client/proto.py、webui_py/hsfweb/proto.py 逐值同步]
+AUTO_TIME_UNIT_S = "s"
+AUTO_TIME_UNIT_M = "m"
+AUTO_TIME_UNIT_IDS = (AUTO_TIME_UNIT_S, AUTO_TIME_UNIT_M)
+AUTO_TIME_UNIT_DEF = AUTO_TIME_UNIT_S
+#: 单位 ⇒ 毫秒换算系数（内部统一毫秒比较/计时）。
+AUTO_TIME_UNIT_FACTOR_MS = {AUTO_TIME_UNIT_S: 1000, AUTO_TIME_UNIT_M: 60000}
+#: 三组时长的**毫秒上限**（24h；防手滑。SET 类型拒、越界按单位钳值）。
+AUTO_CYCLE_DURATION_MS_MAX = 2678400000   # [2026-12-18 用户「上限提升到一个月」] 31 天（最长月）
+
+#: **延迟启动**（前提：实例 devices 勾了 stirPump）：进入该实例**运行相**
+#: 后，搅拌机延迟 N 时间才真正启动；不启用/0 = 按原逻辑立即启动。
+CYCLE_INST_STIR_DELAY_ENABLED = "stirDelayEnabled"
+CYCLE_INST_STIR_DELAY_VALUE = "stirDelayValue"
+CYCLE_INST_STIR_DELAY_UNIT = "stirDelayUnit"
+#: **启动时长**（前提同上）：搅拌机从**真正启动时刻**起算，达到时长就
+#: 关闭；不启用 = 一直运行到模式切换。与延迟叠加时从延迟后的真正启动
+#: 时刻起算（不是阶段起点）。
+CYCLE_INST_STIR_RUN_ENABLED = "stirRunEnabled"
+CYCLE_INST_STIR_RUN_VALUE = "stirRunValue"
+CYCLE_INST_STIR_RUN_UNIT = "stirRunUnit"
+#: **强制运行时间**（实例级换相闸，与搅拌无关）：设定时间内强制保持当前
+#: 子模式不切换（挡住压差/压力/浊度/定时**全部**触发）；fail-closed：
+#: timerEnabled 且 强制ms > timerMinutes×60000 ⇒ 整包拒；无定时豁免。
+CYCLE_INST_FORCE_ENABLED = "forceRunEnabled"
+CYCLE_INST_FORCE_VALUE = "forceRunValue"
+CYCLE_INST_FORCE_UNIT = "forceRunUnit"
+
 CYCLE_INST_RESET_ON_STOP = "resetValvesOnStop"
 CYCLE_INST_RESET_ON_ESTOP = "resetValvesOnEstop"
 CYCLE_INST_STIR_SWITCH = "stirSwitchPolicy"
@@ -2138,9 +2194,28 @@ AUTO_CYCLE_INSTANCE_FIELDS = (
     (CYCLE_INST_TURB2_HOLD_MS, "turb2_hold_ms", "holdms"),
     (CYCLE_INST_TIMER_ENABLED, "timer_enabled", "bool"),
     (CYCLE_INST_TIMER_MINUTES, "timer_minutes", "minutes"),
+    # [定时切换支持秒/分钟 2026-12-18] (值, 单位) 两键（durval/durunit 分支
+    # 复用三组时长的既有校验）；与老键 timer_minutes 的成对同步见
+    # cycle_inst_timer_sync（normalize / app SET 两条出口都调它）。
+    (CYCLE_INST_TIMER_VALUE, "timer_value", "durval"),
+    (CYCLE_INST_TIMER_UNIT, "timer_unit", "durunit"),
     (CYCLE_INST_STIR_RPM, "stir_rpm", "rpm"),
     (CYCLE_INST_STIR_REVERSE, "stir_reverse", "bool"),
     (CYCLE_INST_STIR_ACCEL, "stir_accel_rpm_s", "accel"),
+    # [搅拌电机扩展 2026-12-17] 延迟启动/启动时长：协议存 (值, 单位) 两键，
+    # 内部毫秒由 cycle_inst_duration_ms 现算（durval/durunit 分支见
+    # _cycle_inst_field 与 app.py SET 校验）。前提 stirPump 在 devices。
+    (CYCLE_INST_STIR_DELAY_ENABLED, "stir_delay_enabled", "bool"),
+    (CYCLE_INST_STIR_DELAY_VALUE, "stir_delay_value", "durval"),
+    (CYCLE_INST_STIR_DELAY_UNIT, "stir_delay_unit", "durunit"),
+    (CYCLE_INST_STIR_RUN_ENABLED, "stir_run_enabled", "bool"),
+    (CYCLE_INST_STIR_RUN_VALUE, "stir_run_value", "durval"),
+    (CYCLE_INST_STIR_RUN_UNIT, "stir_run_unit", "durunit"),
+    # [强制运行时间 2026-12-17] 实例级换相闸（挡全部触发）；
+    # ≤定时 fail-closed 校验在 app.py _cycle_validate_triggers。
+    (CYCLE_INST_FORCE_ENABLED, "force_run_enabled", "bool"),
+    (CYCLE_INST_FORCE_VALUE, "force_run_value", "durval"),
+    (CYCLE_INST_FORCE_UNIT, "force_run_unit", "durunit"),
     (CYCLE_INST_RESET_ON_STOP, "reset_valves_on_stop", "bool"),
     (CYCLE_INST_RESET_ON_ESTOP, "reset_valves_on_estop", "bool"),
     (CYCLE_INST_STIR_SWITCH, "stir_switch_policy", "policy"),
@@ -2195,9 +2270,34 @@ CYCLE_INST_DEFAULTS = {
     "turb2_hold_ms": 0,
     "timer_enabled": False,
     "timer_minutes": AUTO_CYCLE_STAGE_MINUTES_FALLBACK,
+    # [定时切换 2026-12-18] timer_value **刻意不进缺省表**：缺键 =「没配
+    # (值,单位)」⇒ 读取/SET 时从 timer_minutes 回填（
+    # cycle_inst_timer_sync 的迁移分支，normalize 对手拼实例与老配置一
+    # 视同仁）——「缺省 10 分钟」的兜底语义由上面的 timer_minutes=10 承
+    # 担，数值与旧口径逐字一致。
+    # [为什么不能缺省 10.0/None] 值+单位是唯一事实源，normalize 对「给了
+    # timerValue 的实例」按它**派生** timer_minutes：缺省 10.0 会把手拼
+    # 实例（default_cycle_instance 后只改 timer_minutes——夹具/外部装配
+    # 的常见写法）的分钟数悄悄改写成 10（实锅：test_auto_top_repeat/
+    # nested_group 的 timer_minutes=1 就这么被吞的）；缺省 None 则会让
+    # 整实例回显式 SET（夹具把 default_cycle_instance 原样发回）踩 durval
+    # 严格校验拒收 None。缺键 + normalize 侧 entry.get(file_key) 兜底
+    # （本文件）是唯一不踩这两坑的形状。
+    "timer_unit": AUTO_TIME_UNIT_M,
     "stir_rpm": AUTO_STIR_RPM_DEF,
     "stir_reverse": False,
     "stir_accel_rpm_s": AUTO_STIR_ACCEL_RPM_S_DEF,
+    # [搅拌电机扩展 + 强制运行时间 2026-12-17] 全部缺省关（0 值）⇒
+    # 老配置零迁移、行为与既有逐字一致。
+    "stir_delay_enabled": False,
+    "stir_delay_value": 0.0,
+    "stir_delay_unit": AUTO_TIME_UNIT_DEF,
+    "stir_run_enabled": False,
+    "stir_run_value": 0.0,
+    "stir_run_unit": AUTO_TIME_UNIT_DEF,
+    "force_run_enabled": False,
+    "force_run_value": 0.0,
+    "force_run_unit": AUTO_TIME_UNIT_DEF,
     "reset_valves_on_stop": AUTO_MODE_RESET_VALVES_ON_STOP_DEF,
     "reset_valves_on_estop": AUTO_MODE_RESET_VALVES_ON_ESTOP_DEF,
     "stir_switch_policy": AUTO_SWITCH_POLICY_DEF,
@@ -2221,6 +2321,180 @@ def default_cycle_instance(mode):
     entry["devices"] = []
     # 嵌套 dict 必须逐实例新建（浅拷贝会让所有实例共用同一份覆盖表）。
     entry["valve_control"] = {}
+    return entry
+
+
+def cycle_inst_duration_ms(cfg, base):
+    """实例的 (启用, 值, 单位) 三键 ⇒ **内部毫秒**（未启用/0/非法 ⇒ 0）。
+
+    :param cfg: 实例对象（internal snake_case）——运行期控制器与 app 校验
+        共用这一个换算口（单一事实源：值+单位是源，ms 现算不落盘）。
+    :param base: 键基名（"stir_delay" / "stir_run" / "force_run"）。
+
+    [为什么现算不存 ms] 协议面存 (值, 单位) 两键是为了 GET/SET 往返能
+    **原样回显用户录入的值与单位**（存 ms 再反算会有浮点噪声）；ms 只是
+    比较用派生量，落盘两份必然漂移。
+    """
+    if not isinstance(cfg, dict):
+        return 0
+    if not bool(cfg.get("%s_enabled" % base, False)):
+        return 0
+    try:
+        value = float(cfg.get("%s_value" % base, 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if value <= 0.0:
+        return 0
+    unit = str(cfg.get("%s_unit" % base) or AUTO_TIME_UNIT_DEF).strip().lower()
+    factor = AUTO_TIME_UNIT_FACTOR_MS.get(unit)
+    if factor is None:
+        return 0
+    return int(round(value * factor))
+
+
+def cycle_timer_minutes_from(value, unit):
+    """(值, 单位) ⇒ 老键 `timerMinutes` 的**兼容分钟数**（四舍五入、钳位）。
+
+    [为什么四舍五入不是截断] 老键是整数分钟（界面/老客户端按分钟显示）；
+    "90 秒"= 1.5 分钟按四舍五入记 2 —— 这是**有损兼容投影**（GET 输出给
+    老客户端用），运行期时长一律走 `cycle_inst_timer_ms` 的毫秒口径，不受
+    这个取整影响。半分钟以上进一（int(x+0.5)，**不用** round——它是银行
+    家舍入，2.5 会舍成 2，与「四舍五入」的现场口径不符）。
+    """
+    try:
+        value = float(value or 0.0)
+    except (TypeError, ValueError):
+        return None                 # 垃圾值 ⇒ 调用方回落存量 timer_minutes
+    factor = AUTO_TIME_UNIT_FACTOR_MS.get(str(unit or "").strip().lower())
+    if factor is None or value <= 0.0:
+        return None
+    minutes = int(value * factor / 60000.0 + 0.5)
+    return max(AUTO_CYCLE_MINUTES_MIN, min(AUTO_CYCLE_MINUTES_MAX, minutes))
+
+
+def cycle_inst_timer_ms(inst):
+    """实例**定时切换的总时长上限**（毫秒）。
+
+    [两条路都保留（2026-12-18 兼容迁移）] ① 优先 (值,单位) 三键现算
+    （`cycle_inst_duration_ms(cfg, "timer")`——注意它含 `timer_enabled`
+    闸：未启用/值≤0/单位非法都返回 0）；② 三键无效（老配置未迁移/值 0）
+    ⇒ 回落旧口径 `timer_minutes × 60000`（越界钳位）——老 cfg 零迁移
+    继续跑。**不判 timer_enabled**（调用方自行门控：`_cycle_stage_limit_ms`
+    没启用返回 0）。
+    """
+    if not isinstance(inst, dict):
+        return 0
+    ms = cycle_inst_duration_ms(inst, "timer")
+    if ms > 0:
+        return ms
+    try:
+        minutes = int(inst.get("timer_minutes",
+                               AUTO_CYCLE_STAGE_MINUTES_FALLBACK))
+    except (TypeError, ValueError):
+        minutes = AUTO_CYCLE_STAGE_MINUTES_FALLBACK
+    minutes = max(AUTO_CYCLE_MINUTES_MIN, min(AUTO_CYCLE_MINUTES_MAX,
+                                              minutes))
+    return minutes * 60000
+
+
+def cycle_inst_timer_sync(entry, value_given):
+    """定时切换 (值,单位) 新键 ↔ 老键 timer_minutes 的**成对同步**（就地改）。
+
+    [单一事实源 = 值+单位] SET/normalize 两条出口都调它，保证落盘的实例
+    永远两键成对、不打架：
+      · 本次输入给了 timerValue/timerUnit ⇒ 以新键为准，老键**派生**
+        （四舍五入分钟，钳位）——「同包给了 timerMinutes 也以 timerValue
+        为准」；
+      · 只给了老键（或都没给=缺省）⇒ 老键回写进新键（单位 m）——老
+        配置/老客户端的修改经新键对运行期生效（运行期优先读新键）。
+
+    :param value_given: 原始输入对象里**是否出现** timerValue/timer_value
+        键（调用方判，这里只管同步方向）。
+    """
+    if not isinstance(entry, dict):
+        return entry
+    if value_given:
+        minutes = cycle_timer_minutes_from(entry.get("timer_value"),
+                                           entry.get("timer_unit"))
+        if minutes is not None:
+            entry["timer_minutes"] = minutes
+            return entry
+    # 老键为准（timerValue 缺失/无效）：timer_minutes 已被 minutes 分支
+    # 钳过位 ⇒ float 回写、单位固定 m（与「老键=分钟」的语义一致）。
+    try:
+        minutes = int(entry.get("timer_minutes",
+                                AUTO_CYCLE_STAGE_MINUTES_FALLBACK))
+    except (TypeError, ValueError):
+        minutes = AUTO_CYCLE_STAGE_MINUTES_FALLBACK
+    entry["timer_minutes"] = max(AUTO_CYCLE_MINUTES_MIN,
+                                 min(AUTO_CYCLE_MINUTES_MAX, minutes))
+    entry["timer_value"] = float(entry["timer_minutes"])
+    entry["timer_unit"] = AUTO_TIME_UNIT_M
+    return entry
+
+
+def cycle_inst_timer_minutes_view(inst):
+    """实例 timerMinutes 的**兼容投影**（GET 输出给老客户端显示用）。
+
+    三键有效（启用+值>0+单位合法）⇒ 按值+单位换算分钟（四舍五入钳位）；
+    否则原样回存量 timer_minutes（钳位）——与运行期 `cycle_inst_timer_ms`
+    的回落口径一致，老客户端看到的分钟数就是实际生效的时长（亚分钟值
+    四舍五入到整分）。
+    """
+    if not isinstance(inst, dict):
+        return AUTO_CYCLE_STAGE_MINUTES_FALLBACK
+    if cycle_inst_duration_ms(inst, "timer") > 0:
+        minutes = cycle_timer_minutes_from(inst.get("timer_value"),
+                                           inst.get("timer_unit"))
+        if minutes is not None:
+            return minutes
+    try:
+        minutes = int(inst.get("timer_minutes",
+                               AUTO_CYCLE_STAGE_MINUTES_FALLBACK))
+    except (TypeError, ValueError):
+        minutes = AUTO_CYCLE_STAGE_MINUTES_FALLBACK
+    return max(AUTO_CYCLE_MINUTES_MIN, min(AUTO_CYCLE_MINUTES_MAX, minutes))
+
+
+def cycle_duration_display_text(ms):
+    """毫秒 ⇒ 中文时长文案（错误信息/日志用）：≥1 分钟显示分钟，否则秒。"""
+    ms = max(0, int(ms or 0))
+    if ms >= 60000:
+        minutes = ms / 60000.0
+        return ("%.1f 分钟" % minutes).rstrip("0").rstrip(".")
+    return ("%.1f 秒" % (ms / 1000.0)).rstrip("0").rstrip(".")
+
+
+#: 四组 (启用,值,单位) 的**键基名**（clamp_cycle_duration_pairs 逐组钳；
+#: timer 是 2026-12-18 定时切换加入的第四组）。
+AUTO_DURATION_BASES = ("stir_delay", "stir_run", "force_run", "timer")
+
+
+def clamp_cycle_duration_pairs(entry):
+    """按**实际单位**把三组时长的值钳回毫秒上限（24h；就地改，返回 entry）。
+
+    [为什么要"成对后钳"] 值与单位是**两个独立键**（FIELDS 表逐键处理）⇒
+    单键各自钳位时单位键可能还没解析（缺省 s）⇒ "9999 分钟"会被按秒上限
+    钳成 86400（单位随后落 m ⇒ 86400 分钟 ≫ 24h，上限形同虚设）。统一在
+    **两键都齐后**按 `cycle_inst_duration_ms` 的换算重钳：SET 严格校验与
+    配置文件宽松取两条出口都调它（单一机制，别各写一遍）。
+    """
+    if not isinstance(entry, dict):
+        return entry
+    for base in AUTO_DURATION_BASES:
+        value_key = "%s_value" % base
+        unit_key = "%s_unit" % base
+        try:
+            value = float(entry.get(value_key, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        unit = str(entry.get(unit_key) or AUTO_TIME_UNIT_DEF).strip().lower()
+        factor = AUTO_TIME_UNIT_FACTOR_MS.get(unit)
+        if factor is None or value <= 0.0:
+            continue
+        value_max = AUTO_CYCLE_DURATION_MS_MAX / float(factor)
+        if value > value_max:
+            entry[value_key] = value_max
     return entry
 
 
@@ -2628,6 +2902,22 @@ def _cycle_inst_field(src, kind, cur, kw_depth=0):
         except (TypeError, ValueError):
             return cur, False
         return max(0, min(AUTO_CYCLE_HOLD_MS_MAX, num)), True
+    if kind == "durval":
+        # [搅拌电机扩展 2026-12-17] 延迟/时长/强制的**数值**（float，秒或
+        # 分钟；宽松取不报错，非法回当前缺省）。上限按毫秒算（24h）⇒
+        # 秒/分钟两单位的可录上限分别是 86400.0 / 1440.0。
+        if isinstance(src, bool):
+            return cur, False
+        try:
+            num = float(src)
+        except (TypeError, ValueError):
+            return cur, False
+        value_max = AUTO_CYCLE_DURATION_MS_MAX / 1000.0
+        return max(0.0, min(value_max, num)), True
+    if kind == "durunit":
+        # 单位枚举（s/m）：非法回当前缺省（宽松取不报错）。
+        text = str(src or "").strip().lower()
+        return (text, True) if text in AUTO_TIME_UNIT_IDS else (cur, False)
     if kind in ("rpm", "accel"):
         if isinstance(src, bool):
             return cur, False
@@ -2702,9 +2992,23 @@ def normalize_cycle_instances(raw, default=None, depth=0):
                 src = item[file_key]
             else:
                 continue
-            val, _known = _cycle_inst_field(src, kind, entry[file_key],
+            # [entry.get 而非 entry[] 2026-12-18] timer_value 刻意不在
+            # 缺省表（见 CYCLE_INST_DEFAULTS 注）⇒「已带 timer_value 的
+            # 实例再过一遍规整」时 cur 取不到，缺键回落 None（宽松取的
+            # 类型拒会回 cur=None，随后 sync 从 timer_minutes 回填）。
+            val, _known = _cycle_inst_field(src, kind, entry.get(file_key),
                                         kw_depth=depth)
             entry[file_key] = val
+        # [时长成对后钳 2026-12-17] 值/单位两键都齐后按实际单位钳上限
+        # （单键各自钳会因"单位键还没解析"钳错，见 clamp 内注释）。
+        clamp_cycle_duration_pairs(entry)
+        # [定时切换 2026-12-18] (值,单位) 与老键 timer_minutes 成对同步：
+        # 包里给了 timerValue ⇒ 老键派生；否则老键回填新键（单位 m，老
+        # 配置零迁移）。运行期 `_cycle_stage_limit_ms` 优先读新键 ⇒ 不同
+        # 步会让老客户端的 timerMinutes 修改静默失效。
+        cycle_inst_timer_sync(
+            entry,
+            CYCLE_INST_TIMER_VALUE in item or "timer_value" in item)
         out.append(entry)
     return out
 
@@ -2767,6 +3071,11 @@ def synthesize_cycle_instances(cycle_raw, modes_cfg=None):
         inst["timer_minutes"] = max(AUTO_CYCLE_MINUTES_MIN, min(
             AUTO_CYCLE_MINUTES_MAX,
             int(entry.get("timer_minutes", AUTO_CYCLE_STAGE_MINUTES_FALLBACK))))
+        # [定时切换 2026-12-18] 旧键合成的实例没有 (值,单位) 输入 ⇒ 老键
+        # 回填新键（单位 m）——否则运行期优先读新键会把缺省 10 当真值，
+        # stage_cfg 里配的 timer_minutes 被静默忽略。
+        inst["timer_value"] = float(inst["timer_minutes"])
+        inst["timer_unit"] = AUTO_TIME_UNIT_M
         m = modes_cfg.get(mid) or {}
         inst["devices"] = [d for d in (m.get("devices") or [])
                            if isinstance(d, str) and d in AUTO_DEVICE_IDS]
@@ -2944,6 +3253,21 @@ def cycle_instances_to_protocol(instances):
                     inst[file_key])
             else:
                 item[proto_key] = inst[file_key]
+        # [2026-12-18 回显缺口] valve_control 是表外复合字段（不走
+        # FIELDS 逐键表）⇒ 投影漏带 ⇒ 运行中热改（runtimeValveControl
+        # 写实例 valve_control）后 GET 读不到，弹层/实例卡回显退回
+        # 模式级兜底值。rid 键存储即 camel，原样透传（SET 侧
+        # valve_control 独立分支按 camel rid 校验，两向一致）。
+        if isinstance(inst.get("valve_control"), dict) \
+                and inst["valve_control"]:
+            item[CYCLE_INST_VALVE_CONTROL] = dict(inst["valve_control"])
+        # [定时切换 2026-12-18] 老键 timerMinutes 是**兼容投影**：从
+        # (值,单位) 换算成分钟四舍五入输出（亚分钟值取整），保老客户端
+        # 兼容显示；三键无效（老配置未迁移）⇒ 原样回存量 timer_minutes。
+        # 新键 timerValue/timerUnit 已由 FIELDS 表原样带出。
+        if CYCLE_INST_TIMER_MINUTES in item:
+            item[CYCLE_INST_TIMER_MINUTES] = cycle_inst_timer_minutes_view(
+                inst)
         if item.get(CYCLE_INST_MODE):
             out.append(item)
     return out
@@ -3571,6 +3895,12 @@ DF_KEY_BUS = "bus"
 DF_KEY_UNIT_ID = "unitId"
 #: 状态说明（utf8；停用=「已停用」；正常为空 ⇒ 缺键）。
 DF_KEY_TEXT = "text"
+#: 主界面加药量显示值（float；历史锚定口径，见 app._dose_display_step
+#: 与 dosedisp.DoseDisplayTracker 注释）。两键三端同步点：client_py 与
+#: webui_py proto 同名常量逐字同值。
+DF_KEY_DOSE_AMOUNT = "doseAmount"
+#: 加药量单位文本（utf8；取自最新历史 dosing_total_unit）。
+DF_KEY_DOSE_AMOUNT_UNIT = "doseAmountUnit"
 
 #: K24 单位码 → 文字（手册口径；未知码显示原码文字 "--"）。
 DOSING_FLOW_UNIT_TEXT = {
@@ -3643,18 +3973,50 @@ DOSING_POLL_MS_DEF = 1000
 CMD_DOSING_PUMP_SNAPSHOT = 0x0124
 #: 设备参数端点（0x0125）：op=读/写 maxFlowLpm（服务端配置落盘，不是泵
 #: 寄存器）；读返回 {maxFlowLpm, online, ...}，写仅管理员。
-#: op 取值同 VFD_PARAMS_OP_*：0=读、1=写（{"op":1,"maxFlowLpm":...}）。
+#: op 取值同 VFD_PARAMS_OP_*：0=读、1=写、2=清加药量
+#: （{"op":1,"maxFlowLpm":...} / {"op":2}）。
 CMD_DOSING_PUMP_PARAMS = 0x0125
 #: 参数 op：读（缺省）。三端同步（client/webui proto 同名同值）。
 DOSING_PUMP_OP_READ = 0
 #: 参数 op：写 maxFlowLpm。三端同步。
+#: 参数 op：写 maxFlowLpm。三端同步。
 DOSING_PUMP_OP_WRITE = 1
+#: [加药量清零 2026-12-15] op=2：往历史表插一条 dosing_total=0
+#: 的 0 基准行 + 显示锚定态复位（显示/估算从 0 重新累积）；
+#: 不动 K24 仪表（总累/班累/计量值保持原样）。管理员。三端同步。
+DOSING_PUMP_OP_RESET_DOSE = 2
 #: 手动控制端点（0x0126；2026-12-13 首页弹卡滑块/启停）。
 #: 载荷 {"dutyPct":0..100} 与/或 {"running":bool}（至少一个）；
 #: 自动模式/停用拒，PERM_DEVICE_CONTROL；应答 ok + 全量快照键面。
 #: [三端同步点] client_py/hsfsrv_client/proto.py 与
 #: webui_py/hsfweb/proto.py 必须逐值同步。
 CMD_DOSING_PUMP_CONTROL = 0x0126
+# ============================================================================
+#        长期累计量（产水量/清洗量/加药量）读写与清零（0x0127）
+# ============================================================================
+#: [长期累计 cfg 持久化 2026-12-15 用户口径] 三个长期累计（产水量/清洗量
+#: 写在 cfg runtime 的 produce_total_m3/clean_total_m3，加药量写
+#: dose_total_l）的读写与各自清零入口。0x0127 与泵参数端点分离（不扩
+#: 0x0125 的 op 空间——那是计量泵设备参数面）。
+#: 载荷：空或 {"op":0} 读三个累计（登录即可 PERM_VIEW）；
+#:       {"op":1} 清产水量 / {"op":2} 清清洗量（管理员 PERM_ACCOUNT_ADMIN）。
+#: 应答：ok + 当前三值（produceTotal/cleanTotal/doseAmount，复用既有遥测
+#: 键名不另造新键）。清零不影响另一项；不加药量端点不动。
+#: [三端同步点] client_py/hsfsrv_client/proto.py 与
+#: webui_py/hsfweb/proto.py 同名常量逐值同步。
+CMD_STAT_TOTALS = 0x0127
+#: 0x0127 的 op：读三个累计（缺省）。
+STAT_TOTALS_OP_READ = 0
+#: 0x0127 的 op：产水量清零（只清产水量，清洗量/加药量不变）。
+STAT_TOTALS_OP_CLEAR_PRODUCE = 1
+#: 0x0127 的 op：清洗量清零（只清清洗量，产水量/加药量不变）。
+STAT_TOTALS_OP_CLEAR_CLEAN = 2
+#: 累计量应答键（复用遥测既有键名）：产水量 m³ / 清洗量 m³。
+STAT_KEY_PRODUCE_TOTAL = "produceTotal"
+STAT_KEY_CLEAN_TOTAL = "cleanTotal"
+#: 加药量（L）与单位（复用加药流量计遥测的 doseAmount/doseAmountUnit）。
+STAT_KEY_DOSE_AMOUNT = "doseAmount"
+STAT_KEY_DOSE_AMOUNT_UNIT = "doseAmountUnit"
 #: 遥测推送主题。规格原稿写 0x0001000D，但该号已被 TOPIC_SMART_VALVE_STATUS
 #: 占用（0x0001000E/0x0001000F 也被加药两台占用）⇒ 按规格「检查冲突后定」
 #: 顺延到下一个空闲号 0x00010010。
@@ -3681,12 +4043,15 @@ DP_KEY_BUS = "bus"
 DP_KEY_DUTY_PCT = "dutyPct"
 #: 泵使能（bool；寄存器 0x0003）。
 DP_KEY_RUNNING = "running"
-#: 最大流量 L/min（float 0.1~1000；服务端配置，缺省 10.0）。
+#: 最大流量 L/h（float 0.1~1000；服务端配置，缺省 10.0）。
+#: [2026-12-15] 键名 maxFlowLpm 沿用不改（改键名要动现场 cfg），**数值
+#: 单位已是 L/h**：加药阀 flowSet 改 L/h 后与 maxFlow 同量纲，公式按
+#: flowSet(L/h)/maxFlow(L/h)×maxFreq 换算（60 倍取消）。
 DP_KEY_MAX_FLOW_LPM = "maxFlowLpm"
 #: 最大频率（int 1~180，缺省 180；服务端配置，非泵寄存器）：频率寄存器
 #: 0x0002 对应**满标流量**的原始值——自动模式公式按
-#: flowSet / maxFlowLpm × maxFreq 算泵频率（2026-12-14 用户拍板做成
-#: 配置；往下调是标定用途）。
+#: flowSet(L/h) / maxFlowLpm(L/h) × maxFreq 算泵频率（2026-12-15
+#: flowSet 改 L/h 同量纲；maxFreq 用户拍板做成配置，往下调是标定用途）。
 #: [三端同步点] client_py/hsfsrv_client/proto.py 与 webui_py/hsfweb/proto.py
 #: 必须逐值同步（webui_check.py 的 pairs 表会比对）。
 DP_KEY_MAX_FREQ = "maxFreq"
@@ -3711,7 +4076,8 @@ CFGK_DOSING_PUMP_ENABLED = "dosingPumpEnabled"
 CFGK_DOSING_PUMP_POLL_MS = "dosingPumpPollMs"
 #: 站号（int 1~254；缺省 9）。
 CFGK_DOSING_PUMP_UNIT_ID = "dosingPumpUnitId"
-#: 最大流量 L/min（float 0.1~1000；走 0x0125 设备参数页写，服务端落盘）。
+#: 最大流量 L/h（float 0.1~1000；走 0x0125 设备参数页写，服务端落盘）。
+#: [2026-12-15] 键名沿用 lpm 不改，数值单位已改 L/h（见 DP_KEY_MAX_FLOW_LPM）。
 CFGK_DOSING_PUMP_MAX_FLOW_LPM = "dosingPumpMaxFlowLpm"
 #: 最大频率（int 1~180，缺省 180；与 maxFlowLpm 同一扇门：0x0125 主写，
 #: collect 节回显只读展示）。
@@ -3722,7 +4088,7 @@ CFGK_DOSING_PUMP_MAX_FREQ = "dosingPumpMaxFreq"
 CFGK_DOSING_PUMP_SERIAL_PORT = "dosingPumpSerialPort"
 #: 逐设备 485 波特率覆盖（collect 节；同上三端同步）。
 CFGK_DOSING_PUMP_BAUDRATE = "dosingPumpBaudrate"
-#: 最大流量缺省 / 界（fail-closed：0/非法回缺省）。
+#: 最大流量缺省 / 界（单位 L/h；键名沿用 lpm 不改；fail-closed：0/非法回缺省）。
 DOSING_PUMP_MAX_FLOW_LPM_DEF = 10.0
 DOSING_PUMP_MAX_FLOW_LPM_MIN = 0.1
 DOSING_PUMP_MAX_FLOW_LPM_MAX = 1000.0

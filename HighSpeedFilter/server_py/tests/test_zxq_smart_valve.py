@@ -479,6 +479,85 @@ def section_b_device():
               and dev.health(1000 + 6000, 5000)[3] == "无有效数据")
     _run(b7())
 
+    # ---- B8 容差 1.0 + 故障期冻结计时（2026-12-15 实锅补齐）----
+    # [用户口径] 到位容差 1.0（「容差在 1% 以内」）；错误码故障期间**冻结**
+    # 在途命令计时（故障拍只置 Fault/文字，阀保持原位、_cmd_at 顺延），
+    # 错误码回 0 后继续走完剩余行程；只有无故障状态下的真实超时才写 1999。
+    # 此前 B6 只测"无故障卡死 → 超时写 1999"，故障期冻结/容差边界没有用例。
+    async def b8():
+        # ---- 容差边界：差 0.6（≤1.0）→ 到位收口；差 1.1 → 仍未到位 ----
+        dev, m = _make_dev(move_timeout_ms=20000)
+        m.regs = [1, 1999, 1999, 0]
+        await dev.poll(900)
+        ok, _ = await dev.set_position(60)
+        m.follow = False
+        m.regs[1] = 2593                  # 59.4%（差 0.6 ≤ 1.0 → 到位）
+        await dev.poll(1000)
+        check("B8a 容差 1.0：差 0.6（59.4 vs 60）判到位（在途收口）",
+              ok and dev._cmd_active is False
+              and dev.state != proto.HsfValveState.Fault,
+              "active=%s pos=%.1f state=%s" % (dev._cmd_active, dev.pos_pct,
+                                              dev.state))
+        dev2, m2 = _make_dev(move_timeout_ms=20000)
+        m2.regs = [1, 1999, 1999, 0]
+        await dev2.poll(900)
+        ok2, _ = await dev2.set_position(60)
+        m2.follow = False
+        m2.regs[1] = 2588                  # 58.9%（差 1.1 > 1.0 → 未到位）
+        await dev2.poll(1000)
+        check("B8b 容差 1.0：差 1.1（58.9 vs 60）仍未到位（不放过真卡位）",
+              ok2 and dev2._cmd_active is True,
+              "active=%s pos=%.1f" % (dev2._cmd_active, dev2.pos_pct))
+        # ---- 故障期冻结：命令在途 + 错误码 16 持续 60s（> 超时）→ 不写 1999 ----
+        dev3, m3 = _make_dev(move_timeout_ms=1000)
+        m3.regs = [1, 1999, 1999, 0]
+        await dev3.poll(1000)
+        ok3, _ = await dev3.set_position(60)
+        m3.follow = False
+        m3.regs[3] = 16                    # 错误码 16（现场款）
+        n_w = len(m3.writes)
+        await dev3.poll(1100)              # 故障拍：只置 Fault，顺延计时
+        check("B8c 故障拍：state=Fault + 文案带原码，不写 1999",
+              ok3 and dev3.state == proto.HsfValveState.Fault
+              and "ZXQ错误码 16" in dev3.fault_text
+              and len(m3.writes) == n_w,
+              "writes=%s state=%s fault=%r"
+              % (m3.writes[n_w:], dev3.state, dev3.fault_text))
+        # 连续故障拍持续 60s（超时 1s 的 60 倍）→ 仍不能触发超时写 1999
+        for k in range(2, 8):
+            await dev3.poll(1100 + (k - 1) * 10000)
+        check("B8d 故障持续 60s：在途命令计时被冻结（不写 1999、仍 Fault）",
+              len(m3.writes) == n_w
+              and dev3.state == proto.HsfValveState.Fault
+              and dev3._cmd_active is True,
+              "writes=%s active=%s state=%s"
+              % (m3.writes[n_w:], dev3._cmd_active, dev3.state))
+        # 撤码（错误码回 0）：阀继续走完剩余行程（不因故障期触发超时）
+        m3.regs[3] = 0
+        m3.regs[1] = 2599                  # 到 60%
+        await dev3.poll(1100 + 7 * 10000)
+        check("B8e 撤码：错误码回 0 → 出 Fault，到位收口（不判超时）",
+              dev3.error_code == 0
+              and dev3.state != proto.HsfValveState.Fault
+              and dev3._cmd_active is False,
+              "err=%s state=%s active=%s"
+              % (dev3.error_code, dev3.state, dev3._cmd_active))
+        # 对照：**无故障**卡死超时仍写 1999 判 Fault（冻结没破坏真超时）
+        dev4, m4 = _make_dev(move_timeout_ms=1000)
+        await dev4.poll(1000)
+        ok4, _ = await dev4.set_position(60)
+        m4.follow = False
+        await dev4.poll(dev4._cmd_at + 2000)
+        check("B8f 对照：无故障卡死超时 → 仍写 1999 + Fault（冻结不破坏超时）",
+              ok4 and m4.writes[-1:] == [(6, 2, 1999)]
+              and dev4.state == proto.HsfValveState.Fault,
+              "writes=%s state=%s" % (m4.writes[-1:], dev4.state))
+        # 容差常量静态钉死 1.0（曾试 3.0 被用户纠正回 1.0）
+        check("B8g ARRIVED_EPS == 1.0（用户拍板「容差在 1% 以内」）",
+              devices.ZxqSmartValve.ARRIVED_EPS == 1.0,
+              "%s" % devices.ZxqSmartValve.ARRIVED_EPS)
+    _run(b8())
+
 
 # ===========================================================================
 #          C 段：真实 App + --sim 端到端（自有端口 6312）
@@ -745,20 +824,17 @@ def section_c_e2e():
         # ---- 收尾：模型寄存器回读（写入路径真的落到寄存器）----
         model = holder["model"]
         if model is not None:
-            # [故障全停的寄存器旁证] faultStop=true 的报警 → 全停把进水
-            # 调节阀关回 0%（set_regulator(0) → FC06 0x0002=1999）。
-            # C10~C14 已用快照锁过控制阶段的写入；这里锁**全停也真写了
-            # 停止寄存器**（报警链路的动作落点，回读值不是 ok=True）。
-            stopped_raw = None
-            deadline = time.time() + 2.0
-            while time.time() < deadline:
-                regs = model.read(3, 0, 4)
-                if regs[2] == 1999:
-                    stopped_raw = regs[2]
-                    break
-                await asyncio.sleep(0.1)
-            check("C15 故障全停寄存器旁证：0x0002 已写回 1999（0% 目标）",
-                  stopped_raw == 1999, "setting_raw=%s" % (stopped_raw,))
+            # [30s 自愈门 2026-12-17] 故障只持续数秒（<30s）即撤码 ⇒ 边沿
+            # 只报警不锁存、不停设备：进水调节阀设定寄存器保持 60% 目标，
+            # **不该**被全停写回 1999（0%）。C6~C8 已把 60% 真写进寄存器，
+            # 这里锁"自愈故障不误停机"——回读值不是 ok=True 的空应答。
+            await asyncio.sleep(1.0)
+            regs = model.read(3, 0, 4)
+            setting_raw = regs[2] if regs else None
+            check("C15 故障 <30s 自愈：不锁存不停机，0x0002 保持 60% 目标"
+                  "（非 1999）",
+                  setting_raw is not None and setting_raw != 1999,
+                  "setting_raw=%s" % (setting_raw,))
             regs = model.read(3, 0, 4)
             check("C16 模型寄存器面：error_code 属性与 0x0003 一致",
                   regs[3] == model.error_code,

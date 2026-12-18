@@ -49,8 +49,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 
-# [输出编码] 中文 Windows 默认 cp936 ⇒ 打印「⇒」直接 UnicodeEncodeError
-# ⇒ 整套测试在打印断言时被打断（退出码还是 0，看着像"跑完了"）。
+# [输出编码] 中文 Windows 默认 cp936 → 打印「→」直接 UnicodeEncodeError
+# → 整套测试在打印断言时被打断（退出码还是 0，看着像"跑完了"）。
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding="utf-8", errors="replace")
@@ -518,7 +518,7 @@ def section_b_devices():
                   (setattr(dev, "enabled", False) or dev.health(1300, 5000))),
               "%s" % (dev.health(1300, 5000),))
         dev.enabled = True
-        # [过期档要"在线但数据老"] B3c 已判离线 ⇒ health 走 OFFLINE；先复采
+        # [过期档要"在线但数据老"] B3c 已判离线 → health 走 OFFLINE；先复采
         # 一拍回在线，再按"last_ok 距 now > stale"查 STALE 分支。
         await dev.poll(2000)
         check("B3f 过期健康 = STALE/无有效数据",
@@ -536,7 +536,7 @@ def section_b_devices():
               abs(dev.pos_deg - 90.0) < 1e-9
               and abs(dev.pos_pct - 100.0) < 1e-9,
               "deg=%s pct=%s" % (dev.pos_deg, dev.pos_pct))
-        check("B4b 100% ⇒ state=Open", dev.state == proto.HsfValveState.Open,
+        check("B4b 100% → state=Open", dev.state == proto.HsfValveState.Open,
               "%s" % (dev.state,))
         ok, err = await dev.set_position(50)
         check("B4c set_position(50) → FC06 0x0001=4500",
@@ -552,10 +552,10 @@ def section_b_devices():
         base_ms = dev._cmd_at
         m.cur_raw = 4000                      # 44.4%（未到 50% 目标）
         await dev.poll(base_ms + 2000)
-        check("B4e 超时 ⇒ 目标写回当前位置（FC06 0x0001=4000）",
+        check("B4e 超时 → 目标写回当前位置（FC06 0x0001=4000）",
               m.writes[-1] == (6, 1, 4000),
               "%s" % (m.writes[-1],))
-        check("B4f 超时 ⇒ state=Fault + 文案「动作超时（未到位）」",
+        check("B4f 超时 → state=Fault + 文案「动作超时（未到位）」",
               dev.state == proto.HsfValveState.Fault
               and dev.text == "动作超时（未到位）"
               and dev.fault_text == "动作超时（未到位）",
@@ -586,7 +586,7 @@ def section_b_devices():
         check("B4j 设目标 27.78%（25° 命令）", ok, "%s" % (ok,))
         m.cur_raw = 2280                       # 22.8° = 25.33%，偏差 2.45%
         await dev.poll(dev._cmd_at + 30000)    # 远超 20s 超时窗口
-        check("B4j 稳态偏差 2.45% < 3% ⇒ 判到位（不超时、不 Fault）",
+        check("B4j 稳态偏差 2.45% < 3% → 判到位（不超时、不 Fault）",
               dev._cmd_active is False
               and dev._timed_out is False
               and dev.state != proto.HsfValveState.Fault,
@@ -596,12 +596,12 @@ def section_b_devices():
         ok, _ = await dev.set_position(2500 / 90.0)
         m.cur_raw = 2000                       # 22.22%，偏差 5.56% > 3%
         await dev.poll(dev._cmd_at + 10)       # 10ms < move_timeout_ms(50)，先看 Moving
-        check("B4k 偏差 5.56% > 3% ⇒ 仍 Moving（容差门有效）",
+        check("B4k 偏差 5.56% > 3% → 仍 Moving（容差门有效）",
               dev._cmd_active is True
               and dev.state == proto.HsfValveState.Moving,
               "active=%s state=%s" % (dev._cmd_active, dev.state))
         await dev.poll(dev._cmd_at + dev.move_timeout_ms + 100)
-        check("B4k 超时仍 ⇒ Fault（门未破坏超时路径）",
+        check("B4k 超时仍 → Fault（门未破坏超时路径）",
               dev._timed_out is True
               and dev.state == proto.HsfValveState.Fault,
               "timeout=%s state=%s" % (dev._timed_out, dev.state))
@@ -612,17 +612,17 @@ def section_b_devices():
         m = FakeDosingValveMaster(cur_raw=0)
         dev = devices.DosingValve(lambda: m, 8, bus="b")
         dev.enabled = False
-        check("B5a 未配置 ⇒ OFFLINE/未配置",
+        check("B5a 未配置 → OFFLINE/未配置",
               dev.health(0, 5000)[0] == proto.HEALTH_OFFLINE
               and dev.health(0, 5000)[3] == "未配置",
               "%s" % (dev.health(0, 5000),))
         dev.enabled = True
-        check("B5b 从未上线 ⇒ OFFLINE/从站失联",
+        check("B5b 从未上线 → OFFLINE/从站失联",
               dev.health(0, 5000)[3] == "从站失联",
               "%s" % (dev.health(0, 5000),))
         await dev.poll(1000)
-        check("B5c 新鲜 ⇒ OK", dev.health(1100, 5000)[0] == proto.HEALTH_OK)
-        check("B5d 过期 ⇒ STALE/无有效数据",
+        check("B5c 新鲜 → OK", dev.health(1100, 5000)[0] == proto.HEALTH_OK)
+        check("B5d 过期 → STALE/无有效数据",
               dev.health(1000 + 6000, 5000)[0] == proto.HEALTH_STALE
               and dev.health(1000 + 6000, 5000)[3] == "无有效数据",
               "%s" % (dev.health(1000 + 6000, 5000),))
@@ -677,7 +677,7 @@ def section_d_virtual():
                                   dev.time_unit))
         # 累加：睡 150ms 再读，计量值应已增长（2.27 L/min × 0.15s ≈ 0.006 L）
         # [分层轮询 2026-12-14] 累计是慢变量（每 SLOW_EVERY_POLLS 拍读
-        # 一次）⇒ 拨到慢拍边界再读，锁的就是"慢变量拍能读到累加值"。
+        # 一次）→ 拨到慢拍边界再读，锁的就是"慢变量拍能读到累加值"。
         d0 = dev.dose
         await asyncio.sleep(0.15)
         dev._slow_tick = devices.DosingFlowMeter.SLOW_EVERY_POLLS - 1
@@ -726,7 +726,7 @@ def section_d_virtual():
 # [实锅] dev.enabled 只在 build_devices 写一次：若服务端按配置文件以
 # dosingFlowEnabled/dosingValveEnabled=false 启动、之后经远端 collect SET
 # 打开，则 cfg 变 true、轮询按 cfg 起来（online=True、快照 ready/在线），
-# 但设备对象 dev.enabled 仍是 False ⇒ 健康表「未配置」、控制闸「已停用」、
+# 但设备对象 dev.enabled 仍是 False → 健康表「未配置」、控制闸「已停用」、
 # 快照「就绪/在线」三处口径互相矛盾。修法：SET 当场同步 + start_polling
 # 每次按 cfg 兜底重同步；本段把两条路径都钉住。
 
@@ -887,7 +887,7 @@ async def _spin(base, log, port=SIM_PORT):
     """起一份**真实装配**的 sim 服务端（虚拟加药两台走缺省 10s 行程）。
 
     [端口] 规格 §7 指定 6311；但该端口与本仓 test_smart_valve 的 SIM_PORT
-    相同，并发跑（或别的回归实例残留）时 bind 会 EADDRINUSE ⇒ 退回系统
+    相同，并发跑（或别的回归实例残留）时 bind 会 EADDRINUSE → 退回系统
     分配的空闲端口（port=0，xlink.Server.start 会把实际端口回填到
     server.port）——端到端链路与断言完全不变，只是不抢固定端口。
     """
@@ -962,7 +962,7 @@ def section_c_e2e():
                   "missing=%r" % (missing,))
             # [分层轮询 2026-12-14] 在线判据只看每拍流速帧；累计/参数是
             # 慢变量（每 SLOW_EVERY_POLLS 拍 = sim poll 500ms×20 = 10s 刷
-            # 一次，首拍偶发失败还要再等一轮）⇒ 值断言前等慢变量首刷。
+            # 一次，首拍偶发失败还要再等一轮）→ 值断言前等慢变量首刷。
             deadline = time.time() + 30.0
             while time.time() < deadline:
                 flow_doc = {}
@@ -1069,9 +1069,9 @@ def section_c_e2e():
             # hsfsrv/devices.py:2204-2211；阈值见 App._dosing_stale_ms，
             # hsfsrv/app.py:7267-7289）。上面 C4~C8 的阀快照轮询 + 10s 行程
             # 把同一条 485 总线（事务间隙 200ms + 多从站排队）占满，流量计
-            # 的轮询拍可能已超过 5s 未收口 ⇒ 单次采样会偶发 STALE（实测
+            # 的轮询拍可能已超过 5s 未收口 → 单次采样会偶发 STALE（实测
             # health=2/在线）。0x011F 快照在服务端走 read_fresh（现读一次）
-            # ⇒ 不 OK 就先拉新再重查（穷尽 15s 才判失败）。判据不放宽：
+            # → 不 OK 就先拉新再重查（穷尽 15s 才判失败）。判据不放宽：
             # 最终 health 仍必须 == HEALTH_OK。
             deadline = time.time() + 15.0
             while True:
@@ -1303,8 +1303,8 @@ def section_c_e2e():
                   "flow=%s valve=%s"
                   % (type(fmodel).__name__, type(vmodel).__name__))
             # [只挂配置的那条 bus 2026-12-03 复核实锅] mount_dosing 曾不判
-            # cfg 的 bus ⇒ 两台模型同时挂到路 A 与路 B（另一条总线上有同
-            # 站号时还会误报"站号冲突"）。两台都配在路 B ⇒ 路 A 的从站表
+            # cfg 的 bus → 两台模型同时挂到路 A 与路 B（另一条总线上有同
+            # 站号时还会误报"站号冲突"）。两台都配在路 B → 路 A 的从站表
             # 里不得出现 7/8（路 A master 由变频器轮询懒建，已在线）。
             amaster = getattr(business.vfd, "_master", None)
             check("C0d sim：路A 从站表不含加药站号（只挂配置 bus）",
@@ -1312,7 +1312,7 @@ def section_c_e2e():
                   and 7 not in amaster.models and 8 not in amaster.models,
                   "路A=%s" % (sorted(getattr(amaster, "models", {}) or {}),))
             # ---- 阀设备对象 poll_ms 与 SET 同步（C12 的 2000）----
-            check("C0c SET dosingValvePollMs ⇒ 设备对象 poll_ms 同步",
+            check("C0c SET dosingValvePollMs → 设备对象 poll_ms 同步",
                   dv_dev.poll_ms == 2000, "%s" % (dv_dev.poll_ms,))
             await business.stop_polling()
             await server.stop()
@@ -1376,39 +1376,50 @@ async def _f_valve_fault(base):
           and "加药调节阀故障" in frames[0][1]
           and "动作超时（未到位）" in frames[0][1],
           "%r" % (frames,))
-    check("F2 faultStop 缺省 true ⇒ 锁存 + 停设备（文案「已停止设备」）",
-          len(ctl.calls) == 1 and ctl.calls[0][2] is True
-          and "已停止设备，需复位" in frames[0][1],
+    # [30s 自愈门 2026-12-17] 边沿只报警不锁存（<30s 窗口）
+    check("F2 faultStop 缺省 true：边沿只报警不锁存（<30s 自愈门）",
+          len(ctl.calls) == 0 and "已报警" in frames[0][1],
           "%r" % (ctl.calls,))
 
-    # 同一故障不重复报（边沿）
+    # 同一故障不重复报（边沿），且未满 30s 不锁存
     await business._watch_dosing_valve_fault(1100)
-    check("F3 故障持续不重复报警（只认边沿）", len(frames) == 1,
-          "frames=%d" % len(frames))
+    check("F3 故障持续不重复报警（只认边沿）、未到 30s 不锁存",
+          len(frames) == 1 and len(ctl.calls) == 0,
+          "frames=%d calls=%r" % (len(frames), ctl.calls))
 
-    # 故障消失不解锁：只留日志，不再 raise
+    # 故障在 30s 内自愈：只留日志、不锁存、计时清零
     dev.state = proto.HsfValveState.Closed
     dev.fault_text = ""
     await business._watch_dosing_valve_fault(1200)
-    check("F4 故障消失只留日志、不再 raise（报警仍锁存）",
-          len(frames) == 1 and len(ctl.calls) == 1
-          and any("加药调节阀故障已消失" in t for t in logs),
-          "logs=%r" % (logs,))
+    check("F4 故障 30s 内自愈：只留日志、不锁存、计时清零",
+          len(frames) == 1 and len(ctl.calls) == 0
+          and business._dv_fault_since == -1
+          and any("加药调节阀故障已消失" in t for t in logs)
+          and any("秒内自愈，未锁存" in t for t in logs),
+          "logs=%r since=%r" % (logs, business._dv_fault_since))
 
-    # 再次故障 + faultStop=false ⇒ 只报警锁存、不停设备
+    # 再次故障 + faultStop=false：边沿只报警，30s 到点才锁存（不停设备）
     business.cfg.smart_valves["fault_stop"] = False
     dev.state = proto.HsfValveState.Fault
     dev.fault_text = "动作超时（未到位）"
     await business._watch_dosing_valve_fault(1300)
-    check("F5 faultStop=false ⇒ 再次故障仍报，但 stop_devices=False",
-          len(frames) == 2 and len(ctl.calls) == 2
-          and ctl.calls[-1][2] is False
-          and "仅报警锁存" in frames[-1][1],
+    check("F5 faultStop=false：再次故障边沿仍报、未锁存",
+          len(frames) == 2 and len(ctl.calls) == 0
+          and "已报警" in frames[-1][1],
           "frames=%d calls=%r" % (len(frames), ctl.calls))
+    # 回拨 since 到 31s 前模拟持续故障 ⇒ 30s 到点才锁存（不重复报警）
+    business._dv_fault_since = business._now_ms() - 31000
+    await business._watch_dosing_valve_fault(1310)
+    check("F6 故障持续 >30s：才锁存、按 faultStop=false 不停设备、"
+          "不重复报警",
+          len(ctl.calls) == 1 and ctl.calls[0][2] is False
+          and len(frames) == 2 and business._dv_fault_latched is True,
+          "frames=%d calls=%r latched=%r"
+          % (len(frames), ctl.calls, business._dv_fault_latched))
 
 
 def section_f_valve_fault():
-    print("F. 加药调节阀故障边沿（报警 + 锁存 + 停止设备）")
+    print("F. 加药调节阀故障边沿（30s 自愈门：先报警，>30s 才锁存）")
     base = tempfile.mkdtemp(prefix="hsf_dose_fault_")
     try:
         _run(_f_valve_fault(base))
@@ -1545,7 +1556,7 @@ def _g_flow_control_scenario(errors, port_holder, hooks):
               "ts=%s now=%.0f" % (follow_ts, time.time()))
 
         # ---- G7：清总累（total 归零或显著下降，允许 sim 持续累加小容差）----
-        # [分层轮询 2026-12-14] 累计是慢变量（10s 刷一次）⇒ 等首刷非零
+        # [分层轮询 2026-12-14] 累计是慢变量（10s 刷一次）→ 等首刷非零
         # 再清（等的是产品分层节奏，不是放宽断言）。
         deadline = time.time() + 30.0
         before_total = 0.0
@@ -1653,7 +1664,7 @@ def section_h_pump_raw_range():
 
     设备实际可接受 raw 上限 180（90%）：写 200 设备回显值被固件钳到
     180 → 与请求对账 fail-closed「写应答与请求不符」（现场用户拖 100%
-    触发）；写 0 同样被钳到 1 ⇒ 下限即 1。换算基数 RAW_FULL=200 不变
+    触发）；写 0 同样被钳到 1 → 下限即 1。换算基数 RAW_FULL=200 不变
     （pct_of 读回 180 → 90% 语义正确），只有下发钳位用 RAW_MAX。
     """
     print("H. 加药计量泵频率换算（满量程=180，2026-12-14 用户拍板）")
@@ -1675,22 +1686,30 @@ def section_j_pump_max_freq():
     """加药计量泵「最大频率」配置（2026-12-14 用户拍板做成配置）。
 
     公式单一事实源 autocontrol.dosing_pump_freq_raw：
-    raw=clamp(round(flowSet/maxFlowLpm*maxFreq), 1, maxFreq)。maxFreq =
-    满标频率原始值（int 1~180，缺省 180=固件实测满量程），只改公式斜率；
-    maxFlowLpm（标称最大流量）与设备层 RAW_FULL/pct_of 一律不动。
+    raw=clamp(round(flowSet/maxFlow×maxFreq), 1, maxFreq)（2026-12-15
+    加药阀 flowSet 改 L/h 后与 maxFlow（数值 10 = 10 L/h）同量纲，
+    60 倍换算取消）。maxFreq = 满标频率原始值
+    （int 1~180，缺省 180=固件实测满量程），只改公式斜率；maxFlow 配置键
+    与设备层 RAW_FULL/pct_of 一律不动。
     """
-    print("J. 计量泵最大频率（公式 6 检：斜率 / 钳位 / 除零防御）")
+    print("J. 计量泵最大频率（公式 8 检：斜率 / 钳位 / 同量纲 / 除零防御）")
     f = autocontrol.dosing_pump_freq_raw
-    check("J1 (flowSet=10, max=10, maxFreq=180) → 180（满标）",
-          f(10, 10, 180) == 180, "%s" % (f(10, 10, 180),))
-    check("J2 (flowSet=10, max=10, maxFreq=90) → 90（斜率随 maxFreq）",
-          f(10, 10, 90) == 90, "%s" % (f(10, 10, 90),))
-    check("J3 (flowSet=5, max=10, maxFreq=90) → 45",
-          f(5, 10, 90) == 45, "%s" % (f(5, 10, 90),))
+    check("J1 (flowSet=120, max=10, maxFreq=180) → 180（同量纲满标）",
+          f(120, 10, 180) == 180, "%s" % (f(120, 10, 180),))
+    check("J2 (flowSet=120, max=10, maxFreq=90) → 90（钳上限）",
+          f(120, 10, 90) == 90, "%s" % (f(120, 10, 90),))
+    # [2026-12-15 同量纲] max=10 L/h；flowSet 直接 L/h，量程内 3 L/h
+    # 能看出 maxFreq 斜率（3/10×180=54）。
+    check("J3 (flowSet=3, max=10, maxFreq=90) → 27（斜率随 maxFreq）",
+          f(3, 10, 90) == 27, "%s" % (f(3, 10, 90),))
+    check("J3b (flowSet=3, max=10, maxFreq=180) → 54（斜率翻倍）",
+          f(3, 10, 180) == 54, "%s" % (f(3, 10, 180),))
     check("J4 (flowSet=20, max=10, maxFreq=90) → 90（钳上限=maxFreq）",
           f(20, 10, 90) == 90, "%s" % (f(20, 10, 90),))
     check("J5 (flowSet=0.001, max=10, maxFreq=180) → 1（钳下限）",
           f(0.001, 10, 180) == 1, "%s" % (f(0.001, 10, 180),))
+    check("J5b (flowSet=6, max=10, maxFreq=180) → 108（6 L/h=60%）",
+          f(6, 10, 180) == 108, "%s" % (f(6, 10, 180),))
     check("J6 (flowSet=10, max=0, maxFreq=90) → 1（除零防御不崩）",
           f(10, 0, 90) == 1, "%s" % (f(10, 0, 90),))
 

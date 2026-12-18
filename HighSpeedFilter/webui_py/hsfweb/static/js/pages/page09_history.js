@@ -45,8 +45,11 @@
                   * 故本数组位置与协议下标无关。 */
                  "进水压力(MPa)", "出水压力(MPa)",
                  "电箱温度(℃)", "电箱湿度(%RH)", "DI(32位)", "DO(32位)",
-                 /* [加药流量计 2026-12-05] 显示列追加在末尾（21→23）。 */
-                 "加药瞬时流量", "加药累计量"];
+                 /* [加药流量计 2026-12-05] 显示列追加在末尾（21→23）。
+                  * [2026-12-14 用户「只要填数字即可」「单位写到标题」]
+                  * 单位上移进表头，格内纯数值（与桌面/服务端同步）。
+                  * [2026-12-15] 瞬时列改 L/h（写入值已 ×60），累计列 L 不变。 */
+                 "加药瞬时流量(L/h)", "加药累计量(L)"];
   /* 折线列 = 全部数值列（时间/模式/搅拌状态是文本，画不了折线）。 */
   var CHART_COL_IDX = [];
   for (var ci = 3; ci < COLUMNS.length; ci++) CHART_COL_IDX.push(ci);
@@ -234,13 +237,13 @@
         : "0x" + ((Number(rec.di) & 0xFFFFFFFF) >>> 0).toString(16).toUpperCase().padStart(8, "0"),
       (rec.do === null || rec.do === undefined) ? "--"
         : "0x" + ((Number(rec.do) & 0xFFFFFFFF) >>> 0).toString(16).toUpperCase().padStart(8, "0"),
-      /* [加药流量计 2026-12-05] 瞬时/累计；单位随列存，NULL ⇒ "--"。 */
+      /* [加药流量计 2026-12-05] 瞬时/累计；NULL ⇒ "--"。
+       * [2026-12-14 用户「只要填数字即可」「单位写到标题」] 格内纯数值，
+       * 单位在表头（与桌面/服务端/导出四处同步）。 */
       (rec.dosing_flow === null || rec.dosing_flow === undefined) ? "--"
-        : Number(rec.dosing_flow).toFixed(tblDec >= 0 ? tblDec : 2) +
-          " " + (rec.dosing_flow_unit || ""),
+        : Number(rec.dosing_flow).toFixed(tblDec >= 0 ? tblDec : 2),
       (rec.dosing_total === null || rec.dosing_total === undefined) ? "--"
-        : Number(rec.dosing_total).toFixed(cumDec) +
-          " " + (rec.dosing_total_unit || ""),
+        : Number(rec.dosing_total).toFixed(cumDec),
     ];
     /* [整行不再标红 2026-11-24 用户「都不标了」] 历史表不再按故障/
      * 浊度/压差说明给整行上淡红底（与桌面 HistoryPage 同口径）。 */
